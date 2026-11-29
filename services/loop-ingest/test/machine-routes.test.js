@@ -29,12 +29,15 @@ const WRONG_ENV = 'y'.repeat(40)
 /** @typedef {{ status: number, body: any, headers: Record<string, string> }} Answer */
 
 /** The whole stack over stubs. `events` is what reached a store, a sync or the annotator, in order. */
-async function stack () {
+async function stack ({ failLookup = false } = {}) {
   /** @type {unknown[][]} */
   const events = []
+  const counters = { lookups: 0 }
   const hashes = new Map([[T2, 2], [T1, 1], [REVOKED, 2]].map(([t, u]) => [hashMachineToken(/** @type {string} */ (t)).toString('hex'), /** @type {number} */ (u)]))
   const store = {
     async findActive (/** @type {Buffer} */ h) {
+      counters.lookups++
+      if (failLookup) throw new Error('db down: secret-detail')
       const u = hashes.get(h.toString('hex'))
       return u && h.toString('hex') !== hashMachineToken(REVOKED).toString('hex') ? { id: 1, userId: u, lastUsedAt: new Date() } : null
     },
@@ -79,6 +82,7 @@ async function stack () {
   const base = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`
   return {
     events,
+    counters,
     close: () => { fs.rmSync(dataDir, { recursive: true, force: true }); return new Promise((r) => server.close(r)) },
     /** @param {string} method @param {string} p @param {string | undefined} token @param {string} [body] @returns {Promise<Answer>} */
     async call (method, p, token, body) {
@@ -169,4 +173,40 @@ test('the install-wide routes refuse another user\'s token with 403 user_scope_u
     assert.ok(!JSON.stringify(r).includes(T2))
   }
   assert.deepEqual(s.events, [], 'no sync ran, no file was listed, nothing was annotated')
+})
+
+test('a FAILING token lookup is a generic 500 on EVERY bearer route: no hang, no unhandled rejection, nothing acts for anybody, no detail leaks; the env token still works without the database', async (t) => {
+  /** @type {unknown[]} */
+  const unhandled = []
+  const onUnhandled = (/** @type {unknown} */ reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => { process.off('unhandledRejection', onUnhandled) })
+  const s = await stack({ failLookup: true })
+  t.after(s.close)
+  const quiet = console.error
+  console.error = () => {} // the handler logs the 500 (no token in it, asserted below)
+  t.after(() => { console.error = quiet })
+  for (const [method, p, body] of ROUTES) {
+    const r = await Promise.race([
+      s.call(method, p, T2, body),
+      new Promise((_resolve, reject) => setTimeout(() => reject(new Error(`${method} ${p} hung`)), 3000).unref())
+    ])
+    const answer = /** @type {Answer} */ (r)
+    // each route family keeps its own generic 500 body ('internal error' on the handler, 'internal' on documents and files export)
+    assert.equal(answer.status, 500, `${method} ${p}`)
+    assert.match(answer.body?.error, /^internal( error)?$/, `${method} ${p}`)
+    assert.deepEqual(Object.keys(answer.body), ['error'], `${method} ${p}: no detail`)
+    assert.ok(!JSON.stringify(answer).includes('secret-detail') && !JSON.stringify(answer).includes(T2), `${method} ${p}`)
+  }
+  assert.equal(s.counters.lookups, ROUTES.length, 'every route asked the database once')
+  assert.deepEqual(s.events.filter((e) => e[0] !== 'files.log'), [], 'nothing reached a store, a sync or the annotator, for anybody')
+  // the env token never needs the database
+  const before = s.counters.lookups
+  assert.equal((await s.call('POST', '/ingest/health-auto-export', ENV, '{"data":{}}')).status, 202)
+  assert.equal((await s.call('GET', '/export/files', ENV)).status, 200)
+  assert.equal((await s.call('POST', '/sync/strava', ENV)).status, 200)
+  assert.equal((await s.call('POST', '/strava/activities/77/annotate', ENV, '{"name":"x"}')).status, 200)
+  assert.equal(s.counters.lookups, before, 'the env token made no lookup')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(unhandled, [], 'no unhandled rejection')
 })

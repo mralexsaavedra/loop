@@ -38,15 +38,16 @@ function makeInstall (/** @type {{ filesDir?: boolean }} */ { filesDir = false }
   return { dir, base }
 }
 
-/** @param {ReturnType<typeof makeInstall>} install @param {{ rootsFor?: boolean }} [opts] */
-async function serve (install, { rootsFor = true } = {}) {
+/** @param {ReturnType<typeof makeInstall>} install @param {{ rootsFor?: boolean, log?: (line: string) => void, beforeOpen?: (abs: string) => void, rootsOf?: (id: number) => any }} [opts] */
+async function serve (install, { rootsFor = true, log = () => {}, beforeOpen = undefined, rootsOf = undefined } = {}) {
   const checkBearer = createBearerCheck(ENV, { log: () => {}, resolveToken: async (t) => (TOKEN_USERS[t] ? { userId: TOKEN_USERS[t] } : null) })
   const routes = createFilesExportRoutes({
     available: () => true,
     ...install.base,
     checkBearer,
-    log: () => {},
-    ...(rootsFor ? { rootsFor: (/** @type {number} */ id) => userRoots(install.base, id) } : {})
+    log,
+    ...(beforeOpen ? { beforeOpen } : {}),
+    ...(rootsFor ? { rootsFor: rootsOf ?? ((/** @type {number} */ id) => userRoots(install.base, id)) } : {})
   })
   const server = http.createServer(createHandler({
     token: ENV,
@@ -168,5 +169,42 @@ test('without rootsFor (the single-root shape) another user\'s token is still re
     assert.equal(other.status, 403)
     assert.deepEqual(other.json(), { error: 'user_scope_unsupported' })
     assert.equal((await s.get(`/export/file?path=${encodeURIComponent('extract/weight.csv')}`, TOK2)).status, 403)
+  } finally { await s.close(); fs.rmSync(install.dir, { recursive: true, force: true }) }
+})
+
+test('the file export log lines name the user for every user but the owner, whose lines are what they always were', async () => {
+  const install = makeInstall()
+  /** @type {string[]} */
+  const lines = []
+  const swapped = new Set()
+  const s = await serve(install, {
+    log: (l) => lines.push(l),
+    // a file swapped for a symlink between the walk and the open: skipped with ELOOP, once per user
+    beforeOpen: (abs) => { if (abs.endsWith('weight.csv') && !fs.lstatSync(abs).isSymbolicLink() && !swapped.has(abs)) { swapped.add(abs); fs.rmSync(abs); fs.symlinkSync('/etc/hostname', abs) } },
+    // user 3's roots cannot be resolved: the error line
+    rootsOf: (id) => { if (id === 3) throw Object.assign(new Error('boom'), { code: 'EBOOM' }); return userRoots(install.base, id) }
+  })
+  try {
+    const at = () => { const n = lines.length; return () => lines.slice(n).map((l) => JSON.parse(l)) }
+    let seen = at()
+    assert.equal((await s.get('/export/files', ENV)).status, 200)
+    const owner = seen()
+    assert.deepEqual(owner.map((l) => l.event), ['export_file_skipped', 'export_files'])
+    assert.deepEqual(Object.keys(owner[0]), ['event', 'code', 'count'], 'the owner\'s skipped line is what it was')
+    assert.deepEqual(Object.keys(owner[1]), ['event', 'count', 'bytes'], 'the owner\'s export_files line is what it was')
+    seen = at()
+    assert.equal((await s.get('/export/files', TOK2)).status, 200)
+    const two = seen()
+    assert.deepEqual(two.map((l) => [l.event, l.user]), [['export_file_skipped', 2], ['export_files', 2]])
+    seen = at()
+    assert.equal((await s.get('/export/file?path=profile%2Fsettings.json', ENV)).status, 200)
+    assert.deepEqual(Object.keys(seen()[0]), ['event', 'bytes'], 'the owner\'s export_file line is what it was')
+    seen = at()
+    assert.equal((await s.get('/export/file?path=profile%2Fsettings.json', TOK2)).status, 200)
+    assert.equal(seen()[0].user, 2)
+    seen = at()
+    assert.equal((await s.get('/export/files', TOK3)).status, 500)
+    assert.deepEqual(seen(), [{ event: 'export_files_error', code: 'EBOOM', user: 3 }])
+    assert.ok(lines.every((l) => !l.includes('weight') && !l.includes('hct_')), 'still no path, no token')
   } finally { await s.close(); fs.rmSync(install.dir, { recursive: true, force: true }) }
 })

@@ -162,7 +162,16 @@ async function setup () {
 }
 
 const readJson = (/** @type {string} */ f) => JSON.parse(fs.readFileSync(f, 'utf8'))
-const settle = async (/** @type {Awaited<ReturnType<typeof setup>>} */ t) => { await new Promise((r) => setTimeout(r, 30)); await t.builds.builder?.idle() }
+/** Waits for an OBSERVABLE condition, not a pause: the stand-in refresh has logged `events` runs (each run appends its line), then the
+ * builder is idle (the child exited, its failure, if any, is recorded). Fails after 10 s instead of hanging. */
+const settle = async (/** @type {Awaited<ReturnType<typeof setup>>} */ t, /** @type {number} */ events) => {
+  const deadline = Date.now() + 10_000
+  while (t.events().filter((l) => l !== 'OVERLAP').length < events) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${events} builds, saw ${t.events().length}`)
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  await t.builds.builder?.idle()
+}
 
 test('two users click: each builds ONLY their own site dir from ONLY their own data root, under their own sequence; nothing of the other is touched', async () => {
   const t = await setup()
@@ -170,7 +179,7 @@ test('two users click: each builds ONLY their own site dir from ONLY their own d
     const r1 = await t.call('owner', '/sync', 'POST')
     assert.equal(r1.status, 202)
     assert.deepEqual(await r1.json(), { ok: true, seq: 42, coalesced: false, strava: 'disabled' })
-    await settle(t)
+    await settle(t, 1)
     assert.equal(fs.readFileSync(path.join(t.base.siteDir, 'index.html'), 'utf8'), '<html>weight of user 1\n</html>')
     assert.equal(readJson(path.join(t.base.siteDir, 'status.json')).processedSeq, 42)
     assert.equal(fs.existsSync(path.join(t.base.siteDir, 'users')), false, 'the owner\'s build creates nothing for anybody else')
@@ -178,7 +187,7 @@ test('two users click: each builds ONLY their own site dir from ONLY their own d
     const r2 = await t.call('andrea', '/sync', 'POST')
     assert.equal(r2.status, 202)
     assert.deepEqual(await r2.json(), { ok: true, seq: 8, coalesced: false, strava: 'disabled' }, 'user 2\'s sequence is their own (stored 7), never the owner\'s 42')
-    await settle(t)
+    await settle(t, 2)
     const site2 = userRoots(t.base, 2).siteDir
     assert.equal(fs.readFileSync(path.join(site2, 'index.html'), 'utf8'), '<html>weight of user 2\n</html>')
     assert.equal(readJson(path.join(site2, 'status.json')).processedSeq, 8)
@@ -204,16 +213,17 @@ test('two users click: each builds ONLY their own site dir from ONLY their own d
   } finally { await t.close() }
 })
 
-test('the child\'s calls back into the server act for ITS user: the owner\'s child uses the env token as before, another user\'s a run credential that sees only their files, is read-only, and is refused once the child exited', async () => {
+test('the child\'s calls back into the server act for ITS user: the owner\'s child and another user\'s both hold a run credential (read-only) that sees only their own files, and is refused once the child exited', async () => {
   const t = await setup()
   try {
     await t.call('owner', '/sync', 'POST')
-    await settle(t)
+    await settle(t, 1)
     await t.call('andrea', '/sync', 'POST')
-    await settle(t)
+    await settle(t, 2)
     const [e1, e2] = t.events().map((l) => JSON.parse(l))
-    assert.equal(e1.tokenIsEnv, true, 'user 1\'s child keeps the env token')
-    // (the owner's child still sends the env token, which the person routes /food and /journal never accepted: unchanged)
+    assert.equal(e1.tokenIsEnv, false, 'user 1\'s child holds a run credential, not the env token (which is no identity on /food and /journal once a password exists)')
+    assert.equal(e1.who.userId, 1, '/food/whoami with the owner\'s run credential is user 1 (the install is login-required)')
+    assert.equal(e1.ingestStatus, 401, 'and it cannot write either')
     assert.equal(e1.manifestSeq, 0, 'the owner\'s manifest, read before their own first publish')
     assert.deepEqual(e1.manifest, ['extract/weight.csv'])
     assert.equal(e2.tokenIsEnv, false)
@@ -221,7 +231,7 @@ test('the child\'s calls back into the server act for ITS user: the owner\'s chi
     assert.equal(e2.manifestSeq, 0, 'user 2\'s manifest (their site had no status.json yet), not the owner\'s 42 published a moment ago')
     assert.deepEqual(e2.manifest, ['extract/weight.csv'], 'their own tree')
     assert.equal(e2.ingestStatus, 401, 'a run credential cannot write (ingest is a POST)')
-    assert.deepEqual(t.ingested, ['1'], 'only the owner\'s child (the env token, which can write) ingested; the run credential\'s write was refused')
+    assert.deepEqual(t.ingested, [], 'no child ingested: a run credential cannot write')
     // after the child exited its credential is dead on every route
     const token = fs.readFileSync(path.join(t.evidence, 'tokens', '8-2.txt'), 'utf8')
     assert.match(token, /^hcr_/)
@@ -240,8 +250,7 @@ test('everybody clicks at once: builds never overlap, each user is built once fo
   try {
     const answers = await Promise.all([t.call('owner', '/sync', 'POST'), t.call('dad', '/sync', 'POST'), t.call('andrea', '/sync', 'POST')])
     assert.deepEqual(answers.map((a) => a.status), [202, 202, 202])
-    await settle(t)
-    await settle(t)
+    await settle(t, 3)
     const events = t.events()
     assert.ok(!events.includes('OVERLAP'), 'two children never ran at the same time')
     assert.equal(events.length, 3)
@@ -263,7 +272,7 @@ test('everybody clicks at once: builds never overlap, each user is built once fo
     }
     // a later click of dad is their own next number
     assert.equal((await (await t.call('dad', '/sync', 'POST')).json()).seq, 2)
-    await settle(t)
+    await settle(t, 3) // inside the one-write-per-minute window the click is only numbered (deferred): no fourth build starts here
   } finally { await t.close() }
 })
 

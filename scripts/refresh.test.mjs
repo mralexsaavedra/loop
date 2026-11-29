@@ -352,3 +352,42 @@ test('per user: a pass with user 2\'s environment publishes only into users/2 of
     assert.equal(JSON.parse(fs.readFileSync(path.join(one.siteDir, 'status.json'), 'utf8')).error, undefined);
   } finally { env.cleanup(); }
 });
+
+test('an OWNER pass (page, status.json and the manuals mirror, the real manuals step) after another user\'s page exists leaves users/<id>/ of the site dir untouched', async () => {
+  const env = setup();
+  try {
+    const base = { dataDir: path.join(env.root, 'data'), filesDir: null, siteDir: env.siteDir };
+    const two = userRoots(base, 2);
+    // user 2 published earlier: page, status and their own manuals folder, inside the owner's site dir
+    fs.mkdirSync(path.join(two.siteDir, 'manuales'), { recursive: true });
+    fs.writeFileSync(path.join(two.siteDir, 'index.html'), '<html>andrea</html>\n');
+    fs.writeFileSync(path.join(two.siteDir, 'status.json'), JSON.stringify({ publishedAt: '2026-10-16T09:00:00Z', commit: '1', processedSeq: 8 }));
+    fs.writeFileSync(path.join(two.siteDir, 'manuales', 'guide.pdf'), 'andrea manual');
+    const snapshot = () => fs.readdirSync(two.siteDir, { recursive: true, withFileTypes: true })
+      .filter((d) => d.isFile()).map((d) => { const f = path.join(d.parentPath, d.name); return [path.relative(two.siteDir, f), fs.readFileSync(f, 'utf8'), fs.statSync(f).mtimeMs]; }).sort();
+    const before = snapshot();
+    assert.equal(before.length, 3);
+    // the owner's data: a profile naming one manual, the manual itself, and a stale file in the owner's published manuales
+    fs.mkdirSync(path.join(base.dataDir, 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(base.dataDir, 'cache', 'profile.json'), JSON.stringify({ devices: [{ name: 'Edge', manual: 'edge.pdf' }] }));
+    fs.mkdirSync(path.join(base.dataDir, 'files', 'manuals'), { recursive: true });
+    fs.writeFileSync(path.join(base.dataDir, 'files', 'manuals', 'edge.pdf'), '%PDF-1.4 owner manual');
+    fs.mkdirSync(path.join(env.siteDir, 'manuales'), { recursive: true });
+    fs.writeFileSync(path.join(env.siteDir, 'manuales', 'stale.pdf'), 'stale');
+    /** @type {NodeJS.ProcessEnv} */
+    const e = { ...process.env, HC_DATA_DIR: base.dataDir };
+    delete e.HC_FILES_DIR;
+    const real = realSteps({ buildDir: env.buildDir, siteDir: env.siteDir, stepTimeoutMs: 5000, manualsTimeoutMs: 20_000, env: e });
+    const { steps } = stubSteps(env, { page: '<html>owner</html>\n' });
+    const r = await run(env, { ...steps, manuals: real.manuals }, { seq: 43 });
+    assert.deepEqual(r, { ok: true, processedSeq: 43 });
+    // the owner's own publish happened (page, status, manuals mirror with its stale file removed)
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'index.html'), 'utf8'), '<html>owner</html>\n');
+    assert.equal(status(env).processedSeq, 43);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'manuales', 'edge.pdf'), 'utf8'), '%PDF-1.4 owner manual');
+    assert.equal(fs.existsSync(path.join(env.siteDir, 'manuales', 'stale.pdf')), false);
+    assert.ok(fs.existsSync(path.join(env.siteDir, 'users')), 'users/ still there');
+    // and user 2's tree is byte- and mtime-identical
+    assert.deepEqual(snapshot(), before);
+  } finally { env.cleanup(); }
+});

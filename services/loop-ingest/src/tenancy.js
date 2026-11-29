@@ -27,11 +27,14 @@ export function setMachineUser (req, userId) {
   machineUsers.set(req, assertUserId(userId))
 }
 
-/** The user a bearer-token (machine) request acts for: its token's user. A request nobody authenticated (a test
- * double that replaces the bearer check) acts for the owner, as every machine route did before per-user tokens.
+/** The user a bearer-token (machine) request acts for: its token's user. It FAILS CLOSED: a request the bearer check never
+ * bound (a route that forgot to call it, or a test double that replaced it without binding a user) throws, so the route
+ * answers 500 and acts for nobody; it never falls back to the owner.
  * @param {import('node:http').IncomingMessage} [req] */
 export function machineUserId (req) {
-  return (req && machineUsers.get(req)) || DEFAULT_USER_ID
+  const userId = req ? machineUsers.get(req) : undefined
+  if (userId === undefined) throw new Error('machineUserId: this request was not bound to a user by the bearer check')
+  return userId
 }
 
 /** Whether this machine request is the owner's (user 1: the env token or one of user 1's tokens). The install-wide

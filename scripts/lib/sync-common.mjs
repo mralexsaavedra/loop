@@ -136,7 +136,7 @@ function readBaseUrl(env, envFile = envFileOf(env)) {
 // One GET (headers + body) under a hard timeout; the HTTP status (when any) is kept on err.status so a
 // 404 can be told apart from a generic failure by the caller. `token` null = no authorization header
 // (the LAN-only /food/* and /journal/* layers, which take their own `headers` and `redirect: 'error'`), EXCEPT in the
-// refresh child of a user other than the owner: the server gives it a run credential (`hcr_`...) as its INGEST_TOKEN, a
+// refresh child (every user's, the owner's included): the server gives it a run credential (`hcr_`...) as its INGEST_TOKEN, a
 // short-lived read-only credential that acts for that user, and those layers recognise it as that user's identity (a
 // child holds no cookie). The owner's env token and a machine token never go to those layers.
 /** The run credential in `env.INGEST_TOKEN` (services/loop-ingest/src/run-credentials.js), or null. @param {Env} env */

@@ -303,8 +303,9 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     8 wrong passwords for `andrea` make every login of `andrea` answer 429 until the window ends (up to 15 minutes), the
     right password included. That is a lock-out of one name, never a way in. The username budget counts failed attempts
     only: it is taken before the password is checked (parallel guesses cannot beat the cap) and that one attempt is given
-    back when the login succeeds (failures recorded in the same window stay counted), so a user's own sign-ins never use
-    it up.
+    back when the login succeeds, but only while the window it was taken from is still the live one (failures recorded in
+    the same window stay counted, and after a rollover the refund does nothing, so it never erases a failure somebody else
+    recorded in the new window), so a user's own sign-ins never use it up.
   - **User script** (`services/loop-ingest/scripts/user.js`; in the image
     `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
@@ -332,13 +333,23 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     script, `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`:
     `token add <username> [label]` (prints the token alone on stdout, once; the confirmation goes to stderr, so
     `TOKEN=$(… token add andrea iphone)` captures only the token), `token list <username>` (id, label, created, last used,
-    revoked; never a token or a hash) and `token revoke <id>` (idempotent; exit 1 for an unknown id).
+    revoked; never a token or a hash) and `token revoke <id>` (idempotent; the id is a positive safe integer, anything else, such as a number above 2^53 that would
+    round to a neighbour, is a usage error with exit 2 and revokes nothing; exit 1 for an unknown id).
   - **Checking.** An unknown, malformed or revoked token is the same `401 {"error":"unauthorized"}` as a wrong env token, with
     the same audit log line (`reason` `invalid`, `malformed` or `missing`; never the token). Revocation takes effect on the
     very next request: there is no cache, one indexed lookup by hash per request (the env token costs none). `last_used_at`
     is written at most once per 5 minutes per token, not per request (the row itself decides, so it holds across
-    processes). A database that cannot be read answers a database token with `500`, never a pass; the env token needs no
-    database.
+    processes). A database that cannot be read answers a database token with `500` (the generic error body of the route, no
+    detail, on every bearer route), never a pass and never an action for any user; the env token needs no database.
+    **No failure budget for unknown tokens, on purpose.** A well-shaped `hct_…` token that is not in the table costs one
+    indexed read by hash and answers the same `401`; there is nothing to guess (256 random bits), so a budget would only
+    protect the database from load, and it cannot be keyed safely: loop-web's `/ingest/health-auto-export` location does not
+    forward the client address (only `/api/auth/` sets `X-HC-Client-Address`), so behind nginx, and behind a tunnel in
+    front of it, every client reaches the service from one socket peer. A per-address budget would then be one budget for
+    everybody, and anybody who can send junk tokens could lock every Shortcut upload out; a global cap would have the same
+    effect on valid tokens, because telling a valid token from an unknown one IS the lookup. The load is bounded where the
+    address is real: nginx's `hc_ingest` zone (60 requests per minute per address, burst 20) on the one public location,
+    and the loopback-only default of the service port for every other bearer route.
   - **What a token can reach.** `POST /ingest/health-auto-export`, `GET /export/raw`, `/export/strava`, `/export/garmin`,
     `/export/athlete`, `GET` / `PUT /documents/:kind` act for the token's user only (the same automation name, activity id or
     document kind of two users never meets), and so do `GET /export/files` and `GET /export/file` (the token user's own
@@ -346,8 +357,7 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     until per-user providers: `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`. Another
     user's token on these answers `403 {"error":"user_scope_unsupported"}` after the token itself is accepted, and touches
     nothing: no sync runs, nothing is written to Strava. User 1's database tokens and the env token behave as before. The
-    server's own refresh child of user 1 keeps using the env token; another user's child holds a run credential
-    ([below](#per-user-data)).
+    server's own refresh child holds a run credential, user 1's too ([below](#per-user-data)).
 - <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
   person (`HC_INSTANCE` is unchanged, and so is every route in open mode). `app_user` (`id`, `username`, `created_at`) lists the
   people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
@@ -369,7 +379,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   one place, `src/tenancy.js` and its callers: the routes a person uses (`/food/*`, `/journal/*`, `POST /sync`,
   `GET /sync/status`) ask the login's `identify(req)` ([below](#login-loops-own-accounts)); the bearer-token routes
   (`/ingest`, `/export/*`, `/documents/*`, `/sync/strava|garmin`, annotate) ask `machineUserId(req)`, the user of the
-  token the bearer check accepted ([machine tokens](#machine-tokens)); `DEFAULT_USER_ID` (1) is for the background work `server.js` wires
+  token the bearer check accepted ([machine tokens](#machine-tokens)); it fails closed: a request the check never bound
+  (a route that forgot to call it) throws, so the route answers `500` and acts for nobody, never for user 1; `DEFAULT_USER_ID` (1) is for the background work `server.js` wires
   (the sync loops, the freshness status, the start-up repair).
   Isolation and the upgrade of a single-user database are tested on a real Postgres (`npm run test:pg`:
   `tenancy.pg.test.js`, `migrations.pg.test.js`; the login: `auth.pg.test.js`; the machine tokens: `machine-token.pg.test.js`).
@@ -392,23 +403,31 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     from their own `status.json`), coalescing and one-click-a-minute window, and a child `scripts/refresh.mjs` whose environment
     (still the allowlist; never the database password or a provider secret) carries that user's `HC_DATA_DIR`, `HC_FILES_DIR`,
     `HC_SITE_DIR` and `HC_BUILD_DIR`, so the Health import, the syncs, the build and the manuals all read and write that
-    user's folders. User 1's child is the one it always was (the env `INGEST_TOKEN`, the configured folders).
-  - **The child's credential (users other than 1).** The server mints a run credential per child run: `hcr_` plus 43
+    user's folders. User 1's child works in the configured folders, as it always did.
+  - **The child's credential (every user, user 1 included).** The server mints a run credential per child run: `hcr_` plus 43
     characters (32 random bytes), in the child's environment as its `INGEST_TOKEN`, never written to disk, the database or a
     log (the server keeps only its SHA-256, in memory, so a restart drops it with its child). The bearer check resolves it in
     memory and binds the request to that user (`machineUserId(req)`, the same seam as the machine tokens); the person routes
     (`/food/*`, `/journal/*`) take it as that user's identity for the syncs that read them, and a revoked or expired one is
     "not signed in", never open mode's user 1. It is **read-only**: only a `GET` is accepted (an ingest, a document save or a
     `POST /sync` with it is `401`), it is revoked the moment the child exits (also after an error or a failed start) and
-    has a 6 h backstop lifetime. User 1's child keeps the env token; note that in login-required mode (any password set) the
-    env token is not an identity on `/food` and `/journal`, so the owner's child still gets `401` for the food log, journal,
-    settings and onboarding syncs there, as it did since the login; it keeps the files it already has.
+    has a 6 h backstop lifetime. The owner's child holds one too (it used the env token before): once any password is set
+    the env token is not an identity on `/food` and `/journal` (and must not become one for arbitrary clients), while a run
+    credential is, so the owner's food log, journal, settings and onboarding syncs keep working in login-required mode. The
+    refresh pass only reads (every request it makes is a `GET`), so a read-only credential is all it needs, and in open mode
+    the credential resolves to the same user 1: the owner's build reads and writes exactly what it did. The env token
+    itself is never in a child's environment.
   - **Scheduling.** `POST /sync` (a session route) builds the SESSION's user only. The periodic timer (`HC_REFRESH_MINUTES`,
     default 60, one pass shortly after start) covers the owner always, and every other user *in use*: a session that has not
     expired and was seen within the last 30 days, or a machine token that is not revoked and was used within the last 30 days.
     A user with no session, no token use and no data therefore never costs an hourly build; they are built when they click
     Sync, and from their next sign-in on the timer covers them. While no user has a password (open single-user mode) only the
-    owner is built. Builds are **serialised across users**: one child at a time (the page build has install-wide
+    owner is built. The owner's build is requested FIRST on every tick, from memory, and never waits on the database: the lookup
+    of the other users (open mode, active sessions and tokens, each user's stored sequence) is bounded to 30 s, a lookup that
+    does not answer is logged once (`build_users_timeout`) and given up (its late answer is dropped) and the next tick asks
+    again, so a hung or failing database never stops the owner's periodic build. The owner has ONE queue entry: a click
+    (no user named) and a tick during a running owner build coalesce into one follow-up build on the highest sequence.
+    Builds are **serialised across users**: one child at a time (the page build has install-wide
     locks: `.astro/build.lock`, and one CPU), the waiting users form a first-come queue (a user who asks again while queued
     keeps their place and their requests coalesce on their highest sequence, a user clicking all day goes to the back of
     the line), so nobody starves; one user's failing, crashing or unstartable build is recorded in that user's own status

@@ -276,24 +276,38 @@ const userEnv = (userId) => {
   return { HC_DATA_DIR: r.dataDir, HC_FILES_DIR: /** @type {string} */ (r.filesDir), HC_SITE_DIR: r.siteDir, HC_BUILD_DIR: userBuildDir('/tmp/loop-build/personal', userId) }
 }
 
-test('the child of user 1 gets exactly the environment it got before (same keys and values, the env token), with or without the per-user machinery', async () => {
+test('the child of user 1 gets the environment it got before (same keys and values) except INGEST_TOKEN, a read-only run credential of user 1 (named or not named: the owner is the default user), dead when the child exits; without a credential store it is exactly the old child', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'builder-u1-'))
   try {
     const script = fakeScript(root)
-    const env = { PATH: process.env.PATH, HC_SITE_DIR: path.join(root, 'site'), HC_DATA_DIR: '/data', INGEST_TOKEN: 'a'.repeat(64), POSTGRES_PASSWORD: 'secret-db', HC_FILES_DIR: '/files' }
+    const ENV_TOKEN = 'a'.repeat(64)
+    const env = { PATH: process.env.PATH, HC_SITE_DIR: path.join(root, 'site'), HC_DATA_DIR: '/data', INGEST_TOKEN: ENV_TOKEN, POSTGRES_PASSWORD: 'secret-db', HC_FILES_DIR: '/files' }
     const creds = createRunCredentials()
     const before = createRefreshSpawner({ script, env, port: 9301, log: () => {} })
-    const after = createRefreshSpawner({ script, env, port: 9301, log: () => {}, userEnv, credentials: creds })
+    const after = createRefreshSpawner({ script, env, port: 9301, log: () => {}, userEnv, credentials: creds, ownerId: 1 })
     writeFileSync(path.join(root, 'go'), '')
     assert.equal((await before(1).exited).code, 0)
     const a = JSON.parse(readFileSync(path.join(root, 'out-1.json'), 'utf8'))
-    assert.equal((await after(1, 1).exited).code, 0)
-    const b = JSON.parse(readFileSync(path.join(root, 'out-1.json'), 'utf8'))
-    assert.deepEqual(b, a)
-    assert.equal(b.env.INGEST_TOKEN, 'a'.repeat(64))
-    assert.equal(b.env.HC_DATA_DIR, '/data')
-    assert.equal(b.env.POSTGRES_PASSWORD, undefined)
-    assert.equal(creds.size(), 0, 'no credential is minted for user 1')
+    assert.equal(a.env.INGEST_TOKEN, ENV_TOKEN, 'no credential store: the env token, as before')
+    rmSync(path.join(root, 'go'))
+    const fakeReq = (/** @type {string} */ method) => /** @type {import('node:http').IncomingMessage} */ (/** @type {unknown} */ ({ method, headers: {} }))
+    for (const [seq, named] of [[2, true], [3, false]]) {
+      const run = named ? after(/** @type {number} */ (seq), 1) : after(/** @type {number} */ (seq))
+      await waitFor(path.join(root, `out-${seq}.json`))
+      const got = JSON.parse(readFileSync(path.join(root, `out-${seq}.json`), 'utf8'))
+      assert.match(got.env.INGEST_TOKEN, /^hcr_/, `user 1's child (named ${named}) holds a run credential`)
+      assert.deepEqual({ ...got.env, INGEST_TOKEN: null }, { ...a.env, INGEST_TOKEN: null }, 'everything else is what it was')
+      assert.ok(!JSON.stringify(got.env).includes(ENV_TOKEN), 'the env token is not in the child')
+      assert.equal(got.env.POSTGRES_PASSWORD, undefined)
+      assert.deepEqual(creds.resolve(got.env.INGEST_TOKEN, fakeReq('GET')), { userId: 1 })
+      assert.equal(creds.resolve(got.env.INGEST_TOKEN, fakeReq('POST')), null, 'read-only')
+      assert.equal(creds.size(), 1)
+      writeFileSync(path.join(root, 'go'), '')
+      assert.equal((await run.exited).code, 0)
+      rmSync(path.join(root, 'go'))
+      assert.equal(creds.resolve(got.env.INGEST_TOKEN, fakeReq('GET')), null, 'dead when the child exited')
+      assert.equal(creds.size(), 0)
+    }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -338,4 +352,114 @@ test('a child that cannot start still gives its credential back; a user with per
   assert.equal(creds.size(), 0)
   const noCreds = createRefreshSpawner({ script: '/nonexistent/refresh.mjs', env: { INGEST_TOKEN: 'a'.repeat(64) }, log: () => {}, userEnv })
   assert.throws(() => noCreds(1, 2), /credential/)
+})
+
+// the owner has ONE queue entry ----------------------------------------------------------------------------------
+
+test('the owner\'s click (no user named) and the timer\'s tick (the owner\'s id) during a running owner build coalesce into ONE follow-up build on the highest seq', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  const builder = createBuilder({ spawnRefresh, ownerId: 1, log: () => {} })
+  builder.request(5) // the click that starts the build
+  builder.request(6) // another click
+  builder.request(8, 1) // the timer's tick
+  builder.request(7) // a click below the highest seq
+  assert.deepEqual(runs.map((r) => r.seq), [5])
+  runs[0].finish(0)
+  await flush()
+  assert.deepEqual(runs.map((r) => r.seq), [5, 8], 'one follow-up, for the highest seq')
+  runs[1].finish(0)
+  await builder.idle()
+  assert.deepEqual(runs.map((r) => r.seq), [5, 8], 'and nothing more')
+  // the same the other way round (the tick first), and writeTrigger is the owner's click
+  builder.request(9, 1)
+  await builder.writeTrigger(10)
+  builder.request(11, 1)
+  assert.deepEqual(runs.map((r) => r.seq), [5, 8, 9])
+  runs[2].finish(0)
+  await flush()
+  assert.deepEqual(runs.map((r) => r.seq), [5, 8, 9, 11])
+  runs[3].finish(0)
+  await builder.idle()
+  assert.equal(runs.length, 4)
+})
+
+// the timer never waits on the database for the owner -----------------------------------------------------------------
+
+test('a lookup of the users that never settles never stops the owner\'s periodic build: the owner is built on this and every later tick, the timeout is logged once per tick, and the other users resume when the database answers', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {{ fn: () => void, ms: number, cleared: boolean }[]} */
+  const timeouts = []
+  /** @type {{ fn: () => void, ms: number }[]} */
+  const intervals = []
+  /** @type {string[]} */
+  const lines = []
+  const stub = /** @type {NodeJS.Timeout} */ (/** @type {unknown} */ ({ unref () {} }))
+  const builder = createBuilder({
+    spawnRefresh, ownerId: 1, log: (l) => lines.push(l),
+    setTimer: (fn, ms) => { timeouts.push({ fn, ms, cleared: false }); return stub },
+    clearTimer: () => {},
+    setRepeat: (fn, ms) => { intervals.push({ fn, ms }); return stub },
+    clearRepeat: () => {}
+  })
+  let seq = 10
+  let lookups = 0
+  /** @type {(() => void)[]} */
+  const answers = []
+  builder.startTimer({
+    intervalMs: 3_600_000, bootDelayMs: 5000, lookupTimeoutMs: 1234,
+    currentSeq: () => seq,
+    dueUsers: () => { lookups++; return new Promise((resolve) => { answers.push(() => resolve([{ userId: 1, seq: 99 }, { userId: 2, seq: 4 }])) }) }
+  })
+  const timeoutOf = () => timeouts.filter((t) => t.ms === 1234)
+  intervals[0].fn() // tick 1: the lookup never settles
+  assert.deepEqual(runs.map((r) => [r.userId, r.seq]), [[1, 10]], 'the owner is requested before, and without, the lookup')
+  assert.equal(lookups, 1)
+  intervals[0].fn() // a tick while the lookup is pending: the owner still coalesces, no second lookup
+  assert.equal(lookups, 1)
+  runs[0].finish(0)
+  await flush()
+  assert.deepEqual(runs.map((r) => [r.userId, r.seq]), [[1, 10], [1, 10]], 'the second tick\'s request ran as a follow-up')
+  runs[1].finish(0)
+  await builder.idle()
+  timeoutOf()[0].fn() // the deadline of tick 1 passes
+  await flush()
+  assert.equal(lines.filter((l) => l.includes('build_users_timeout')).length, 1)
+  seq = 11
+  intervals[0].fn() // tick 3: the lookup is asked again, the owner is built
+  await flush()
+  assert.equal(lookups, 2, 'the flag was released by the timeout')
+  assert.deepEqual(runs.map((r) => r.seq).slice(2), [11])
+  timeoutOf()[1].fn() // tick 3's lookup never settles either
+  await flush()
+  assert.equal(lines.filter((l) => l.includes('build_users_timeout')).length, 2, 'once per tick')
+  answers[0]() // tick 1's lookup finally answers: too late, dropped
+  await flush()
+  assert.deepEqual(runs.map((r) => r.userId), [1, 1, 1], 'a late answer requests nobody')
+  runs[2].finish(0)
+  await builder.idle()
+  seq = 12
+  intervals[0].fn() // tick 4: the database is back
+  await flush()
+  answers[2]()
+  await flush()
+  runs[3].finish(0)
+  await flush()
+  assert.deepEqual(runs.map((r) => [r.userId, r.seq]).slice(3), [[1, 12], [2, 4]], 'the owner once (the lookup\'s own answer for the owner is ignored), then user 2')
+  runs[4].finish(0)
+  await builder.idle()
+})
+
+// the owner's log lines are what they always were ------------------------------------------------------------------
+
+test('build_spawn_failed of the real spawner names a user other than the owner and never the owner (the owner\'s lines are what they were before)', async () => {
+  const creds = createRunCredentials()
+  /** @type {string[]} */
+  const lines = []
+  const spawnRefresh = createRefreshSpawner({ script: '/nonexistent/refresh.mjs', nodePath: '/nonexistent/node', env: {}, log: (l) => lines.push(l), userEnv, credentials: creds, ownerId: 1 })
+  assert.deepEqual(await spawnRefresh(5, 1).exited, { code: null, signal: null })
+  assert.deepEqual(await spawnRefresh(6).exited, { code: null, signal: null })
+  assert.deepEqual(await spawnRefresh(7, 2).exited, { code: null, signal: null })
+  const events = lines.map((l) => JSON.parse(l))
+  assert.deepEqual(events.map((e) => [e.event, e.seq, e.user]), [['build_spawn_failed', 5, undefined], ['build_spawn_failed', 6, undefined], ['build_spawn_failed', 7, 2]])
+  assert.equal(creds.size(), 0)
 })

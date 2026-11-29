@@ -3,7 +3,7 @@
  * every user's freshness status (status.js createStatusFor), sync trigger (user-sync.js createTriggerFor) and, in container
  * mode, the one serialised builder (builder.js) whose child is, for each user, the refresh script pointed at THAT user's
  * data root, files folder, site dir and build dir (lib/user-paths.mjs) with a run credential (run-credentials.js) that
- * acts for that user only. User 1's child is exactly the one it always was.
+ * acts for that user only. User 1's child is the one it always was, with a run credential of user 1 instead of the env token (the env token is no identity on the person routes once a password exists).
  *
  * `roots` is { base: { dataDir, filesDir, siteDir }, userRoots, userBuildDir, buildDirBase } (lib/user-paths.mjs is loaded
  * by the caller: the plain loop-ingest image does not ship lib/); null outside container mode (the host's trigger file:
@@ -42,7 +42,7 @@ export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultT
 
   const builder = roots
     ? createBuilder({
-      spawnRefresh: createRefreshSpawner({ env: { ...spawnEnv, HC_SITE_DIR: roots.base.siteDir }, port, userEnv, credentials: runCredentials, log, ...(script ? { script } : {}) }),
+      spawnRefresh: createRefreshSpawner({ env: { ...spawnEnv, HC_SITE_DIR: roots.base.siteDir }, port, userEnv, credentials: runCredentials, ownerId: defaultUserId, log, ...(script ? { script } : {}) }),
       onFailure: (seq, userId) => statusFor(userId ?? defaultUserId).recordTriggerError(seq, 'build'),
       ownerId: defaultUserId,
       log,

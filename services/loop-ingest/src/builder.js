@@ -39,6 +39,8 @@ export const DEFAULT_REFRESH_SCRIPT = path.resolve(path.dirname(fileURLToPath(im
 export const DEFAULT_SITE_DIR = '/site'
 export const BOOT_BUILD_DELAY_MS = 5_000
 const KILL_GRACE_MS = 10_000
+/** The periodic build's lookup of the users in use (the database) is given up after this long: the owner's build never waits on it. */
+export const LOOKUP_TIMEOUT_MS = 30_000
 
 /** How a refresh child ended: its exit code (null when it could not start or was killed) and signal.
  * @typedef {{ code: number | null, signal: NodeJS.Signals | null }} Exit */
@@ -90,29 +92,33 @@ export function childEnvOf (env) {
  * call back into it). Returns { child, exited } where `exited` resolves to { code, signal } (code null when it could
  * not start).
  *
- * `spawnRefresh(seq)` (no user) and `spawnRefresh(seq, userId)` with no `userEnv` are the single-user child: the env
- * token and the environment above, exactly as before. With `userEnv(userId)` returning a map, that user's child gets
- * those variables on top (HC_DATA_DIR, HC_FILES_DIR, HC_SITE_DIR, HC_BUILD_DIR: lib/user-paths.mjs) and a run
- * credential (`credentials.issue(userId)`, run-credentials.js) as its INGEST_TOKEN instead of the env token: it acts
- * for that user only, is never written anywhere, and is revoked when the child ends (exit, error or failed start).
- * `userEnv` returning null (user 1) keeps the plain child. Without a credential store such a child is refused (it
- * would otherwise run on the env token, user 1's).
+ * Without a credential store (`credentials`), `spawnRefresh(seq)` and `spawnRefresh(seq, userId)` with no `userEnv` are
+ * the single-user child: the env token and the environment above, exactly as before. With a credential store EVERY
+ * child holds a run credential (`credentials.issue(userId)`, run-credentials.js) as its INGEST_TOKEN instead of the env
+ * token: it acts for that user only, is read-only (the refresh pass only reads), is never written anywhere, and is
+ * revoked when the child ends (exit, error or failed start). The owner's child too (`ownerId`: the user a call that names
+ * none is for): once a password exists the env token is no identity on the person routes (/food, /journal), a run
+ * credential is, and in open mode it resolves to the same user 1, so the owner's child reads what it always did.
+ * With `userEnv(userId)` returning a map, that user's child also gets those variables on top (HC_DATA_DIR, HC_FILES_DIR,
+ * HC_SITE_DIR, HC_BUILD_DIR: lib/user-paths.mjs); `userEnv` returning null (user 1) keeps the plain environment. A user
+ * with per-user roots but no credential store is refused (it would otherwise run on the env token, user 1's).
  * @param {{ script?: string, env?: NodeJS.ProcessEnv, port?: number, nodePath?: string, log?: (line: string) => void,
- *   userEnv?: ((userId: number) => Record<string, string> | null) | null,
+ *   userEnv?: ((userId: number) => Record<string, string> | null) | null, ownerId?: number,
  *   credentials?: { issue: (userId: number) => { token: string, revoke: () => void } } | null }} options
  * @returns {(seq: number, userId?: number) => Spawned}
  */
-export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = process.env, port = 8088, nodePath = process.execPath, log = console.log, userEnv = null, credentials = null }) {
+export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = process.env, port = 8088, nodePath = process.execPath, log = console.log, userEnv = null, credentials = null, ownerId }) {
   const childEnv = { ...childEnvOf(env), INGEST_URL: env.INGEST_URL || `http://127.0.0.1:${port}` }
   return function spawnRefresh (seq, userId) {
-    const extra = userId !== undefined && userEnv ? userEnv(userId) : null
+    const forUser = userId ?? ownerId
+    const extra = forUser !== undefined && userEnv ? userEnv(forUser) : null
     let runEnv = childEnv
     let revoke = () => {}
-    if (extra) {
-      if (!credentials) throw new Error('a per-user build needs a run credential store')
-      const run = credentials.issue(/** @type {number} */ (userId))
+    if (extra && !credentials) throw new Error('a per-user build needs a run credential store')
+    if (credentials && forUser !== undefined) {
+      const run = credentials.issue(forUser)
       revoke = run.revoke
-      runEnv = { ...childEnv, ...extra, INGEST_TOKEN: run.token }
+      runEnv = { ...childEnv, ...(extra ?? {}), INGEST_TOKEN: run.token }
     }
     /** @type {import('node:child_process').ChildProcess} */
     let child
@@ -130,7 +136,7 @@ export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = p
     const exited = new Promise((resolve) => {
       child.once('error', (err) => {
         revoke()
-        log(JSON.stringify({ event: 'build_spawn_failed', seq, ...(userId !== undefined ? { user: userId } : {}), code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: err.message }))
+        log(JSON.stringify({ event: 'build_spawn_failed', seq, ...(userId !== undefined && userId !== ownerId ? { user: userId } : {}), code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: err.message }))
         resolve({ code: null, signal: null })
       })
       child.once('exit', (code, signal) => { revoke(); resolve({ code, signal }) })
@@ -203,6 +209,8 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
   /** @param {number} seq @param {number} [userId] */
   function request (seq, userId) {
     if (stopped) return
+    // ONE key for the owner: a click (no user named) and the timer (the owner's id) are the same queue entry, so they coalesce
+    if (userId === undefined) userId = ownerId
     if (running) {
       const next = Math.max(queued.get(userId) ?? 0, seq)
       queued.set(userId, next)
@@ -226,24 +234,41 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
 
     /**
      * One run `bootDelayMs` after the call, then one every `intervalMs`. Single-user: each for `currentSeq()`.
-     * Per user: `dueUsers()` answers who is due ([{ userId, seq }], at each user's current seq) on every tick; a lookup
-     * that fails is logged and the next tick tries again, and a tick that arrives while the previous lookup still
-     * runs is skipped.
-     * @param {{ intervalMs: number, currentSeq?: () => number, dueUsers?: () => Promise<{ userId: number, seq: number }[]>, bootDelayMs?: number }} options */
-    startTimer ({ intervalMs, currentSeq, dueUsers, bootDelayMs = BOOT_BUILD_DELAY_MS }) {
+     * Per user: `dueUsers()` answers who is due ([{ userId, seq }], at each user's current seq) on every tick.
+     * With `currentSeq` AND `dueUsers` the owner's build is requested FIRST on every tick, independent of the lookup, and
+     * `dueUsers`' answer for the owner is ignored: a lookup that fails, or hangs, never stops the owner's periodic build. A
+     * lookup that does not settle within `lookupTimeoutMs` is logged (`build_users_timeout`) and given up (its late answer is
+     * dropped), which releases the next tick; a lookup that fails is logged and the next tick tries again; a tick that arrives
+     * while the previous lookup still runs is skipped.
+     * @param {{ intervalMs: number, currentSeq?: () => number, dueUsers?: () => Promise<{ userId: number, seq: number }[]>, bootDelayMs?: number,
+     *   lookupTimeoutMs?: number }} options */
+    startTimer ({ intervalMs, currentSeq, dueUsers, bootDelayMs = BOOT_BUILD_DELAY_MS, lookupTimeoutMs = LOOKUP_TIMEOUT_MS }) {
       let ticking = false
       const tick = () => {
         if (!dueUsers) {
           if (currentSeq) request(currentSeq())
           return
         }
+        if (currentSeq) request(currentSeq(), ownerId)
         if (ticking) return
         ticking = true
-        dueUsers().then((due) => {
-          for (const { userId, seq } of due) request(seq, userId)
-        }).catch((err) => {
-          log(JSON.stringify({ event: 'build_users_failed', message: /** @type {Error} */ (err).message }))
-        }).finally(() => { ticking = false })
+        let settled = false
+        /** @param {() => void} fn */
+        const once = (fn) => { if (settled) return; settled = true; clearTimer(deadline); ticking = false; fn() }
+        const deadline = setTimer(() => {
+          once(() => log(JSON.stringify({ event: 'build_users_timeout', timeoutMs: lookupTimeoutMs })))
+        }, lookupTimeoutMs)
+        deadline.unref?.()
+        /** @type {Promise<{ userId: number, seq: number }[]>} */
+        let lookup
+        try { lookup = Promise.resolve(dueUsers()) } catch (err) { lookup = Promise.reject(err) }
+        lookup.then((due) => {
+          once(() => {
+            for (const { userId, seq } of due) if (!(currentSeq && userId === ownerId)) request(seq, userId)
+          })
+        }, (err) => {
+          once(() => log(JSON.stringify({ event: 'build_users_failed', message: /** @type {Error} */ (err).message })))
+        })
       }
       const boot = setTimer(tick, bootDelayMs)
       const repeat = setRepeat(tick, intervalMs)

@@ -120,8 +120,9 @@ async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
   if (sub !== 'add' && sub !== 'list' && sub !== 'revoke') throw new UsageError('token needs add, list or revoke')
   if (!tokens) throw new Error('run needs a pool or a token store')
   if (sub === 'revoke') {
-    if (args.length !== 1 || !/^[1-9][0-9]{0,15}$/.test(args[0])) throw new UsageError('token revoke takes one argument: the token id (see token list)')
-    const id = Number(args[0])
+    // a safe positive integer only: Number() of a longer id would round to its neighbour and revoke the wrong token
+    const id = args.length === 1 && /^[1-9][0-9]{0,15}$/.test(args[0]) ? Number(args[0]) : NaN
+    if (!Number.isSafeInteger(id)) throw new UsageError('token revoke takes one argument: the token id (see token list)')
     const done = await tokens.revoke(id, new Date())
     if (done === 'missing') {
       stderr.write(`no token ${id}\n`)

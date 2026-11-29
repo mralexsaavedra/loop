@@ -707,6 +707,8 @@ async function main () {
       // the owner (as before) and every other user in use (build-users-db.js); in open single-user mode only the owner
       builder?.startTimer({
         intervalMs: build.refreshMinutes * 60_000,
+        // the owner first, from memory: a database lookup that fails or hangs never stops the owner's periodic build
+        currentSeq: () => statusFor(DEFAULT_USER_ID).currentSeq(),
         dueUsers: createDueUsers({
           ownerId: DEFAULT_USER_ID,
           statusFor,

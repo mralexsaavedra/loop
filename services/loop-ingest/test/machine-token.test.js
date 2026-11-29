@@ -144,10 +144,38 @@ test('a failing last-used write never fails the request and logs no secret; a fa
   await assert.rejects(createTokenResolver({ store: failingFind, log: () => {} })(token), /db down/)
 })
 
-test('the seam: a request nobody authenticated acts for user 1 (the pre-token behaviour), setMachineUser rebinds it', () => {
-  const r = req(undefined)
-  assert.equal(machineUserId(r), DEFAULT_USER_ID)
+test('the seam fails closed: a request the bearer check never bound is an error, never user 1; setMachineUser binds it; every route that asks for the user answers 500 for such a request', async () => {
+  const r = /** @type {any} */ ({ headers: {} })
+  assert.throws(() => machineUserId(r), /bearer check/)
+  assert.throws(() => isInstallOwner(r), /bearer check/)
+  assert.throws(() => machineUserId(undefined), /bearer check/)
   setMachineUser(r, 3)
   assert.equal(machineUserId(r), 3)
   assert.throws(() => setMachineUser(r, 0), TypeError)
+  // a route whose check forgot to bind (a stand-in that only says yes) is a 500 and acts for nobody
+  const { createHandler } = await import('../src/server.js')
+  const { createExportHandler } = await import('../src/export.js')
+  const http = (await import('node:http')).default
+  /** @type {unknown[]} */
+  const queries = []
+  const pool = /** @type {any} */ ({ query: async (/** @type {string} */ sql) => { queries.push(sql); return { rows: [] } } })
+  const unbound = () => true
+  const server = http.createServer(createHandler({
+    token: 'x'.repeat(40), checkBearer: unbound, maxBodyBytes: 1000, pool, ping: async () => {},
+    insertRawPayload: async () => { queries.push('insert'); return { id: 1, received_at: 'x' } },
+    syncStatus: { health: () => ({}) }, stravaEnabled: false, stravaSync: null, identify: async () => ({ userId: 1 }),
+    foodRoutes: { handle: async () => false }, syncRoutes: /** @type {any} */ ({}),
+    handleExport: createExportHandler({ pool, token: 'x'.repeat(40), checkBearer: unbound, log: () => {} }),
+    handleStravaExport: async () => {}, handleAthleteExport: async () => {}
+  }))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)))
+  const quiet = console.error
+  console.error = () => {}
+  try {
+    const base = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`
+    assert.equal((await fetch(`${base}/export/raw?automation=a`)).status, 500)
+    assert.equal((await fetch(`${base}/ingest/health-auto-export`, { method: 'POST', body: '{}' })).status, 500)
+    assert.equal((await fetch(`${base}/sync/strava`, { method: 'POST' })).status, 500)
+    assert.deepEqual(queries, [], 'nothing acted for the owner')
+  } finally { console.error = quiet; server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) }
 })

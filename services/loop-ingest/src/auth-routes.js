@@ -98,12 +98,13 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
     if (keys.length !== 2 || !keys.includes('username') || !keys.includes('password') || typeof body.username !== 'string' || typeof body.password !== 'string') throw httpError(400, 'bad_request')
     // the budget is taken BEFORE the password is checked (parallel guesses cannot beat the cap) and given back on a success
     const usernameKey = normalizeUsername(body.username) ?? `?${body.username.slice(0, 64).toLowerCase()}`
-    if (!byUsername.take(usernameKey)) {
+    const slot = byUsername.reserve(usernameKey)
+    if (!slot) {
       log(JSON.stringify({ event: 'login_rate_limited', by: 'username', remote }))
       throw httpError(429, 'rate_limited')
     }
     const session = await auth.login(body.username, body.password, req)
-    if (session) byUsername.refund(usernameKey)
+    if (session) slot.refund()
     if (!session) {
       log(JSON.stringify({ event: 'login_failed', remote }))
       throw httpError(401, 'invalid_credentials')

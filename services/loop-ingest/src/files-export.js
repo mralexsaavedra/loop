@@ -40,14 +40,14 @@
  * sha256 is cached per path, keyed by (size, mtimeMs): a manifest polled every 2 s by a waiting client stats the
  * files but hashes only what changed. Logs carry counts and byte sizes, never a path (document names are
  * personal) nor any content; a listed file the manifest could not open is one `export_file_skipped` line per reason
- * ({code, count}: EACCES, ELOOP, ENOENT, not_file, changed, outside).
+ * ({code, count}: EACCES, ELOOP, ENOENT, not_file, changed, outside). A line names `user` only for a user other than the owner.
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { writeJson } from './http.js'
-import { isInstallOwner, machineUserId, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
+import { DEFAULT_USER_ID, isInstallOwner, machineUserId, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
 
 export const EXPORT_DIRS = Object.freeze(['extract', 'profile', 'foodlog', 'files/documents', 'files/manuals'])
 export const MAX_EXPORT_PATH = 1024
@@ -326,6 +326,9 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
   /** @param {Res} res @param {number} status @param {string} error @param {import('node:http').OutgoingHttpHeaders} [extra] */
   const fail = (res, status, error, extra = {}) => writeJson(res, status, { error }, { ...NO_STORE, ...extra })
 
+  /** The `user` field of a log line: only for a user other than the owner (the owner's lines are what they always were). @param {number} userId */
+  const who = (userId) => (userId !== DEFAULT_USER_ID ? { user: userId } : {})
+
   /** @param {Req} req @param {Res} res @param {UserRoots} roots @param {number} userId */
   async function manifest (req, res, roots, userId) {
     req.resume()
@@ -335,14 +338,14 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
     const skipped = new Map()
     const onSkip = (/** @type {string} */ code) => skipped.set(code, (skipped.get(code) ?? 0) + 1)
     const files = await listExportFiles({ dataDir: roots.dataDir, filesDir: roots.filesDir ?? null, cache: cacheOf(userId), fdDir, beforeOpen, onSkip })
-    for (const [code, count] of skipped) log(JSON.stringify({ event: 'export_file_skipped', code, count }))
+    for (const [code, count] of skipped) log(JSON.stringify({ event: 'export_file_skipped', code, count, ...who(userId) }))
     const body = { files: files.map(({ path: p, size, sha256, mtimeMs }) => ({ path: p, size, sha256, mtimeMs })), site: readSiteStatus(roots.siteDir) }
-    log(JSON.stringify({ event: 'export_files', count: files.length, bytes: files.reduce((n, f) => n + f.size, 0) }))
+    log(JSON.stringify({ event: 'export_files', count: files.length, bytes: files.reduce((n, f) => n + f.size, 0), ...who(userId) }))
     writeJson(res, 200, body, NO_STORE)
   }
 
-  /** @param {Req} req @param {Res} res @param {UserRoots} roots @param {URL} url */
-  async function file (req, res, roots, url) {
+  /** @param {Req} req @param {Res} res @param {UserRoots} roots @param {URL} url @param {number} userId */
+  async function file (req, res, roots, url, userId) {
     req.resume()
     const values = url.searchParams.getAll('path')
     const p = values.length === 1 ? values[0] : null
@@ -362,7 +365,7 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
       } else {
         res.end()
       }
-      log(JSON.stringify({ event: 'export_file', bytes: st.size }))
+      log(JSON.stringify({ event: 'export_file', bytes: st.size, ...who(userId) }))
     } finally {
       await handle.close().catch(() => {})
     }
@@ -374,6 +377,8 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
     async handle (req, res, url) {
       const route = url.pathname === '/export/files' ? manifest : url.pathname === '/export/file' ? file : null
       if (!route || !available()) return false
+      /** @type {number | null} */
+      let acting = null
       try {
         if (!(await checkBearer(req))) {
           req.resume()
@@ -383,6 +388,7 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
         // the roots of the TOKEN's user (never a client's choice); without `rootsFor` there is one set of roots, user 1's,
         // which another user's token never reads
         const userId = machineUserId(req)
+        acting = userId
         if (!rootsFor && !isInstallOwner(req)) {
           req.resume()
           fail(res, 403, USER_SCOPE_UNSUPPORTED)
@@ -395,10 +401,10 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
         }
         const roots = rootsFor ? rootsFor(userId) : { dataDir, filesDir, siteDir }
         if (route === manifest) await manifest(req, res, roots, userId)
-        else await file(req, res, roots, url)
+        else await file(req, res, roots, url, userId)
       } catch (err) {
         // the code only: an fs message carries the path
-        log(JSON.stringify({ event: 'export_files_error', code: /** @type {{ code?: string } | null | undefined} */ (err)?.code ?? null }))
+        log(JSON.stringify({ event: 'export_files_error', code: /** @type {{ code?: string } | null | undefined} */ (err)?.code ?? null, ...(acting !== null ? who(acting) : {}) }))
         if (!res.headersSent) fail(res, 500, 'internal')
         else res.destroy()
       }

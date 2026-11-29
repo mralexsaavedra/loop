@@ -300,3 +300,16 @@ test('the usage text lists the token commands', async () => {
   const r = await user(['--help'])
   for (const line of ['token add <username> [label]', 'token list <username>', 'token revoke <id>']) assert.ok(r.out.includes(line), line)
 })
+
+test('token revoke accepts only a safe positive integer: an id above 2^53 is a usage error (exit 2) and revokes nothing, never a neighbour', async () => {
+  const store = memoryAuthStore()
+  const tokens = memoryTokenStore()
+  await tokenRun(['token', 'add', 'owner', 'phone'], store, tokens)
+  for (const id of ['9007199254740992', '9007199254740993', '9999999999999999', '0', '-1', '1.5', '01', '1e3', ' 1']) {
+    const r = await tokenRun(['token', 'revoke', id], store, tokens)
+    assert.deepEqual([r.code, r.out], [2, ''], id)
+  }
+  assert.equal(tokens.rows[0].revokedAt, null, 'nothing was revoked')
+  assert.equal((await tokenRun(['token', 'revoke', '9007199254740991'], store, tokens)).code, 1, 'the largest safe id is accepted (here: no such token, so exit 1)')
+  assert.equal((await tokenRun(['token', 'revoke', '1'], store, tokens)).code, 0)
+})
