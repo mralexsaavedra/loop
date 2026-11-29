@@ -54,12 +54,12 @@ export function parseExportQuery (searchParams) {
  * oldest first, paged by `since_id`. Same bearer check as ingest; logs counts
  * only, never payload contents.
  * @param {{ pool: Parameters<typeof listRawPayloads>[0], token: string, log?: (line: string) => void,
- *   checkBearer?: (req: Req) => boolean }} opts
+ *   checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createExportHandler ({ pool, token, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -86,12 +86,12 @@ export function createExportHandler ({ pool, token, log = console.log, checkBear
  * script, oldest first, paged by `since_id`. Same bearer check and
  * counts-only logging as `/export/raw`; never logs activity field values.
  * @param {{ pool: Parameters<typeof listStravaActivities>[0], token: string, log?: (line: string) => void,
- *   checkBearer?: (req: Req) => boolean }} opts
+ *   checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createStravaExportHandler ({ pool, token, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleStravaExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -116,12 +116,12 @@ export function createStravaExportHandler ({ pool, token, log = console.log, che
  * never a name, a note or the raw payload. Garmin not configured -> 200 [] (an empty source); its optional
  * migration group unavailable -> 503 garmin_unavailable.
  * @param {{ pool: Parameters<typeof listGarminActivities>[0], token: string, configured: boolean, available: () => boolean,
- *   log?: (line: string) => void, checkBearer?: (req: Req) => boolean }} opts
+ *   log?: (line: string) => void, checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createGarminExportHandler ({ pool, token, configured, available, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleGarminExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }

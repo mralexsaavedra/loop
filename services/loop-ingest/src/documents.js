@@ -115,7 +115,7 @@ function sendError (thrown, req, res, log) {
 
 /**
  * @param {{ store: DocumentStore, available?: () => boolean,
- *   checkBearer: (req: import('node:http').IncomingMessage) => boolean, log?: (line: string) => void }} opts
+ *   checkBearer: (req: import('node:http').IncomingMessage) => boolean | Promise<boolean>, log?: (line: string) => void }} opts
  */
 export function createDocumentRoutes ({ store, available = () => true, checkBearer, log = console.log }) {
   /** @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res @param {string} kind */
@@ -144,7 +144,7 @@ export function createDocumentRoutes ({ store, available = () => true, checkBear
       const path = url.pathname
       if (path !== '/documents' && !path.startsWith('/documents/')) return false
       try {
-        if (!checkBearer(req)) throw httpError(401, 'unauthorized')
+        if (!(await checkBearer(req))) throw httpError(401, 'unauthorized')
         const kind = PATH_RE.exec(path)?.[1]
         if (kind === undefined || !DOCUMENT_KINDS.includes(kind)) throw httpError(404, 'not_found')
         if (!available()) throw httpError(503, 'documents_unavailable')

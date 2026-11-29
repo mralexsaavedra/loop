@@ -91,6 +91,17 @@ function mirrored(c, rels) {
 const quiet = () => { const out = /** @type {Quiet} */ ({ logs: [], warns: [] }); out.log = (/** @type {string} */ m) => out.logs.push(m); out.warn = (/** @type {string} */ m) => out.warns.push(m); return out; };
 const noSleep = async () => {};
 
+test('detectServer: 403 (another user\'s machine token: /export/files is install-wide, user 1 only) = host, so the local syncs run', async () => {
+  const other = await fakeServer({ status: 403 });
+  try {
+    const found = await detectServer({ base: other.base, token: TOKEN });
+    assert.equal(found.mode, 'host');
+    assert.equal(found.reason, 'answered HTTP 403');
+  } finally {
+    await other.close();
+  }
+});
+
 test('detectServer: 200 manifest = client, 404 = host, 401 = unauthorized, no server = host', async () => {
   const s = await fakeServer({ files: SERVER_FILES });
   const host = await fakeServer({ status: 404 });

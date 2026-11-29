@@ -5,6 +5,9 @@
  *   node scripts/user.js add <username>           creates a user with NO password (it cannot sign in yet)
  *   node scripts/user.js set-password <username>  sets the user's password (and ends every session of that user)
  *   node scripts/user.js list                     usernames, whether a password is set, created date
+ *   node scripts/user.js token add <username> [label]  issues a machine token for that user (shown ONCE, on stdout)
+ *   node scripts/user.js token list <username>    id, label, created, last used, revoked (never a token or a hash)
+ *   node scripts/user.js token revoke <id>        revokes a token at once (the next request with it is a 401)
  *
  * In the loop-server image (docker/.env gives it the database settings):
  *     docker compose exec loop-server node services/loop-ingest/scripts/user.js list
@@ -13,13 +16,18 @@
  * The password is NEVER an argument (a shell history or a process list would keep it): on a terminal it is asked
  * twice without echo; with a piped stdin it is the whole input minus one trailing newline
  * (`printf '%s' "$PW" | docker compose exec -T loop-server node ... set-password andrea`). It is never printed or
- * logged, and neither is any hash. 12 to 256 characters; usernames are lowercase [a-z0-9._-], 1 to 64.
+ * logged, and neither is any hash. A machine token (the Shortcut / Health Auto Export upload, a coach clone) is 32 random
+ * bytes the database keeps only as a SHA-256: `token add` prints it once, alone, on stdout (everything else it says goes
+ * to stderr, so `TOKEN=$(... token add andrea phone)` captures just the token); nothing can show it again, a lost one is
+ * revoked and replaced. 12 to 256 characters; usernames are lowercase [a-z0-9._-], 1 to 64.
  * Setting the first password ends the open single-user mode: from then on the page needs a login (the running
  * server notices within a couple of seconds). Exit 0 = done, 1 = failed, 2 = bad usage.
  */
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createAuthStore } from '../src/auth-db.js'
+import { createMachineTokenStore } from '../src/machine-token-db.js'
+import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
 import { createAuthService } from '../src/sessions.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
 
@@ -28,9 +36,14 @@ export const USAGE = `Usage: node scripts/user.js <command>
   add <username>            create a user without a password
   set-password <username>   set the password (asked twice on a terminal, or the piped stdin); ends that user's sessions
   list                      usernames, whether a password is set, created date
+  token add <username> [label]   issue a machine token for that user: printed once, alone, on stdout (label: up to 64 characters)
+  token list <username>          the user's tokens: id, label, created, last used, revoked (never a token or a hash)
+  token revoke <id>              revoke a token at once
   -h, --help                this help
 
 Usernames: lowercase letters, digits, dot, underscore, dash (1-64). Passwords: ${PASSWORD_MIN}-${PASSWORD_MAX} characters, never an argument.`
+
+const LABEL_MAX = 64
 
 /** A usage failure: exit 2, the message is safe to print (it never holds an argument). */
 class UsageError extends Error {}
@@ -94,15 +107,61 @@ async function readPiped (stdin) {
   return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '')
 }
 
+/** @param {Date | null} at @returns {string} */
+const stamp = (at) => (at ? at.toISOString().slice(0, 19) + 'Z' : '-')
+
+/**
+ * `token add | list | revoke`. The token is the ONLY thing `add` writes to stdout; the confirmation goes to stderr.
+ * @param {string[]} args after `token` @param {import('../src/auth-db.js').AuthStore} store
+ * @param {import('../src/machine-token-db.js').MachineTokenStore | null} tokens @param {{ out: (line: string) => void, stderr: NodeJS.WritableStream }} io
+ * @returns {Promise<number>}
+ */
+async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
+  if (sub !== 'add' && sub !== 'list' && sub !== 'revoke') throw new UsageError('token needs add, list or revoke')
+  if (!tokens) throw new Error('run needs a pool or a token store')
+  if (sub === 'revoke') {
+    if (args.length !== 1 || !/^[1-9][0-9]{0,15}$/.test(args[0])) throw new UsageError('token revoke takes one argument: the token id (see token list)')
+    const id = Number(args[0])
+    const done = await tokens.revoke(id, new Date())
+    if (done === 'missing') {
+      stderr.write(`no token ${id}\n`)
+      return 1
+    }
+    out(done === 'revoked' ? `token ${id} revoked: the next request with it is refused` : `token ${id} was already revoked`)
+    return 0
+  }
+  if (sub === 'list' ? args.length !== 1 : args.length < 1 || args.length > 2) throw new UsageError(sub === 'list' ? 'token list takes one argument: the username' : 'token add takes the username and an optional label')
+  const username = normalizeUsername(args[0])
+  if (username == null) throw new UsageError('a username is lowercase letters, digits, dot, underscore or dash, 1 to 64 characters')
+  const user = await store.findUserByUsername(username)
+  if (!user) {
+    stderr.write(`no user ${username}: create it first with add ${username}\n`)
+    return 1
+  }
+  if (sub === 'list') {
+    out('id\tlabel\tcreated\tlast used\trevoked')
+    for (const t of await tokens.listForUser(user.id)) out(`${t.id}\t${t.label || '-'}\t${stamp(t.createdAt)}\t${stamp(t.lastUsedAt)}\t${stamp(t.revokedAt)}`)
+    return 0
+  }
+  const label = args[1] ?? ''
+  // a label is shown in `token list`, one line per token: printable, no tab or newline
+  if (label.length > LABEL_MAX || /[\u0000-\u001f\u007f]/.test(label)) throw new UsageError(`a label is at most ${LABEL_MAX} characters, without control characters`)
+  const token = newMachineToken()
+  const { id } = await tokens.add({ userId: user.id, tokenHash: hashMachineToken(token), label })
+  stderr.write(`token ${id} for ${username}${label ? ` (${label})` : ''}: shown once below, store it now (it cannot be shown again; revoke it with token revoke ${id})\n`)
+  out(token)
+  return 0
+}
+
 /**
  * Runs one command. `io` is injectable for the tests (`store` replaces the database one, so they need no database);
  * the entry point passes the real pool.
  * @param {string[]} argv the arguments after the script name
- * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
+ * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, tokenStore?: import('../src/machine-token-db.js').MachineTokenStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
  *   params?: import('../src/password.js').ScryptParams }} io
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, store: injected, stdin, stdout, stderr, params }) {
+export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -119,6 +178,7 @@ export async function run (argv, { pool, store: injected, stdin, stdout, stderr,
       for (const u of users) out(`${u.username}\t${u.hasPassword ? 'set' : 'not set'}\t${u.createdAt.toISOString().slice(0, 10)}`)
       return 0
     }
+    if (command === 'token') return await tokenCommand(rest, store, injectedTokens ?? (pool ? createMachineTokenStore(pool) : null), { out, stderr })
     if (command !== 'add' && command !== 'set-password') throw new UsageError('unknown command')
     // exactly one argument, the username: a password given here is refused without being echoed
     if (rest.length !== 1) throw new UsageError(`${command} takes one argument: the username (the password is never an argument)`)

@@ -11,6 +11,7 @@ import { Readable, Writable } from 'node:stream'
 import { run } from '../scripts/user.js'
 import { verifyPassword } from '../src/password.js'
 import { memoryAuthStore, FAST_SCRYPT } from './auth-helper.js'
+import { hashMachineToken, isMachineToken } from '../src/machine-tokens.js'
 
 const PW = 'andrea has a long password'
 
@@ -200,4 +201,102 @@ test('a store that fails answers exit 1 with one line, never a stack, and a miss
   const r = await user(['list'])
   assert.equal(r.code, 1)
   assert.match(r.err, /the database has no login tables yet/)
+})
+
+/** An in-memory machine-token store with the contract of machine-token-db.js. */
+function memoryTokenStore () {
+  /** @type {{ id: number, userId: number, hash: string, label: string, createdAt: Date, lastUsedAt: Date | null, revokedAt: Date | null }[]} */
+  const rows = []
+  return {
+    rows,
+    /** @param {{ userId: number, tokenHash: Buffer, label: string }} t */
+    async add (t) { rows.push({ id: rows.length + 1, userId: t.userId, hash: t.tokenHash.toString('hex'), label: t.label, createdAt: new Date('2030-03-04T05:06:07Z'), lastUsedAt: null, revokedAt: null }); return { id: rows.length } },
+    /** @param {number} userId */
+    async listForUser (userId) { return rows.filter((r) => r.userId === userId).map(({ hash: _h, userId: _u, ...r }) => r) },
+    /** @param {number} id @param {Date} now */
+    async revoke (id, now) {
+      const r = rows.find((x) => x.id === id)
+      if (!r) return 'missing'
+      if (r.revokedAt) return 'already'
+      r.revokedAt = now
+      return 'revoked'
+    }
+  }
+}
+
+/** @param {string[]} argv @param {ReturnType<typeof memoryAuthStore>} store @param {ReturnType<typeof memoryTokenStore>} tokenStore */
+async function tokenRun (argv, store, tokenStore) {
+  const stdout = sink(); const stderr = sink()
+  const code = await run(argv, { store: /** @type {any} */ (store), tokenStore: /** @type {any} */ (tokenStore), stdin: Readable.from([]), stdout, stderr, params: FAST_SCRYPT })
+  return { code, out: stdout.text(), err: stderr.text() }
+}
+
+test('token add prints the token once, alone, on stdout; the database gets only its hash; the confirmation is on stderr', async () => {
+  const store = memoryAuthStore()
+  const tokens = memoryTokenStore()
+  await store.addUser('andrea')
+  const r = await tokenRun(['token', 'add', 'andrea', 'iphone shortcut'], store, tokens)
+  assert.equal(r.code, 0)
+  const token = r.out.trimEnd()
+  assert.ok(isMachineToken(token), 'stdout is exactly the token')
+  assert.equal(r.out, token + '\n')
+  assert.deepEqual(tokens.rows.map((t) => [t.userId, t.label, t.hash]), [[2, 'iphone shortcut', hashMachineToken(token).toString('hex')]])
+  assert.ok(!JSON.stringify(tokens.rows).includes(token), 'the token itself is never stored')
+  assert.ok(!r.err.includes(token), 'nor repeated on stderr')
+  assert.match(r.err, /token 1 for andrea \(iphone shortcut\)/)
+  // two tokens are two different secrets; the label is optional
+  const again = await tokenRun(['token', 'add', 'andrea'], store, tokens)
+  assert.notEqual(again.out, r.out)
+  assert.equal(tokens.rows[1].label, '')
+})
+
+test('token add: an unknown user is exit 1 and issues nothing; a bad username, label or argument count is exit 2', async () => {
+  const store = memoryAuthStore()
+  const tokens = memoryTokenStore()
+  const missing = await tokenRun(['token', 'add', 'nobody'], store, tokens)
+  assert.deepEqual([missing.code, missing.out], [1, ''])
+  assert.match(missing.err, /no user nobody/)
+  for (const argv of [['token', 'add'], ['token', 'add', 'owner', 'a', 'b'], ['token', 'add', 'Bad Name'], ['token', 'add', 'owner', 'x'.repeat(65)], ['token', 'add', 'owner', 'tab\there'], ['token'], ['token', 'nope'], ['token', 'list'], ['token', 'revoke'], ['token', 'revoke', 'abc'], ['token', 'revoke', '0'], ['token', 'revoke', '1', '2']]) {
+    const r = await tokenRun(argv, store, tokens)
+    assert.equal(r.code, 2, argv.join(' '))
+    assert.equal(r.out, '')
+  }
+  assert.deepEqual(tokens.rows, [], 'nothing was issued')
+})
+
+test('token list: id, label, created, last used, revoked, for that user only, and never a token or a hash', async () => {
+  const store = memoryAuthStore()
+  const tokens = memoryTokenStore()
+  await store.addUser('andrea')
+  const issued = [(await tokenRun(['token', 'add', 'owner', 'laptop'], store, tokens)).out.trim(), (await tokenRun(['token', 'add', 'andrea', 'phone'], store, tokens)).out.trim()]
+  tokens.rows[1].lastUsedAt = new Date('2030-04-05T06:07:08Z')
+  assert.deepEqual(await tokenRun(['token', 'revoke', '2'], store, tokens), { code: 0, out: 'token 2 revoked: the next request with it is refused\n', err: '' })
+  const mine = await tokenRun(['token', 'list', 'andrea'], store, tokens)
+  assert.equal(mine.code, 0)
+  assert.equal(mine.out, 'id\tlabel\tcreated\tlast used\trevoked\n2\tphone\t2030-03-04T05:06:07Z\t2030-04-05T06:07:08Z\t' + tokens.rows[1].revokedAt?.toISOString().slice(0, 19) + 'Z\n')
+  const owner = await tokenRun(['token', 'list', 'owner'], store, tokens)
+  assert.equal(owner.out, 'id\tlabel\tcreated\tlast used\trevoked\n1\tlaptop\t2030-03-04T05:06:07Z\t-\t-\n')
+  for (const text of [mine.out + mine.err + owner.out + owner.err]) {
+    for (const secret of [...issued, ...tokens.rows.map((t) => t.hash)]) assert.ok(!text.includes(secret))
+  }
+  assert.deepEqual((await tokenRun(['token', 'list', 'nobody'], store, tokens)).code, 1)
+})
+
+test('token revoke: revoked, then already revoked (exit 0, the first date stays), and an unknown id is exit 1', async () => {
+  const store = memoryAuthStore()
+  const tokens = memoryTokenStore()
+  await tokenRun(['token', 'add', 'owner'], store, tokens)
+  assert.equal((await tokenRun(['token', 'revoke', '1'], store, tokens)).code, 0)
+  const first = tokens.rows[0].revokedAt
+  const again = await tokenRun(['token', 'revoke', '1'], store, tokens)
+  assert.deepEqual([again.code, again.out], [0, 'token 1 was already revoked\n'])
+  assert.equal(tokens.rows[0].revokedAt, first)
+  const missing = await tokenRun(['token', 'revoke', '99'], store, tokens)
+  assert.deepEqual([missing.code, missing.out, missing.err], [1, '', 'no token 99\n'])
+})
+
+test('the usage text lists the token commands', async () => {
+  const { user } = harness()
+  const r = await user(['--help'])
+  for (const line of ['token add <username> [label]', 'token list <username>', 'token revoke <id>']) assert.ok(r.out.includes(line), line)
 })

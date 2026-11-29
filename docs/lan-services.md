@@ -299,20 +299,49 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     person shares one address budget (30 attempts per 15 minutes); (3) an anonymous client can lock a NAMED user out:
     8 wrong passwords for `andrea` make every login of `andrea` answer 429 until the window ends (up to 15 minutes), the
     right password included. That is a lock-out of one name, never a way in. The username budget counts failed attempts
-    only: it is taken before the password is checked (parallel guesses cannot beat the cap) and given back when the login
-    succeeds, so a user's own sign-ins never use it up.
+    only: it is taken before the password is checked (parallel guesses cannot beat the cap) and that one attempt is given
+    back when the login succeeds (failures recorded in the same window stay counted), so a user's own sign-ins never use
+    it up.
   - **User script** (`services/loop-ingest/scripts/user.js`; in the image
     `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
     input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
     never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
-    never a hash). Setting the first password ends open mode. A restart with NO password left (for example after restoring a
+    never a hash), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
   - **Not safe yet to add a second user.** Until the per-user page build lands, the baked page itself (`/`, `status.json`,
     the health data in it) is still served WITHOUT a session, and the page has no sign-in screen yet: creating a second
     user, or setting any password, does not protect the page, and the page's own calls (`/api/food/*` …) will answer `401`
     from then on. Use passwords only to try the login routes until the page side and the per-user build ship.
+- <a id="machine-tokens"></a>**Machine tokens (per user).** The clients that are not a person at the page (the iPhone Shortcut or
+  Health Auto Export upload, a coach clone, the server's own refresh child) send `Authorization: Bearer <token>` and act
+  for the user the token belongs to. Two kinds of token exist:
+  - **The env `INGEST_TOKEN` is user 1's token** (the owner's). It is not stored in the database, is compared in constant
+    time, and works exactly as before: an existing Shortcut, coach clone or refresh child keeps working across the upgrade
+    with no change.
+  - **A per-user machine token** (`hct_` plus 43 characters: 32 random bytes) is issued by the operator and belongs to one
+    user. The database keeps only its SHA-256 (`machine_token`, `sql/024_machine_token.sql`: owner user, hash, a short
+    label, created / last-used / revoked times); the token itself is shown once and cannot be shown again, so a lost one is
+    revoked and replaced. Deleting a user deletes their tokens. There is no self service: tokens are made with the user
+    script, `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`:
+    `token add <username> [label]` (prints the token alone on stdout, once; the confirmation goes to stderr, so
+    `TOKEN=$(… token add andrea iphone)` captures only the token), `token list <username>` (id, label, created, last used,
+    revoked; never a token or a hash) and `token revoke <id>` (idempotent; exit 1 for an unknown id).
+  - **Checking.** An unknown, malformed or revoked token is the same `401 {"error":"unauthorized"}` as a wrong env token, with
+    the same audit log line (`reason` `invalid`, `malformed` or `missing`; never the token). Revocation takes effect on the
+    very next request: there is no cache, one indexed lookup by hash per request (the env token costs none). `last_used_at`
+    is written at most once per 5 minutes per token, not per request (the row itself decides, so it holds across
+    processes). A database that cannot be read answers a database token with `500`, never a pass; the env token needs no
+    database.
+  - **What a token can reach.** `POST /ingest/health-auto-export`, `GET /export/raw`, `/export/strava`, `/export/garmin`,
+    `/export/athlete`, `GET` / `PUT /documents/:kind` act for the token's user only (the same automation name, activity id or
+    document kind of two users never meets). **Still user 1 only**, because the data is install-wide until the later
+    tasks: `GET /export/files` and `/export/file` (one data root on disk, until the per-user data root), `POST /sync/strava`,
+    `POST /sync/garmin` and `POST /strava/activities/:id/annotate` (one Strava / Garmin account per install, until per-user
+    providers). Another user's token on these answers `403 {"error":"user_scope_unsupported"}` after the token itself is
+    accepted, and touches nothing: no file is listed or read, no sync runs, nothing is written to Strava. User 1's
+    database tokens and the env token behave as before. The server's own refresh child keeps using the env token (user 1).
 - <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
   person (`HC_INSTANCE` is unchanged, and so is every route in open mode). `app_user` (`id`, `username`, `created_at`) lists the
   people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
@@ -333,11 +362,11 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   is no default user inside a store) and filters its SQL by it. Only the route and composition layers choose the user, in
   one place, `src/tenancy.js` and its callers: the routes a person uses (`/food/*`, `/journal/*`, `POST /sync`,
   `GET /sync/status`) ask the login's `identify(req)` ([below](#login-loops-own-accounts)); the bearer-token routes
-  (`/ingest`, `/export/*`, `/documents/*`, `/sync/strava|garmin`) ask `machineUserId(req)`, which is still user 1 for every
-  token (per-user machine tokens are a later step); `DEFAULT_USER_ID` (1) is for the background work `server.js` wires
+  (`/ingest`, `/export/*`, `/documents/*`, `/sync/strava|garmin`, annotate) ask `machineUserId(req)`, the user of the
+  token the bearer check accepted ([machine tokens](#machine-tokens)); `DEFAULT_USER_ID` (1) is for the background work `server.js` wires
   (the sync loops, the freshness status, the start-up repair).
   Isolation and the upgrade of a single-user database are tested on a real Postgres (`npm run test:pg`:
-  `tenancy.pg.test.js`, `migrations.pg.test.js`; the login: `auth.pg.test.js`).
+  `tenancy.pg.test.js`, `migrations.pg.test.js`; the login: `auth.pg.test.js`; the machine tokens: `machine-token.pg.test.js`).
 
 ## Development / legacy host mode — `services/loop-web` + `services/loop-ingest`
 

@@ -3,6 +3,8 @@ import http from 'node:http'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createBearerCheck } from './auth.js'
+import { createMachineTokenStore } from './machine-token-db.js'
+import { createTokenResolver } from './machine-tokens.js'
 import { createStravaSync, startSyncLoop, isConfigured as stravaConfigured } from './sync.js'
 import { createExportHandler, createStravaExportHandler, createGarminExportHandler } from './export.js'
 import { createGarminSync, startGarminLoop, DEFAULT_GARMIN_SYNC_MINUTES } from './garmin-sync.js'
@@ -23,7 +25,7 @@ import { moveIdentityToDocument } from './profile-db.js'
 import { createDocumentRoutes } from './documents.js'
 import { createFilesExportRoutes } from './files-export.js'
 import { createActivityAnnotator, createStravaAnnotateRoutes } from './strava-annotate.js'
-import { DEFAULT_USER_ID, machineUserId } from './tenancy.js'
+import { DEFAULT_USER_ID, machineUserId, isInstallOwner, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
 import { createAuthStore } from './auth-db.js'
 import { createAuthService } from './sessions.js'
 import { createAuthRoutes } from './auth-routes.js'
@@ -160,7 +162,7 @@ const NO_ROUTES = { handle: async () => false }
 /**
  * createHandler's dependencies (main() wires the real ones, tests fakes).
  * @typedef {{
- *   token?: string | null, checkBearer?: (req: Req) => boolean, maxBodyBytes: number, pool: Queryable,
+ *   token?: string | null, checkBearer?: (req: Req) => boolean | Promise<boolean>, maxBodyBytes: number, pool: Queryable,
  *   ping: (pool: Queryable) => Promise<unknown>,
  *   insertRawPayload: (pool: Queryable, userId: number, record: import('./raw-payload-db.js').RawPayloadRecord) => Promise<{ id: string | number, received_at: unknown }>,
  *   syncStatus: { health: () => object }, stravaEnabled: boolean, stravaSync: { runOnce: () => Promise<{ count: number }> } | null,
@@ -211,7 +213,7 @@ export function createHandler ({
 }) {
   /** @param {Req} req @param {Res} res @param {string} source */
   async function handleIngest (req, res, source) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -328,8 +330,12 @@ export function createHandler ({
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/strava') {
-        if (!checkBearer(req)) {
+        if (!(await checkBearer(req))) {
           send(res, 401, { error: 'unauthorized' })
+          return
+        }
+        if (!isInstallOwner(req)) {
+          send(res, 403, { error: USER_SCOPE_UNSUPPORTED })
           return
         }
         if (!stravaSync) {
@@ -342,8 +348,12 @@ export function createHandler ({
       }
 
       if (req.method === 'POST' && url.pathname === '/sync/garmin') {
-        if (!checkBearer(req)) {
+        if (!(await checkBearer(req))) {
           send(res, 401, { error: 'unauthorized' })
+          return
+        }
+        if (!isInstallOwner(req)) {
+          send(res, 403, { error: USER_SCOPE_UNSUPPORTED })
           return
         }
         if (!garminSync) {
@@ -462,8 +472,9 @@ async function main () {
   // loaded here, not at the top: db.js pulls in the pg driver, which the test run does not install
   const { createPool, migrate, insertRawPayload, ping } = await import('./db.js')
   const pool = createPool(database)
-  // one bearer checker for every token route: its `unauthorized` log lines carry one running count
-  const checkBearer = createBearerCheck(INGEST_TOKEN)
+  // one bearer checker for every token route: its `unauthorized` log lines carry one running count. The env token is
+  // user 1's; any other bearer token is a per-user machine token looked up by its hash (machine-tokens.js)
+  const checkBearer = createBearerCheck(INGEST_TOKEN, { resolveToken: createTokenResolver({ store: createMachineTokenStore(pool) }) })
   const handleExport = createExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleStravaExport = createStravaExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleAthleteExport = createAthleteExportHandler({ pool, token: INGEST_TOKEN, checkBearer })

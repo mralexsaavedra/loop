@@ -259,12 +259,12 @@ export function createAthleteRefresher ({ pool, userId, getAccessToken, fetchImp
 
 /**
  * GET /export/athlete — same bearer check as every /export/* route; logs counts only.
- * @param {{ pool: Queryable, token?: string | null, log?: Log, checkBearer?: (req: Req) => boolean }} options
+ * @param {{ pool: Queryable, token?: string | null, log?: Log, checkBearer?: (req: Req) => boolean | Promise<boolean> }} options
  */
 export function createAthleteExportHandler ({ pool, token, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res */
   return async function handleAthleteExport (req, res) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }

@@ -574,6 +574,16 @@ the terminal without echoing it (the server's `INGEST_TOKEN`; or `INGEST_TOKEN` 
 `GET <url>/export/files` with it and saves `{url, token}` in **`loop-data/server.json`** (the data root's, mode 600,
 gitignored with it). The token is never printed.
 
+The token is the one of the person the clone belongs to: the server's `INGEST_TOKEN` is the owner's (user 1), and any other
+person uses a per-user machine token the operator issues with `user.js token add <username>`
+([`lan-services.md` → Machine tokens](lan-services.md#machine-tokens)); every read and write the clone makes (the exports, the
+owner documents, the annotate call) then acts for that person only. **A non-default user's clone cannot mirror files yet**:
+`/export/files` and `/export/file` serve one install-wide data root and refuse that token with `403`
+(`user_scope_unsupported`), so `npm run connect` answers `ERROR: ... answered HTTP 403 ...; nothing saved` for it. Such a clone
+puts `INGEST_URL` and `INGEST_TOKEN` in the environment or in the clone's `services/loop-ingest/.env` instead, and
+`npm run sync` treats the `403` like a server without the files route: it runs the local syncs, which read that user's own
+`/export/*` and `/documents/*`. `POST /sync/strava|garmin` are refused the same way until providers are per user.
+
 | `GET /export/files` answers | `npm run connect` |
 | --- | --- |
 | `200` | saves it: `Connected: <url> is a LOOP server; saved to loop-data/server.json (mode 600)...`; exit 0 |
@@ -597,6 +607,7 @@ in any terminal.
 | `200` (a container-mode server) | client mode, below |
 | `404` (a host-mode server, or an image from before this route) | every sync script, as before, after `Note: <url>/export/files answered HTTP 404 (no /export/files: a host-mode server); running the local syncs` |
 | `401` | stops with `ERROR: ... refused the ingest token (HTTP 401)`, naming `npm run connect` and `INGEST_TOKEN`; exit 1 |
+| `403` (another user's machine token) | the local syncs, as for any other status: `Note: <url>/export/files answered HTTP 403; running the local syncs` |
 | no answer, another status | every sync script, which warn as before, after `Note: <url>/export/files did not answer (<code>)` / `answered HTTP <n>; running the local syncs` |
 | no token | every sync script, which warn as before |
 

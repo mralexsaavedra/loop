@@ -37,6 +37,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { writeJson } from './http.js'
+import { isInstallOwner, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
 
 export const EXPORT_DIRS = Object.freeze(['extract', 'profile', 'foodlog', 'files/documents', 'files/manuals'])
 export const MAX_EXPORT_PATH = 1024
@@ -296,7 +297,7 @@ export function readSiteStatus (siteDir) {
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
 /**
- * @param {ExportRoots & { available: () => boolean, siteDir: string, checkBearer: (req: Req) => boolean,
+ * @param {ExportRoots & { available: () => boolean, siteDir: string, checkBearer: (req: Req) => boolean | Promise<boolean>,
  *   hashCache?: HashCache, log?: (line: string) => void, fdDir?: string, beforeOpen?: BeforeOpen }} opts
  */
 export function createFilesExportRoutes ({ available, dataDir, filesDir = null, siteDir, checkBearer, hashCache = createHashCache(), log = console.log, fdDir = PROC_FD, beforeOpen = null }) {
@@ -352,9 +353,16 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
       const route = url.pathname === '/export/files' ? manifest : url.pathname === '/export/file' ? file : null
       if (!route || !available()) return false
       try {
-        if (!checkBearer(req)) {
+        if (!(await checkBearer(req))) {
           req.resume()
           fail(res, 401, 'unauthorized')
+          return true
+        }
+        // one data root on disk, owned by user 1 (per-user roots come with the per-user page build): another user's token
+        // never reads it
+        if (!isInstallOwner(req)) {
+          req.resume()
+          fail(res, 403, USER_SCOPE_UNSUPPORTED)
           return true
         }
         if (req.method !== 'GET') {

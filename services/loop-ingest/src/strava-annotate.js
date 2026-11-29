@@ -21,7 +21,7 @@
  */
 import { httpError, readJson, isJson, writeJson, hasControlChars, containsNul } from './http.js'
 import { renameStoredActivity } from './strava-db.js'
-import { assertUserId } from './tenancy.js'
+import { assertUserId, isInstallOwner, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
 
 const ACTIVITY_URL = 'https://www.strava.com/api/v3/activities/'
 const FETCH_TIMEOUT_MS = 15_000
@@ -212,7 +212,7 @@ export function createActivityAnnotator ({ getAccessToken, pool = null, userId, 
 /**
  * The route module (server.js `stravaAnnotateRoutes`): `handle(req, res, url)` → true when it answered.
  * `annotate` is null when Strava is not configured (409 strava not configured, like POST /sync/strava).
- * @param {{ checkBearer: (req: Req) => boolean, annotate: ((id: string, wanted: AnnotateRequest) => Promise<object>) | null }} deps
+ * @param {{ checkBearer: (req: Req) => boolean | Promise<boolean>, annotate: ((id: string, wanted: AnnotateRequest) => Promise<object>) | null }} deps
  * @returns {RouteModule}
  */
 export function createStravaAnnotateRoutes ({ checkBearer, annotate }) {
@@ -220,9 +220,15 @@ export function createStravaAnnotateRoutes ({ checkBearer, annotate }) {
     async handle (req, res, url) {
       const m = ROUTE_RE.exec(url.pathname)
       if (!m) return false
-      if (!checkBearer(req)) {
+      if (!(await checkBearer(req))) {
         req.resume()
         writeJson(res, 401, { error: 'unauthorized' })
+        return true
+      }
+      // the annotator writes to the install's one Strava account and the owner's activity rows: another user's token never does
+      if (!isInstallOwner(req)) {
+        req.resume()
+        writeJson(res, 403, { error: USER_SCOPE_UNSUPPORTED })
         return true
       }
       if (req.method !== 'POST') {
