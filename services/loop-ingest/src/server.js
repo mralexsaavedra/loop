@@ -8,7 +8,7 @@ import { createExportHandler, createStravaExportHandler, createGarminExportHandl
 import { createGarminSync, startGarminLoop, DEFAULT_GARMIN_SYNC_MINUTES } from './garmin-sync.js'
 import { isGarminConfigured, garminKeyExpires } from './garmin.js'
 import { createAthleteExportHandler } from './athlete.js'
-import { createSyncStatus } from './status.js'
+import { createSyncStatus, createStatusFor } from './status.js'
 import { createTriggerWriter, createSyncTrigger, readTriggerSeq } from './trigger.js'
 import { createSyncRoutes } from './sync-routes.js'
 import { buildMode, createBuilder, createRefreshSpawner, readPublishedSeq, DEFAULT_SITE_DIR, DEFAULT_REFRESH_SCRIPT } from './builder.js'
@@ -525,17 +525,7 @@ async function main () {
   // GET /sync/status answers the SESSION's own freshness: the default user's is the live syncStatus above (the
   // Strava / Garmin loops and the build run for it); any other user gets a reader of their own rows (their last
   // Shortcut payload; no provider and no build is theirs yet)
-  /** @type {Map<number, ReturnType<typeof createSyncStatus>>} */
-  const userStatus = new Map()
-  const statusFor = (/** @type {number} */ userId) => {
-    if (userId === DEFAULT_USER_ID) return syncStatus
-    let reader = userStatus.get(userId)
-    if (!reader) {
-      reader = createSyncStatus({ pool, userId, stravaConfigured: false, garminConfigured: false, readTriggerSeq: null })
-      userStatus.set(userId, reader)
-    }
-    return reader
-  }
+  const statusFor = createStatusFor({ pool, defaultUserId: DEFAULT_USER_ID, defaultStatus: syncStatus })
   const syncRoutes = createSyncRoutes({ status: syncStatus, statusFor, trigger: syncTrigger })
 
   // LOOP's own login (sessions.js, auth-routes.js, docs/lan-services.md -> Security). While no user has a password the

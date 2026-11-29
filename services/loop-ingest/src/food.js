@@ -195,6 +195,7 @@ async function offLookup (off, res, url) {
  *   settingsAvailable?: () => boolean, profileAvailable?: () => boolean, allowedHosts?: string[] }} opts
  */
 export function createFoodRoutes ({ store, off, identify, now = Date.now, log = console.log, writeLimit = FOOD_WRITE_LIMIT, summaryLimit = FOOD_SUMMARY_LIMIT, available = () => true, settingsAvailable = () => true, profileAvailable = () => true, allowedHosts = [] }) {
+  if (typeof identify !== 'function') throw new TypeError('identify is required: the routes act for the signed-in user (sessions.js)')
   const writes = createWindowLimiter({ limit: writeLimit, windowMs: 60_000, now })
   const summaries = createWindowLimiter({ limit: summaryLimit, windowMs: 60_000, now })
   const food = createFoodService(store)

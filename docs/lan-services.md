@@ -281,23 +281,34 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     lookup misses. `SameSite=Lax` also keeps the cookie off cross-site `POST /sync`.
   - **Passwords** (`src/password.js`): `node:crypto` scrypt, a random 16-byte salt per password, stored in
     `app_user.password_hash` as `scrypt$N=65536,r=8,p=1$<salt>$<key>` (base64url; 32-byte key; the parameters are in the
-    string, so they can be raised later and old hashes keep verifying, within bounds N ≤ 2^20, r, p ≤ 16); compared with
+    string, so they can be raised later and old hashes keep verifying, within bounds: N a power of two 2^10 to 2^20, r and p ≤ 16, scrypt memory 128·N·r at most 256 MiB and N·r·p at most 2^22; a stored string outside them, such as a damaged or tampered row, is refused before any scrypt runs, so it cannot ask for gigabytes); compared with
     `timingSafeEqual`; `NULL` = the user cannot sign in. An unknown username, or a user without a password, is checked
     against a dummy hash made with the same parameters, so it costs the same work and gives the same answer as a wrong
     password. Passwords are 12 to 256 characters; usernames are lowercase `[a-z0-9._-]`, 1 to 64 characters, and are
     folded to lowercase before any comparison. Nothing secret is ever logged (events carry the client address and, on a
     success, the username) or put in an error body.
-  - **Brute force**: login attempts are limited per client address (30 per 15 minutes) AND per username (8 per 15 minutes),
-    `429 {"error":"rate_limited"}` before any password work (in-memory counters, a restart starts fresh), on top of
-    nginx's `limit_req`. Behind loop-web every request comes from nginx, so the address budget is one shared budget, and
-    someone guessing can use up a username's budget: that locks the person out for the rest of the window, it never lets
-    anybody in.
+  - **Brute force**: login attempts are limited per client address (30 per 15 minutes) AND per username (8 failed
+    attempts per 15 minutes), `429 {"error":"rate_limited"}` before any password work (in-memory counters, a restart
+    starts fresh), on top of nginx's `limit_req`. The address is the one nginx saw the browser at: loop-web sets
+    `X-HC-Client-Address` on every `/api/auth/` request (always overwriting what the browser sent) and the service keys
+    the address budget on it when it is one IP literal, else on the socket peer; so one client's junk requests cannot
+    lock everybody else out. **Residual risks:** (1) a client that reaches the service port directly (loopback-only by
+    default, `INGEST_BIND`) can send any `X-HC-Client-Address`: it can spread its own attempts over many addresses or
+    spend another address's budget, but the per-username cap still holds for every username, so it gains no extra
+    guesses and no way in; (2) behind a TLS tunnel in front of loop-web, nginx sees only the tunnel's address, so every
+    person shares one address budget (30 attempts per 15 minutes); (3) an anonymous client can lock a NAMED user out:
+    8 wrong passwords for `andrea` make every login of `andrea` answer 429 until the window ends (up to 15 minutes), the
+    right password included. That is a lock-out of one name, never a way in. The username budget counts failed attempts
+    only: it is taken before the password is checked (parallel guesses cannot beat the cap) and given back when the login
+    succeeds, so a user's own sign-ins never use it up.
   - **User script** (`services/loop-ingest/scripts/user.js`; in the image
     `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
     input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
     never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
-    never a hash). Setting the first password ends open mode.
+    never a hash). Setting the first password ends open mode. A restart with NO password left (for example after restoring a
+    backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
+    a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
   - **Not safe yet to add a second user.** Until the per-user page build lands, the baked page itself (`/`, `status.json`,
     the health data in it) is still served WITHOUT a session, and the page has no sign-in screen yet: creating a second
     user, or setting any password, does not protect the page, and the page's own calls (`/api/food/*` …) will answer `401`

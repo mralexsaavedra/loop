@@ -65,7 +65,7 @@ test('nginx /api/journal/: ingest /journal/ only, GET/PUT, 16 KB cap, the X-HC-J
   assert.doesNotMatch(j.body, /add_header\s+Access-Control/i, 'never approves a cross-site request');
 });
 
-test('nginx /api/auth/: ingest /auth/ only, GET/POST, 16 KB cap, the X-HC-Auth header and the browser scheme forwarded, cookies never stripped', () => {
+test('nginx /api/auth/: ingest /auth/ only, GET/POST, 16 KB cap, the X-HC-Auth header, the browser scheme and the client address forwarded, cookies never stripped', () => {
   const a = locations(nginx).find((l) => l.spec === '/api/auth/');
   assert.ok(a, 'a prefix location for the login');
   assert.match(a.body, /proxy_pass\s+http:\/\/loop-ingest\/auth\/;/);
@@ -74,7 +74,9 @@ test('nginx /api/auth/: ingest /auth/ only, GET/POST, 16 KB cap, the X-HC-Auth h
   assert.match(a.body, /client_max_body_size 16k;/, 'same cap as the service');
   assert.match(a.body, /proxy_set_header X-HC-Auth \$http_x_hc_auth;/);
   assert.match(a.body, /proxy_set_header Host loop-ingest;/);
+  for (const l of locations(nginx).filter((x) => x.spec !== '/api/auth/')) assert.doesNotMatch(l.body, /X-HC-Client-Address/, `${l.spec} never forwards a client address`);
   assert.match(a.body, /proxy_set_header X-Forwarded-Proto \$hc_forwarded_proto;/, 'ingest reads the scheme only from here');
+  assert.match(a.body, /proxy_set_header X-HC-Client-Address \$remote_addr;/, 'ingest keys its per-address login budget on the address nginx saw (set here, so the browser cannot choose it)');
   assert.match(a.body, /limit_req zone=hc_api burst=\d+ nodelay;/, 'rate limited like every proxied route (ingest adds its own per-address / per-username limit)');
   assert.doesNotMatch(a.body, /add_header\s+Access-Control/i, 'never approves a cross-site request');
   // the session cookie must reach ingest and come back: nothing hides or rewrites it anywhere

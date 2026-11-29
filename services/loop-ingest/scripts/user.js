@@ -36,36 +36,53 @@ Usernames: lowercase letters, digits, dot, underscore, dash (1-64). Passwords: $
 class UsageError extends Error {}
 
 /**
- * The text typed on a terminal without echo: raw mode, one character at a time, Enter ends, Backspace deletes,
- * Ctrl-C aborts. The prompt goes to stderr so stdout stays clean.
- * @param {import('node:tty').ReadStream} stdin @param {NodeJS.WritableStream} stderr @param {string} prompt
- * @returns {Promise<string>}
+ * The hidden-input reader of one terminal session: raw mode, one character at a time, Enter or Ctrl-D ends an entry,
+ * Backspace deletes, Ctrl-C aborts. Characters that arrive after an entry's line ending (a pasted two-line answer, or
+ * a chunk that holds the end of one answer and the start of the next) are kept for the next prompt, never dropped.
+ * The prompt goes to stderr so stdout stays clean; nothing typed is ever written back.
+ * @param {import('node:tty').ReadStream} stdin @param {NodeJS.WritableStream} stderr
+ * @returns {(prompt: string) => Promise<string>}
  */
-function askHidden (stdin, stderr, prompt) {
-  return new Promise((resolve, reject) => {
+function hiddenPrompter (stdin, stderr) {
+  let pending = ''
+  return (prompt) => new Promise((resolve, reject) => {
     stderr.write(prompt)
     stdin.setRawMode(true)
     stdin.resume()
     stdin.setEncoding('utf8')
     let text = ''
-    const done = (/** @type {(value: string) => void} */ finish, /** @type {string} */ value) => {
+    let finished = false
+    const done = (/** @type {() => void} */ settle) => {
+      finished = true
       stdin.removeListener('data', onData)
       stdin.setRawMode(false)
       stdin.pause()
       stderr.write('\n')
-      finish(value)
+      settle()
     }
     /** @param {string} chunk */
-    function onData (chunk) {
-      for (const ch of chunk) {
-        if (ch === '\r' || ch === '\n') return done(resolve, text)
-        if (ch === '\u0003') return done(() => reject(new Error('aborted')), '')
-        if (ch === '\u0004') return done(resolve, text)
+    function consume (chunk) {
+      const chars = [...chunk]
+      for (let i = 0; i < chars.length && !finished; i++) {
+        const ch = chars[i]
+        const rest = () => { pending = chars.slice(i + 1).join('') }
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+          // a CR LF pair is one line ending
+          if (ch === '\r' && chars[i + 1] === '\n') i++
+          rest()
+          return done(() => resolve(text))
+        }
+        if (ch === '\u0003') { pending = ''; return done(() => reject(new Error('aborted'))) }
         if (ch === '\u007f' || ch === '\b') text = text.slice(0, -1)
         else text += ch
       }
     }
+    /** @param {string} chunk */
+    function onData (chunk) { consume(chunk) }
+    const carried = pending
+    pending = ''
     stdin.on('data', onData)
+    if (carried) consume(carried)
   })
 }
 
@@ -78,13 +95,14 @@ async function readPiped (stdin) {
 }
 
 /**
- * Runs one command. `io` and `pool` are injectable for the tests; the entry point passes the real ones.
+ * Runs one command. `io` is injectable for the tests (`store` replaces the database one, so they need no database);
+ * the entry point passes the real pool.
  * @param {string[]} argv the arguments after the script name
- * @param {{ pool: import('../src/db.js').Queryable, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
+ * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
  *   params?: import('../src/password.js').ScryptParams }} io
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, stdin, stdout, stderr, params }) {
+export async function run (argv, { pool, store: injected, stdin, stdout, stderr, params }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -92,7 +110,8 @@ export async function run (argv, { pool, stdin, stdout, stderr, params }) {
       out(USAGE)
       return command === undefined ? 2 : 0
     }
-    const store = createAuthStore(pool)
+    if (!injected && !pool) throw new Error('run needs a pool or a store')
+    const store = injected ?? createAuthStore(/** @type {import('../src/db.js').Queryable} */ (pool))
     if (command === 'list') {
       if (rest.length) throw new UsageError('list takes no arguments')
       const users = await store.listUsers()
@@ -116,13 +135,19 @@ export async function run (argv, { pool, stdin, stdout, stderr, params }) {
       return 0
     }
 
-    // set-password
+    // set-password: the user is checked FIRST, so a missing user is never hidden behind a password complaint (and no
+    // prompt is shown for a user that does not exist)
+    if (!(await store.findUserByUsername(username))) {
+      stderr.write(`no user ${username}: create it first with add ${username}\n`)
+      return 1
+    }
     const tty = /** @type {import('node:tty').ReadStream} */ (/** @type {unknown} */ (stdin))
     /** @type {string} */
     let password
     if (stdin.isTTY) {
-      password = await askHidden(tty, stderr, `New password for ${username}: `)
-      const again = await askHidden(tty, stderr, 'Again: ')
+      const ask = hiddenPrompter(tty, stderr)
+      password = await ask(`New password for ${username}: `)
+      const again = await ask('Again: ')
       if (again !== password) {
         stderr.write('the two passwords differ; nothing changed\n')
         return 1

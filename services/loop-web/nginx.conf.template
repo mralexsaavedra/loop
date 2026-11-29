@@ -133,7 +133,7 @@ server {
     #   - LOOP's own login, /api/auth/* -> ingest /auth/* (login, logout,
     #     session), the same layers with its own X-HC-Auth header; ingest sets
     #     the session cookie (HttpOnly, SameSite=Lax) and rate limits attempts
-    #     per client address and per username. Cookies and Set-Cookie pass
+    #     per client address (X-HC-Client-Address, set below) and per username. Cookies and Set-Cookie pass
     #     through this proxy untouched (nginx's default), so /api/food/,
     #     /api/journal/ and /api/sync* carry the session too.
     # Plus ONE bearer-protected route, for the iOS Shortcut when this server is
@@ -206,6 +206,9 @@ server {
         proxy_set_header X-Forwarded-Host $http_host;
         # https when the browser used it: ingest adds Secure to the session cookie
         proxy_set_header X-Forwarded-Proto $hc_forwarded_proto;
+        # the address nginx saw the browser at, for the login's per-address budget: set here on every request, so a
+        # value the browser sends is replaced (behind a tunnel it is the tunnel's address: one shared budget)
+        proxy_set_header X-HC-Client-Address $remote_addr;
         proxy_connect_timeout 5s;
         proxy_read_timeout 15s;
         proxy_pass http://loop-ingest/auth/;

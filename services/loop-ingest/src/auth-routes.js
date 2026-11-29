@@ -18,13 +18,21 @@
  * `Content-Type: application/json` on login (415), a 16 KB body cap (413), and 405 / 404. No CORS headers anywhere.
  *
  * Brute force: login attempts are counted per client address (addressLimit) AND per folded username
- * (usernameLimit) in a fixed window, 429 rate_limited before any password work. Behind loop-web every request
- * comes from nginx, so the address budget is one shared budget (above one person's use, below a flood), and a
- * guesser can use up a username's budget (the person can sign in again when the window ends: a lock-out, never
- * a way in). The counters are in memory; a restart starts fresh. Every failure is the same 401 invalid_credentials
- * (unknown user, no password, wrong password, a credential no user could have). Nothing secret is logged:
- * only events, the client address and, on success, the username.
+ * (usernameLimit) in a fixed window, 429 rate_limited before any password work. The address is the one loop-web's
+ * nginx forwards in X-HC-Client-Address (it overwrites the header on every /api/auth/ request, so a browser cannot
+ * choose it); without the header, or with anything but one IP literal in it, the socket peer is the key. A client
+ * that reaches this port directly (loopback-only by default) can send any address: that lets it spread its own
+ * attempts over keys or spend a victim address's budget, but it can already do the same by changing its own address
+ * or lock a named user out through the username budget, and every username's cap still holds, so it gains no way in.
+ * Behind a TLS tunnel in front of loop-web, nginx itself sees the tunnel, so all people share that one address budget
+ * (30 failed or successful attempts per 15 minutes). The username budget counts FAILED attempts only: it is taken
+ * before the password is checked (parallel guesses cannot beat the cap) and given back when the login succeeds, so a
+ * user's own sign-ins never lock them out; a guesser can still use up a named user's budget (that user can sign in
+ * again when the window ends: a lock-out, never a way in). The counters are in memory; a restart starts fresh. Every
+ * failure is the same 401 invalid_credentials (unknown user, no password, wrong password, a credential no user could
+ * have). Nothing secret is logged: only events, the client address and, on success, the username.
  */
+import { isIP } from 'node:net'
 import { createWindowLimiter } from './limits.js'
 import { httpError, send, isJson, readJson, hostAllowed, hostOfHeader, writeOriginOk } from './http.js'
 import { normalizeUsername } from './password.js'
@@ -37,6 +45,9 @@ export const LOGIN_USERNAME_LIMIT = 8
 /** The window of both counters. */
 export const LOGIN_WINDOW_MS = 15 * 60_000
 
+/** The header loop-web's nginx sets, on every /api/auth/ request and always overwritten, to the address it saw the browser at. */
+export const CLIENT_ADDRESS_HEADER = 'x-hc-client-address'
+
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
 /** path -> the one method it takes */
@@ -45,6 +56,19 @@ const ROUTES = /** @type {Record<string, string>} */ ({ '/auth/login': 'POST', '
 /** Whether the browser reached nginx over HTTPS. @param {Req} req */
 function viaHttps (req) {
   return req.headers['x-forwarded-proto'] === 'https'
+}
+
+/**
+ * The key of the per-address login budget: the address loop-web forwards in X-HC-Client-Address when it is a single IP
+ * literal, else the socket peer (a request that does not come through loop-web, or a malformed header). Nothing else
+ * in the service trusts the header. Reaching this port directly lets a client choose its own key (see the header
+ * comment: it gains nothing a second address would not, and the per-username budget still caps its guesses).
+ * @param {Req} req
+ */
+export function clientAddress (req) {
+  const forwarded = req.headers[CLIENT_ADDRESS_HEADER]
+  if (typeof forwarded === 'string' && isIP(forwarded) !== 0) return forwarded.toLowerCase()
+  return req.socket?.remoteAddress ?? 'unknown'
 }
 
 /** The Set-Cookie value. @param {string} value @param {number} maxAgeSeconds @param {boolean} secure */
@@ -63,7 +87,7 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
   /** @param {Req} req @param {Res} res */
   async function login (req, res) {
     if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
-    const remote = req.socket?.remoteAddress ?? 'unknown'
+    const remote = clientAddress(req)
     if (!byAddress.take(remote)) {
       log(JSON.stringify({ event: 'login_rate_limited', by: 'address', remote }))
       throw httpError(429, 'rate_limited')
@@ -72,11 +96,14 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
     if (body === null || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, 'bad_request')
     const keys = Object.keys(body)
     if (keys.length !== 2 || !keys.includes('username') || !keys.includes('password') || typeof body.username !== 'string' || typeof body.password !== 'string') throw httpError(400, 'bad_request')
-    if (!byUsername.take(normalizeUsername(body.username) ?? `?${body.username.slice(0, 64).toLowerCase()}`)) {
+    // the budget is taken BEFORE the password is checked (parallel guesses cannot beat the cap) and given back on a success
+    const usernameKey = normalizeUsername(body.username) ?? `?${body.username.slice(0, 64).toLowerCase()}`
+    if (!byUsername.take(usernameKey)) {
       log(JSON.stringify({ event: 'login_rate_limited', by: 'username', remote }))
       throw httpError(429, 'rate_limited')
     }
     const session = await auth.login(body.username, body.password, req)
+    if (session) byUsername.reset(usernameKey)
     if (!session) {
       log(JSON.stringify({ event: 'login_failed', remote }))
       throw httpError(401, 'invalid_credentials')

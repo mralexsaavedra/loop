@@ -67,7 +67,7 @@ the README.
   ([data ownership](lan-services.md#tenancy)), and its store functions take the user id as a required argument
   (`src/tenancy.js`); `test/migrations.test.js` pins that every table of `001`-`015` got its owner.
 - A route that acts for a PERSON gets its user from the login (`identify(req)`, injected: `createFoodRoutes`,
-  `createJournalRoutes` and `createHandler` refuse to run without it); a bearer-token route uses
+  `createJournalRoutes` throw at construction without it; `createHandler` takes it as a dependency); a bearer-token route uses
   `machineUserId(req)`. Route tests pass `openIdentify` (`test/auth-helper.js`: user 1, the open-mode behaviour) or a real
   `createAuthService` over `memoryAuthStore()`; `test/layering.test.js` pins which modules may name which
   ([login](lan-services.md#login-loops-own-accounts)).

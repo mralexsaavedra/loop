@@ -211,6 +211,55 @@ test('login is rate limited per client address (429) whatever the usernames, and
   } finally { await u.close() }
 })
 
+test('the address budget is per CLIENT address: the X-HC-Client-Address loop-web sets, so one client cannot lock everybody out; no / junk header falls back to the socket peer', async () => {
+  const t = await setup({ addressLimit: 2, usernameLimit: 1000 })
+  try {
+    const as = (/** @type {string} */ addr) => ({ 'x-hc-client-address': addr })
+    for (let i = 0; i < 2; i++) assert.equal((await t.login(`ghost${i}`, 'wrong password here!', as('203.0.113.9'))).status, 401)
+    assert.equal((await t.login('andrea', 'andrea has a long password', as('203.0.113.9'))).status, 429, 'that client is over its own budget')
+    const other = await t.login('andrea', 'andrea has a long password', as('198.51.100.7'))
+    assert.equal(other.status, 200, 'another client address is untouched')
+    assert.equal((await t.login('andrea', 'andrea has a long password', as('2001:DB8::1'))).status, 200, 'an IPv6 literal is a key too')
+    // without the header (a direct request) and with junk, the socket peer is the key: ONE shared budget
+    for (const headers of [{}, as('not an address'), as(''), as('203.0.113.9, 198.51.100.7'), as('1.2.3.4:80')]) {
+      t.clock.t += 15 * 60_000
+      assert.equal((await t.login('x1', 'wrong password here!', headers)).status, 401)
+      assert.equal((await t.login('x2', 'wrong password here!', headers)).status, 401)
+      assert.equal((await t.login('x3', 'wrong password here!', headers)).status, 429, JSON.stringify(headers))
+    }
+    // the case of an IPv6 literal does not make a second budget
+    t.clock.t += 15 * 60_000
+    assert.equal((await t.login('y1', 'wrong password here!', as('2001:DB8::1'))).status, 401)
+    assert.equal((await t.login('y2', 'wrong password here!', as('2001:db8::1'))).status, 401)
+    assert.equal((await t.login('y3', 'wrong password here!', as('2001:db8::1'))).status, 429)
+  } finally { await t.close() }
+})
+
+test('the per-username budget counts FAILED attempts: any number of successful logins never locks a user out, a success clears their failures, and failures are still capped', async () => {
+  const t = await setup({ addressLimit: 1000, usernameLimit: 3 })
+  try {
+    for (let i = 0; i < 10; i++) assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200, `success ${i}`)
+    assert.equal((await t.login('andrea', 'wrong password here!')).status, 401)
+    assert.equal((await t.login('andrea', 'wrong password here!')).status, 401)
+    assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200, 'a success under the cap')
+    // the success cleared the two failures: three more are allowed, the fourth attempt is refused unseen
+    for (let i = 0; i < 3; i++) assert.equal((await t.login('ANDREA', 'wrong password here!')).status, 401, `failure ${i}`)
+    const over = await t.login('andrea', 'andrea has a long password')
+    assert.deepEqual([over.status, over.body], [429, { error: 'rate_limited' }], 'an anonymous client can lock a named user out for the window')
+    assert.equal(over.headers['set-cookie'], undefined)
+    t.clock.t += 15 * 60_000
+    assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200)
+  } finally { await t.close() }
+})
+
+test('parallel guesses cannot beat the per-username cap: the budget is taken before the password is checked', async () => {
+  const t = await setup({ addressLimit: 1000, usernameLimit: 3 })
+  try {
+    const rs = await Promise.all(Array.from({ length: 10 }, () => t.login('andrea', 'wrong password here!')))
+    assert.deepEqual(rs.map((r) => r.status).sort(), [401, 401, 401, 429, 429, 429, 429, 429, 429, 429])
+  } finally { await t.close() }
+})
+
 test('a rate-limited attempt does no password work (nothing to time)', async () => {
   let checks = 0
   const t = await setup({ addressLimit: 1, verify: async () => { checks++; return false } })

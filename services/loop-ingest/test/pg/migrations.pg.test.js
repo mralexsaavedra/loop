@@ -195,7 +195,8 @@ test('an applied migration edited afterwards refuses the start with a clear mess
     assert.match(err.message, /never edit an applied migration; add a new sql\/ file instead/)
     return true
   })
-  const { rows: [{ locks }] } = await pool.query("SELECT count(*)::int AS locks FROM pg_locks WHERE locktype = 'advisory'")
+  // this database's locks only: pg_locks is server-wide and other test files migrate their own databases in parallel
+  const { rows: [{ locks }] } = await pool.query("SELECT count(*)::int AS locks FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
   assert.equal(locks, 0, 'the advisory lock was released')
 }))
 

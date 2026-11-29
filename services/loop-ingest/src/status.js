@@ -287,3 +287,28 @@ export function createSyncStatus ({ pool, userId, stravaConfigured, garminConfig
     }
   }
 }
+
+/**
+ * GET /sync/status's per-user readers (server.js passes the result to createSyncRoutes as `statusFor`): the default
+ * user's is the LIVE `defaultStatus` (the Strava / Garmin loops and the build run for that user); any other user gets a
+ * reduced reader of their own rows, built once and kept: their last Shortcut payload and their own sync_status row.
+ * No provider and no build is theirs yet, so those fields stay at their idle values. A bad id throws (assertUserId),
+ * which the route turns into a 500, never another user's snapshot.
+ * @param {{ pool: import('./db.js').Queryable, defaultUserId: number, defaultStatus: Pick<ReturnType<typeof createSyncStatus>, 'snapshot'>,
+ *   now?: () => number, log?: (line: string) => void }} options
+ * @returns {(userId: number) => Pick<ReturnType<typeof createSyncStatus>, 'snapshot'>}
+ */
+export function createStatusFor ({ pool, defaultUserId, defaultStatus, now, log }) {
+  /** @type {Map<number, ReturnType<typeof createSyncStatus>>} */
+  const readers = new Map()
+  return (userId) => {
+    assertUserId(userId)
+    if (userId === defaultUserId) return defaultStatus
+    let reader = readers.get(userId)
+    if (!reader) {
+      reader = createSyncStatus({ pool, userId, stravaConfigured: false, garminConfigured: false, readTriggerSeq: null, ...(now ? { now } : {}), ...(log ? { log } : {}) })
+      readers.set(userId, reader)
+    }
+    return reader
+  }
+}

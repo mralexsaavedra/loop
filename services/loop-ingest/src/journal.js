@@ -135,6 +135,7 @@ function behaviorsOf (disabled) {
  *   summaryLimit?: number, available?: () => boolean, allowedHosts?: string[] }} options
  */
 export function createJournalRoutes ({ store, identify, now = Date.now, log = console.log, writeLimit = JOURNAL_WRITE_LIMIT, summaryLimit = JOURNAL_SUMMARY_LIMIT, available = () => true, allowedHosts = [] }) {
+  if (typeof identify !== 'function') throw new TypeError('identify is required: the routes act for the signed-in user (sessions.js)')
   const writes = createWindowLimiter({ limit: writeLimit, windowMs: 60_000, now })
   const summaries = createWindowLimiter({ limit: summaryLimit, windowMs: 60_000, now })
 

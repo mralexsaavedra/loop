@@ -242,6 +242,8 @@ export function createFront({ siteDir, ingestPort }) {
     if (route.forwardHost) headers['x-forwarded-host'] = req.headers.host;
     // nginx's $hc_forwarded_proto: https only when the tunnel in front said so, else the scheme this front saw (plain http)
     if (route.forwardProto) headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    // nginx's `proxy_set_header X-HC-Client-Address $remote_addr` (the auth block): always the address this front saw, never the browser's value
+    if (route.forwardProto) headers['x-hc-client-address'] = req.socket.remoteAddress ?? '';
     if (!route.body) {
       delete headers['content-length'];
       delete headers['content-type'];
