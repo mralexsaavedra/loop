@@ -31,6 +31,14 @@ export const en = {
     hint: 'The language of this page. Changing it rebuilds the page.',
     rebuilding: 'Saved. The page is rebuilding in the new language: reload it in a minute or two.',
   },
+  // the account (only when the server has logins and a session is open: client/signin.ts, `window.HCAuth`)
+  account: {
+    heading: 'Account',
+    signedInAs: 'Signed in as {name}',
+    signOut: 'Sign out',
+    signingOut: 'Signing out…',
+    failed: 'Could not sign out. Try again.',
+  },
   open: 'Open profile',
   // the initials button's name starts with what it shows (WCAG 2.5.3 Label in Name)
   openIni: '{initials}, open profile',
@@ -118,6 +126,13 @@ export const es = {
     options: { es: 'Español', en: 'English' },
     hint: 'El idioma de esta página. Al cambiarlo, la página se regenera.',
     rebuilding: 'Guardado. La página se está regenerando en el nuevo idioma: recárgala en un par de minutos.',
+  },
+  account: {
+    heading: 'Cuenta',
+    signedInAs: 'Sesión iniciada como {name}',
+    signOut: 'Cerrar sesión',
+    signingOut: 'Cerrando sesión…',
+    failed: 'No se pudo cerrar la sesión. Inténtalo de nuevo.',
   },
   open: 'Abrir perfil',
   openIni: '{initials}, abrir perfil',

@@ -113,6 +113,9 @@ El **avatar** redondo de la barra superior abre tu perfil:
 - **Cuerpo, Material, Dispositivos, Próximas pruebas, Suplementación**: salen de tu archivo de perfil y de Strava
   (nombre, foto, bicis, zapatillas, los dispositivos con los que se registraron tus actividades). La edad se
   calcula a partir de tu fecha de nacimiento. El peso es tu último pesaje.
+- **Cuenta** (solo si tu servidor tiene el inicio de sesión activado): con qué usuario has iniciado sesión y un botón
+  **Cerrar sesión**. Cuando la sesión caduca, la página te pide iniciar sesión de nuevo; si el servidor no lo tiene
+  activado, nunca lo ves.
 
 Cómo está hecho: [perfil](../profile.md) (en inglés), [entrevista inicial](../onboarding.es.md).
 

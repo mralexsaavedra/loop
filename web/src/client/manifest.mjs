@@ -91,7 +91,9 @@ export const CLIENT_SCRIPTS = [
     provides: [],
     requires: ['DETAIL', 'HC', 'HCDay', 'HCProgram', 'HC_FMT', 'I18N_DATE', 'I18N_SCORE', 'LOCALE', 'SCORES'],
   },
-  { file: 'profile.ts', provides: ['HCProfile'], requires: ['HC', 'HCSettings', 'HCViews', 'I18N_PROFILE', 'LOCALE', 'PROFILE'] },
+  // before profile.ts: its sheet shows "Sign out" from the session state (window.HCAuth); the check itself is async
+  { file: 'signin.ts', provides: ['HCAuth'], requires: ['HC', 'I18N_SIGNIN'] },
+  { file: 'profile.ts', provides: ['HCProfile'], requires: ['HC', 'HCAuth', 'HCSettings', 'HCViews', 'I18N_PROFILE', 'LOCALE', 'PROFILE'] },
   { file: 'onboarding.ts', provides: ['HCOnboarding'], requires: ['HC', 'HCViews', 'HC_ENERGY', 'I18N_ONB', 'PROFILE'] },
   { file: 'nav-actions.ts', provides: ['HCActions'], requires: [] },
   {
@@ -120,7 +122,7 @@ export const CLIENT_SCRIPTS = [
     file: 'detail.ts',
     provides: ['HCDetail'],
     requires: [
-      'DETAIL', 'DIALS', 'HC', 'HCDeep', 'HCDetailChart', 'HCDetailState', 'HCNav', 'HCNutri', 'HCProgress', 'HCSettings', 'HCViews', 'HC_FMT', 'I18N_DATE', 'I18N_DETAIL', 'I18N_ONB',
+      'DETAIL', 'DIALS', 'HC', 'HCAuth', 'HCDeep', 'HCDetailChart', 'HCDetailState', 'HCNav', 'HCNutri', 'HCProgress', 'HCSettings', 'HCViews', 'HC_FMT', 'I18N_DATE', 'I18N_DETAIL', 'I18N_ONB',
       'LOCALE', 'NAV', 'SCORES'
     ],
   },

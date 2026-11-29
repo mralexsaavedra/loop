@@ -245,6 +245,7 @@ read these instead of redefining them (a test guards it). Tests load it with `we
 | `lan()` | false when the page is opened from `file://`: every LAN fetch — `/api/food/*`, `/api/journal/*`, `/api/sync/status` + Sync, `/status.json`, the `/manuales/` probe — is skipped there and the page degrades exactly as with the services down, with no console errors; read at call time, no location = served |
 | `jsonApi(base, header, timeoutMs)` | THE fetch wrapper of the LAN JSON APIs (`food-core.ts`: `/api/food` + `X-HC-Food`, `journal.ts`: `/api/journal` + `X-HC-Journal`): `api(method, path, body?)` resolves a 2xx's JSON (`{}` without one), rejects `{code, field, status}` (`offline` / status 0 with no answer, a timeout or `file://`); built on `fetchTimeout`, the body read inside its timeout |
 | `fetchTimeout(url, init, ms, read?)` | THE timed fetch (`jsonApi`, `freshness.ts` via `fetchJson`, `profile.ts`'s `/manuales/` probe at 10 s): rejects `{name: 'TimeoutError'}` after `ms` and aborts the request (`AbortController` when present), so a hung service never leaves the Sync button busy. `read(res)` reads the body inside the same timeout (a stalled body times out too) and its result resolves. The caller's `init` is copied, never mutated; a caller `init.signal` is combined with the timeout's (`AbortSignal.any`, else relayed by hand) and its abort rejects at once with `{name: 'AbortError'}` |
+| `onUnauthenticated(fn)` | `fn` runs when ANY `/api/` call answers `401 {error: 'unauthenticated'}` (the session ended; the body is read on a clone, so the caller still gets the answer). `/api/auth/*` is excluded (its 401 is a wrong password), and nothing else notifies, so open mode, a 404 and a 5xx are untouched. One hook in `fetchTimeout`, so food, journal, settings, sync and freshness are all covered; its only listener is the sign-in sheet ([below](#sign-in-sheet)) |
 | `fetchJson(url, init, ms)` | `fetchTimeout` + the JSON body of a 2xx (`null` otherwise), read inside the timeout: `freshness.ts`'s status reads + Sync POST at 15 s |
 | `esc` (`null` / `undefined` → `''`), `format`, `isoDate`, `todayIso`, `daysOld`, `shiftIso`, `MS_PER_DAY`, `STALE_DAYS` | string / ISO date helpers, constants |
 | `nf`, `num`, `int`, `pct`, `hours`, `duration` (h:mm), `numInput` (an input's value, never grouped) | thin wrappers adding the page `LOCALE` to `HC_FMT` |
@@ -302,6 +303,36 @@ A global merged from several modules throws at load if one name carries two diff
 - Same path as the midnight rollover: `HC.publishAction` answers `reload` / `defer` / `none`, the busy rule and the
   1 s watcher are shared. No baseline (the service down, a `file://` copy) never reloads; a hidden page reads
   nothing.
+
+### Sign-in sheet
+
+`web/src/client/signin.ts` (`window.HCAuth`, copy `I18N_SIGNIN` from `web/src/i18n/signin-templates.mjs`) is the page side of
+LOOP's own login ([`lan-services.md`](lan-services.md) → Login). It asks `GET /api/auth/session` once at load, through
+`HC.jsonApi('/api/auth', 'X-HC-Auth', …)`, and keeps one of four states:
+
+| Answer | State | Page |
+| --- | --- | --- |
+| `200 {open: true}` | `open` (no user has a password: single-user mode) | as always; no sheet, no Sign out |
+| `200 {open: false, username}` | `signedin` | as always; the profile sheet shows Sign out ([`profile.md`](profile.md)) |
+| `401` | `signedout` | the sign-in sheet opens |
+| anything else (404 from a server without `/auth`, 5xx, no answer, an odd body) | `unknown` | as always |
+
+A page opened from a file (`HC.lan()` false), the example / demo build and a browser without `fetch` never ask. In every
+case but `401` the page is exactly as it was before the login existed.
+
+- **The sheet** (`#signin`, created on first need and appended to `<body>`; styles are the existing `dt-sheet`, `food-field`,
+  `food-btn` ones, no new CSS): username, password, submit. `autocomplete="username"` / `current-password`, no
+  autocapitalize / autocorrect / spellcheck, `<form>` so Enter submits and a password manager fills it. It opens on the
+  session `401` at load and whenever any `/api/` call answers `401 unauthenticated` later (`HC.onUnauthenticated`). It
+  cannot be dismissed while signed out: no close control, no Escape or scrim handling, and the page (`.wrap`) and an
+  open detail sheet behind it are `inert`.
+- **Submit** posts `/api/auth/login {username, password}`. Failures are readable: wrong credentials (`401
+  invalid_credentials`), too many attempts (`429 rate_limited`), no answer, any other error. The password is cleared from
+  the field the moment the form is submitted and lives only in one local variable: never in storage, the state or a
+  global. On success the page reloads, which loads the live data exactly as a normal load does.
+- **Sign-out** lives in the profile sheet (`HCAuth.signOut()`, `POST /api/auth/logout`), then the sheet opens.
+- Until the per-user page build (the multi-user work) the baked page itself is still served without a session; the login
+  protects the data APIs, not the static page.
 
 ## Page copy, brand & header
 

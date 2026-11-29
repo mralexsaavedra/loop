@@ -111,6 +111,9 @@ The round **avatar** in the top bar opens your profile:
 - **Body, Gear, Devices, Upcoming events, Supplements**: these come from your profile file and from
   Strava (name, photo, bikes, shoes, the devices your activities were recorded with). Age is worked out
   from your birthdate. Weight is your latest weigh-in.
+- **Account** (only when your server has sign-in turned on): who you are signed in as and a **Sign out**
+  button. When the session ends the page asks you to sign in again; without sign-in on the server you never
+  see this.
 
 How it's built: [profile](../profile.md), [onboarding](../onboarding.md).
 

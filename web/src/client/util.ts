@@ -103,6 +103,27 @@ var HC = (function () {
       });
     };
   }
+  // The session ended (client/signin.ts): any /api/ answer 401 {error: 'unauthenticated'} tells the listeners
+  // (the sign-in sheet) once per answer. Open mode and every other answer never notify. /api/auth/* is the login
+  // itself (its 401 is a wrong password), not an expired session. The caller still gets the answer unchanged.
+  var unauthListeners: Array<() => void> = [];
+  function onUnauthenticated(fn: () => void): void {
+    unauthListeners.push(fn);
+  }
+  function tellUnauthenticated(): void {
+    unauthListeners.slice().forEach(function (fn) {
+      try { fn(); } catch (e) { /* a listener never breaks the request */ }
+    });
+  }
+  function watchUnauthenticated(url: string, r: Response | null): void {
+    if (!r || r.status !== 401 || typeof url !== 'string' || url.indexOf('/api/') !== 0 || url.indexOf('/api/auth/') === 0) return;
+    if (typeof r.clone !== 'function') { tellUnauthenticated(); return; }
+    try {
+      r.clone().json().then(function (d: { error?: unknown } | null) {
+        if (d && d.error === 'unauthenticated') tellUnauthenticated();
+      }, function () { /* no JSON body: not the server's unauthenticated answer */ });
+    } catch (e) { /* ditto */ }
+  }
   // The ONE timed fetch (jsonApi above, client/freshness.ts, client/profile.ts): fetch(url, init) that rejects
   // with {name: 'TimeoutError'} once `ms` pass without an answer, aborting the request (AbortController,
   // when the browser has it). `read(res)` (optional) reads the body INSIDE the same timeout and its result
@@ -141,7 +162,7 @@ var HC = (function () {
       }
       if (settled) return;
       try {
-        fetch(url, opts).then(function (r) { return read ? read(r) : r; })
+        fetch(url, opts).then(function (r) { watchUnauthenticated(url, r); return read ? read(r) : r; })
           .then(function (v) { finish(resolve, v); }, function (e) { finish(reject, e); });
       } catch (e) {
         finish(reject, e);
@@ -683,6 +704,7 @@ var HC = (function () {
     lan: lan,
     jsonApi: jsonApi,
     fetchTimeout: fetchTimeout,
+    onUnauthenticated: onUnauthenticated,
     fetchJson: fetchJson,
     DASH: HC_FMT.DASH,
     int: int,
