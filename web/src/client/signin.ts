@@ -80,6 +80,8 @@ type AuthState = { status: Status; username: string | null };
     return sheet!.querySelector('#' + id) as HTMLInputElement & HTMLButtonElement & HTMLElement;
   }
   function showSheet() {
+    // already up (a later 401 while the person is typing): leave the focus and the fields alone
+    if (sheet && !sheet.hidden) return;
     if (!sheet) {
       var el = document.createElement('div');
       el.id = 'signin';

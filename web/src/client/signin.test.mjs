@@ -188,6 +188,20 @@ test('a 401 unauthenticated from any other /api/ call later (the session expired
   assert.equal(s.appended.length, 1, 'one sheet, not one per 401');
 });
 
+test('a second 401 while the sheet is already up leaves it alone: focus stays where the person is typing, the fields keep their text', async () => {
+  const s = setup({ server: (/** @type {string} */ url) => res(401, { error: 'unauthenticated' }) });
+  await tick();
+  const p = parts(s.appended[0]);
+  p.user.value = 'ana';
+  p.pass.value = 'half typed';
+  p.user.focused = false; // the person moved on to the password field
+  await s.ctx.HC.fetchJson('/api/sync/status', {}, 1000);
+  await tick();
+  assert.equal(s.appended.length, 1);
+  assert.equal(p.user.focused, false, 'focus was not pulled back to the username');
+  assert.deepEqual([p.user.value, p.pass.value], ['ana', 'half typed']);
+});
+
 test('also while the page believed it was in open mode (a password was set meanwhile)', async () => {
   let locked = false;
   const s = setup({ server: (/** @type {string} */ url) => (url === '/api/auth/session' ? res(200, { open: true }) : locked ? res(401, { error: 'unauthenticated' }) : res(200, {})) });
