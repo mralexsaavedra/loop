@@ -3,7 +3,9 @@
  * answers GET /export/files with the token (a LOOP server installed with the images, docs/data-pipeline.md -> Coach
  * as a client of a LOOP server) and saves {url, token} in <data root>/server.json (mode 600, gitignored with the
  * data root), which every sync then reads after the environment and before services/loop-ingest/.env
- * (scripts/lib/sync-common.mjs). No more INGEST_URL / INGEST_TOKEN in every new terminal.
+ * (scripts/lib/sync-common.mjs). No more INGEST_URL / INGEST_TOKEN in every new terminal. The token is the server's
+ * INGEST_TOKEN (the owner's, user 1) or any user's own machine token (`user.js token add`): the server answers with
+ * THAT user's data, so a clone of another user mirrors that user's data only.
  *
  *   npm run connect -- <url>        the token from INGEST_TOKEN, else asked in the terminal (not echoed)
  *   npm run connect -- --forget     removes the saved server
@@ -155,7 +157,7 @@ export async function main({ argv = process.argv.slice(2), env = process.env, lo
   let token = String(env.INGEST_TOKEN ?? '').trim();
   if (!token) {
     if (!isTTY) {
-      warn('ERROR: no token: set INGEST_TOKEN for this one command (the server\'s INGEST_TOKEN, docker/.env) or run it in a terminal to be asked; nothing saved');
+      warn('ERROR: no token: set INGEST_TOKEN for this one command (the server\'s INGEST_TOKEN, docker/.env, or your own machine token) or run it in a terminal to be asked; nothing saved');
       return 1;
     }
     try {
@@ -178,7 +180,7 @@ export async function main({ argv = process.argv.slice(2), env = process.env, lo
     return 1;
   }
   if (status === 401) {
-    warn(`ERROR: ${url} refused the token (HTTP 401): use the server's INGEST_TOKEN (docker/.env on the server); nothing saved`);
+    warn(`ERROR: ${url} refused the token (HTTP 401): use the server's INGEST_TOKEN (docker/.env on the server) or your own machine token; nothing saved`);
     return 1;
   }
   if (status === 404) {

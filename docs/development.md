@@ -169,6 +169,16 @@ The data-root layout: `extract/` (the Apple Health extract + `_meta.json`, `.sho
 of the database documents and their sync state), `files/import/` (`export.xml`, Health zips), `files/manuals/`
 (device manuals the page links), `files/documents/` (training programs, nutritionist and clinical reports; coach-only).
 
+**Per user (the server).** `lib/user-paths.mjs` is the one place that knows where each USER's roots are on a LOOP server with
+several users: `userRoots({ dataDir, filesDir, siteDir }, userId)` (pure path math too). User 1 keeps the configured data
+root, files folder and site dir (`HC_DATA_DIR`, `HC_FILES_DIR`, `HC_SITE_DIR`); every other user gets the same layout under
+`users/<id>/` of each, and `users` is reserved at those roots (`isReservedRootName`). The server runs the scripts above once
+per user with that user's `HC_DATA_DIR` / `HC_FILES_DIR` / `HC_SITE_DIR` in the child's environment, so nothing in the scripts
+needs a user id; a script that lists a data root, files folder or site dir must never treat `users/` as user 1's own data
+([`lan-services.md` → Per-user data roots and the page build](lan-services.md#per-user-data)). A coach clone has one flat data
+root whichever user's token it holds. Tests that compose the per-user build without Postgres or astro:
+`services/loop-ingest/test/multi-user-build.test.js`, `builder-users.test.js`, `files-export-users.test.js`.
+
 **Migrating a clone from the old paths** (`data/apple-health/extract/`, `data/apple-health/export.xml`,
 `data/nutrition/foodlog-daily.*`, `data/profile/*`, `profile/profile.json`, `data/nutrition/plan-data.json`,
 `data/training/training-data.json`, `data/profile/documents-sync.json`, `data/gear/`, the coach PDFs in

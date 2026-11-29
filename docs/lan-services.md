@@ -30,7 +30,9 @@ published).
 - **Build loop.** `POST /sync` and an in-process timer (`HC_REFRESH_MINUTES`, default 60, plus one build 5 s after
   start) run `scripts/refresh.mjs` as a child process, one at a time, clicks during a build coalescing onto one
   follow-up run. Same sequence protocol, coalescing and deferral as the trigger file
-  ([`services/loop-ingest/README.md` → Container mode](../services/loop-ingest/README.md#container-mode)).
+  ([`services/loop-ingest/README.md` → Container mode](../services/loop-ingest/README.md#container-mode)). With
+  several users every user has their own build, sequence and folders, still one child at a time
+  ([per-user data roots and the page build](#per-user-data)).
 - **One pass** (`scripts/refresh.mjs`, [`development.md` → Commands](development.md#commands)): the Apple Health
   import (non-fatal, below), sync from the service (non-fatal), validate the plan and build the personal page (each under a timeout), sanity check, atomic
   publish of `index.html` and then `status.json` (`publishedAt`, `commit` = the image version, `processedSeq`;
@@ -142,7 +144,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   host mode it writes the seq to a trigger file that `refresh.sh` picks up ([host mode](#development--legacy-host-mode--servicesloop-web--servicesloop-ingest)).
   Either way the build publishes `processedSeq` in `status.json`, and the page reloads once that covers its seq.
   Clicks coalesce (the service never refuses or drops one, only nginx's rate limit answers `429` to a runaway
-  client). Service side (seq persistence, coalescing and deferred writes, shutdown and crash recovery,
+  client). `POST /sync` triggers the build of the **session's user** only, with that user's own sequence
+  ([per-user data roots and the page build](#per-user-data)). Service side (seq persistence, coalescing and deferred writes, shutdown and crash recovery,
   `/sync/status`): [`services/loop-ingest/README.md` → On-demand refresh](../services/loop-ingest/README.md).
 - **Freshness line** (`web/src/client/freshness.ts`, copy `web/src/i18n/sync-templates.mjs`, markup
   in `layouts/Plan.astro` above the nav): at view time it reads `GET /api/sync/status` and
@@ -310,10 +313,12 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     never a hash), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
-  - **Not safe yet to add a second user.** Until the per-user page build lands, the baked page itself (`/`, `status.json`,
-    the health data in it) is still served WITHOUT a session, and the page has no sign-in screen yet: creating a second
-    user, or setting any password, does not protect the page, and the page's own calls (`/api/food/*` …) will answer `401`
-    from then on. Use passwords only to try the login routes until the page side and the per-user build ship.
+  - **Not safe yet to add a second user.** The server now builds and keeps a separate page per user
+    ([below](#per-user-data)), but the pages of ALL users are still served by `loop-web`'s nginx WITHOUT a session until the
+    next task (T4b: nginx serves each person only their own page): `/` is the owner's page and `/users/<id>/…` is reachable
+    by anyone who can reach the server, and the page has no signed-out screen of its own. Creating a second user, or
+    setting any password, does not protect any page yet, and the page's own calls (`/api/food/*` …) answer `401` from the
+    first password on. Use passwords and several users only to try the login routes and the per-user builds until T4b ships.
 - <a id="machine-tokens"></a>**Machine tokens (per user).** The clients that are not a person at the page (the iPhone Shortcut or
   Health Auto Export upload, a coach clone, the server's own refresh child) send `Authorization: Bearer <token>` and act
   for the user the token belongs to. Two kinds of token exist:
@@ -336,12 +341,13 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     database.
   - **What a token can reach.** `POST /ingest/health-auto-export`, `GET /export/raw`, `/export/strava`, `/export/garmin`,
     `/export/athlete`, `GET` / `PUT /documents/:kind` act for the token's user only (the same automation name, activity id or
-    document kind of two users never meets). **Still user 1 only**, because the data is install-wide until the later
-    tasks: `GET /export/files` and `/export/file` (one data root on disk, until the per-user data root), `POST /sync/strava`,
-    `POST /sync/garmin` and `POST /strava/activities/:id/annotate` (one Strava / Garmin account per install, until per-user
-    providers). Another user's token on these answers `403 {"error":"user_scope_unsupported"}` after the token itself is
-    accepted, and touches nothing: no file is listed or read, no sync runs, nothing is written to Strava. User 1's
-    database tokens and the env token behave as before. The server's own refresh child keeps using the env token (user 1).
+    document kind of two users never meets), and so do `GET /export/files` and `GET /export/file` (the token user's own
+    data root and files folder, [below](#per-user-data)). **Still user 1 only**, because the provider accounts are per install
+    until per-user providers: `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`. Another
+    user's token on these answers `403 {"error":"user_scope_unsupported"}` after the token itself is accepted, and touches
+    nothing: no sync runs, nothing is written to Strava. User 1's database tokens and the env token behave as before. The
+    server's own refresh child of user 1 keeps using the env token; another user's child holds a run credential
+    ([below](#per-user-data)).
 - <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
   person (`HC_INSTANCE` is unchanged, and so is every route in open mode). `app_user` (`id`, `username`, `created_at`) lists the
   people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
@@ -367,6 +373,65 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   (the sync loops, the freshness status, the start-up repair).
   Isolation and the upgrade of a single-user database are tested on a real Postgres (`npm run test:pg`:
   `tenancy.pg.test.js`, `migrations.pg.test.js`; the login: `auth.pg.test.js`; the machine tokens: `machine-token.pg.test.js`).
+- <a id="per-user-data"></a>**Per-user data roots and the page build (container mode).** Everything on disk is per user
+  now, and the page is built once per user. The path rule lives in ONE place, `lib/user-paths.mjs` (pure path math, loaded by
+  `server.js` in container mode):
+  - **User 1 does not move.** The owner of an install that existed before multi-user keeps `HC_DATA_DIR`, `HC_FILES_DIR` (or
+    `<data root>/files`) and `HC_SITE_DIR` exactly as configured: an upgrade changes nothing on disk, and a single-user
+    install builds, serves and logs exactly what it did before (checked by a differential run of the previous and the
+    new server: same HTTP answers, same child environment, same files written, same log lines).
+  - **Every other user `<id>`** gets the same layout one level down, under the reserved folder `users`: data root
+    `<HC_DATA_DIR>/users/<id>/` (`extract/`, `profile/`, `foodlog/`, `cache/`, `import-state.json`, …), files
+    `<files folder>/users/<id>/` (`import/`, `manuals/`, `documents/`; the files folder is `HC_FILES_DIR`, else
+    `<HC_DATA_DIR>/files`), page `<HC_SITE_DIR>/users/<id>/` (`index.html`, `status.json`, `manuales/`). The id is a positive
+    integer from the database or the session, never a client-supplied path fragment. `users` is **reserved** at those three
+    roots and is never user 1's data: user 1's export, import and build only name their own folders, so they never list,
+    mirror or publish the `users/` tree (pinned by tests). Back up the three roots as before; the per-user folders are
+    inside them.
+  - **One refresh pass per user.** Each user has their own build: their own queue entry, sequence (`trigger_seq` row, seeded
+    from their own `status.json`), coalescing and one-click-a-minute window, and a child `scripts/refresh.mjs` whose environment
+    (still the allowlist; never the database password or a provider secret) carries that user's `HC_DATA_DIR`, `HC_FILES_DIR`,
+    `HC_SITE_DIR` and `HC_BUILD_DIR`, so the Health import, the syncs, the build and the manuals all read and write that
+    user's folders. User 1's child is the one it always was (the env `INGEST_TOKEN`, the configured folders).
+  - **The child's credential (users other than 1).** The server mints a run credential per child run: `hcr_` plus 43
+    characters (32 random bytes), in the child's environment as its `INGEST_TOKEN`, never written to disk, the database or a
+    log (the server keeps only its SHA-256, in memory, so a restart drops it with its child). The bearer check resolves it in
+    memory and binds the request to that user (`machineUserId(req)`, the same seam as the machine tokens); the person routes
+    (`/food/*`, `/journal/*`) take it as that user's identity for the syncs that read them, and a revoked or expired one is
+    "not signed in", never open mode's user 1. It is **read-only**: only a `GET` is accepted (an ingest, a document save or a
+    `POST /sync` with it is `401`), it is revoked the moment the child exits (also after an error or a failed start) and
+    has a 6 h backstop lifetime. User 1's child keeps the env token; note that in login-required mode (any password set) the
+    env token is not an identity on `/food` and `/journal`, so the owner's child still gets `401` for the food log, journal,
+    settings and onboarding syncs there, as it did since the login; it keeps the files it already has.
+  - **Scheduling.** `POST /sync` (a session route) builds the SESSION's user only. The periodic timer (`HC_REFRESH_MINUTES`,
+    default 60, one pass shortly after start) covers the owner always, and every other user *in use*: a session that has not
+    expired and was seen within the last 30 days, or a machine token that is not revoked and was used within the last 30 days.
+    A user with no session, no token use and no data therefore never costs an hourly build; they are built when they click
+    Sync, and from their next sign-in on the timer covers them. While no user has a password (open single-user mode) only the
+    owner is built. Builds are **serialised across users**: one child at a time (the page build has install-wide
+    locks: `.astro/build.lock`, and one CPU), the waiting users form a first-come queue (a user who asks again while queued
+    keeps their place and their requests coalesce on their highest sequence, a user clicking all day goes to the back of
+    the line), so nobody starves; one user's failing, crashing or unstartable build is recorded in that user's own status
+    (`lastTriggerError: build`, their `status.json`) and the next user's build starts. A child is bounded by
+    `refresh.mjs`'s own step timeouts, so a slow build delays the others by at most that. The `refresh.mjs` lock is keyed by
+    the site dir, so it is per user (two users never wait on each other's lock; the single builder serialises them).
+  - **Per user:** `trigger_seq`, the click coalescing, `GET /sync/status` (the session's user), `status.json` (`processedSeq`
+    of that user's last publish), the Health import (`<files>/import`), the device manuals (`<files>/manuals` into
+    `<site>/manuales`) and `import-state.json`. **Still install-wide:** the provider accounts (Strava, Garmin: `POST /sync/strava`,
+    `/sync/garmin`, annotate answer 403 to another user's token; a user other than 1 pulls no provider) and the install's
+    defaults (`HC_LOCALE`, `HC_VERSION`). Without container mode (the host's trigger file) there is one rebuild for the whole
+    install, so another user's `POST /sync` answers `409 {"error":"per_user_build_unsupported"}`.
+  - **`GET /export/files` and `GET /export/file`** serve the **token user's own** data root and files folder (the env token
+    is user 1, a machine token its user, a child's run credential its run's user): the manifest, the file bytes and
+    `site` (that user's `status.json`) are theirs, the allowlist (`extract/`, `profile/`, `foodlog/`, `files/documents/`,
+    `files/manuals/`, regular non-hidden files, no symlinks, nothing under `cache/`, `import/` or the work dir) holds inside
+    each user's roots, and no part of the request picks a root: `..`, an absolute path, `users/<id>/…`, another user's
+    `files/users/…` and a symlink pointing into another user's tree are all refused (`400` / `404`). `npm run connect` and a
+    client-mode `npm run sync` therefore work with any user's machine token and mirror that user's data only
+    ([`data-pipeline.md` → Coach as a client](data-pipeline.md#coach-as-a-client-of-a-loop-server)).
+  - **Not done in this step** (the next task, T4b): the pages of all users are still served by `loop-web`'s nginx without a
+    session, so a second user is still not safe to add (see above).
+
 
 ## Development / legacy host mode — `services/loop-web` + `services/loop-ingest`
 

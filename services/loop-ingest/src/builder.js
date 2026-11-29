@@ -16,6 +16,17 @@
  * The hourly timer (HC_REFRESH_MINUTES, default 60) replaces the host's cron line: one run shortly after boot (the
  * site volume may be empty, and a seq handed out before a crash gets published), then every interval, each for the
  * current seq (no new sequence number, like cron).
+ *
+ * PER USER (docs/lan-services.md -> Per-user data roots and the page build): every request names a user, and each
+ * user has their own build: their own queue entry (their requests coalesce on THEIR highest seq), their own child
+ * (the refresh script with that user's data root, files folder, site dir and build dir, and a run credential that
+ * acts for that user only, see createRefreshSpawner) and their own failure report (`onFailure(seq, userId)`). The
+ * page build has install-wide locks (.astro/build.lock) and one shared CPU, so builds stay SERIALISED across users:
+ * one child at a time, whoever it is for. The waiting users form a first-come queue (a Map keeps its insertion order,
+ * and a user who asks again while queued keeps their place), so nobody starves: a user clicking all day waits behind
+ * everyone who asked before them, and a failed or crashed build only reports for its own user, then the next one
+ * starts. A child is bounded by refresh.mjs's own step timeouts, so one slow build delays the others by at most that.
+ * A call without a user (the single-user shape, `request(seq)`) is the one user of a single-user install.
  */
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
@@ -78,93 +89,127 @@ export function childEnvOf (env) {
  * allowlisted environment (childEnvOf). INGEST_URL defaults to this service on loopback (the syncs inside the child
  * call back into it). Returns { child, exited } where `exited` resolves to { code, signal } (code null when it could
  * not start).
- * @param {{ script?: string, env?: NodeJS.ProcessEnv, port?: number, nodePath?: string, log?: (line: string) => void }} options
- * @returns {(seq: number) => Spawned}
+ *
+ * `spawnRefresh(seq)` (no user) and `spawnRefresh(seq, userId)` with no `userEnv` are the single-user child: the env
+ * token and the environment above, exactly as before. With `userEnv(userId)` returning a map, that user's child gets
+ * those variables on top (HC_DATA_DIR, HC_FILES_DIR, HC_SITE_DIR, HC_BUILD_DIR: lib/user-paths.mjs) and a run
+ * credential (`credentials.issue(userId)`, run-credentials.js) as its INGEST_TOKEN instead of the env token: it acts
+ * for that user only, is never written anywhere, and is revoked when the child ends (exit, error or failed start).
+ * `userEnv` returning null (user 1) keeps the plain child. Without a credential store such a child is refused (it
+ * would otherwise run on the env token, user 1's).
+ * @param {{ script?: string, env?: NodeJS.ProcessEnv, port?: number, nodePath?: string, log?: (line: string) => void,
+ *   userEnv?: ((userId: number) => Record<string, string> | null) | null,
+ *   credentials?: { issue: (userId: number) => { token: string, revoke: () => void } } | null }} options
+ * @returns {(seq: number, userId?: number) => Spawned}
  */
-export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = process.env, port = 8088, nodePath = process.execPath, log = console.log }) {
+export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = process.env, port = 8088, nodePath = process.execPath, log = console.log, userEnv = null, credentials = null }) {
   const childEnv = { ...childEnvOf(env), INGEST_URL: env.INGEST_URL || `http://127.0.0.1:${port}` }
-  return function spawnRefresh (seq) {
-    const child = spawn(nodePath, [script, '--seq', String(seq), '--wait-lock'], {
-      cwd: path.resolve(path.dirname(script), '..'),
-      env: childEnv,
-      stdio: ['ignore', 'inherit', 'inherit']
-    })
+  return function spawnRefresh (seq, userId) {
+    const extra = userId !== undefined && userEnv ? userEnv(userId) : null
+    let runEnv = childEnv
+    let revoke = () => {}
+    if (extra) {
+      if (!credentials) throw new Error('a per-user build needs a run credential store')
+      const run = credentials.issue(/** @type {number} */ (userId))
+      revoke = run.revoke
+      runEnv = { ...childEnv, ...extra, INGEST_TOKEN: run.token }
+    }
+    /** @type {import('node:child_process').ChildProcess} */
+    let child
+    try {
+      child = spawn(nodePath, [script, '--seq', String(seq), '--wait-lock'], {
+        cwd: path.resolve(path.dirname(script), '..'),
+        env: runEnv,
+        stdio: ['ignore', 'inherit', 'inherit']
+      })
+    } catch (err) {
+      revoke()
+      throw err
+    }
     /** @type {Promise<Exit>} */
     const exited = new Promise((resolve) => {
       child.once('error', (err) => {
-        log(JSON.stringify({ event: 'build_spawn_failed', seq, code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: err.message }))
+        revoke()
+        log(JSON.stringify({ event: 'build_spawn_failed', seq, ...(userId !== undefined ? { user: userId } : {}), code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: err.message }))
         resolve({ code: null, signal: null })
       })
-      child.once('exit', (code, signal) => resolve({ code, signal }))
+      child.once('exit', (code, signal) => { revoke(); resolve({ code, signal }) })
     })
     return { child, exited }
   }
 }
 
 /**
- * The serialized builder. `spawnRefresh(seq)` -> { child, exited } (injected by the tests); `onFailure(seq)` is
- * awaited for a non-zero exit. Returns { request, writeTrigger, startTimer, idle, stop }.
- * @param {{ spawnRefresh: (seq: number) => Spawned, onFailure?: (seq: number) => Promise<void>, log?: (line: string) => void,
+ * The serialized builder. `spawnRefresh(seq, userId)` -> { child, exited } (injected by the tests); `onFailure(seq, userId)`
+ * is awaited for a non-zero exit. Returns { request, writeTrigger, writeTriggerFor, startTimer, idle, stop }.
+ * `ownerId`: the install's first user, whose log lines carry no `user` field (a single-user install logs exactly what it
+ * always did); every other user's lines name theirs.
+ * @param {{ spawnRefresh: (seq: number, userId?: number) => Spawned, onFailure?: (seq: number, userId?: number) => Promise<void>, ownerId?: number, log?: (line: string) => void,
  *   setTimer?: (fn: () => void, ms: number) => NodeJS.Timeout, clearTimer?: (t: NodeJS.Timeout) => void,
  *   setRepeat?: (fn: () => void, ms: number) => NodeJS.Timeout, clearRepeat?: (t: NodeJS.Timeout) => void }} options
  */
-export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {number} */ _seq) => {}, log = console.log, setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval }) {
-  /** @type {{ seq: number, child: Spawned['child'], done: Promise<void> } | null} */
-  let running = null // { seq, child, done }
-  /** @type {number | null} */
-  let queued = null // the highest seq requested while a child runs
+export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {number} */ _seq, /** @type {number | undefined} */ _userId) => {}, ownerId = undefined, log = console.log, setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval }) {
+  /** @type {{ userId: number | undefined, seq: number, child: Spawned['child'], done: Promise<void> } | null} */
+  let running = null // { userId, seq, child, done }: ONE child at a time, whoever it is for
+  /** The waiting users, first come first served: each user's highest requested seq (a Map keeps insertion order, and
+   * setting an existing key keeps its place). @type {Map<number | undefined, number>} */
+  const queued = new Map()
   let stopped = false
   /** @type {(() => void)[]} */
   let timers = []
   /** @type {(() => void)[]} */
   const waiters = []
 
+  /** The `user` field of a log line: only for a request that named a user other than the owner. @param {number | undefined} userId */
+  const who = (userId) => (userId !== undefined && userId !== ownerId ? { user: userId } : {})
+
   function settleIdle () {
-    if (running || queued != null) return
+    if (running || queued.size > 0) return
     while (waiters.length) /** @type {() => void} */ (waiters.shift())()
   }
 
-  /** @param {number} seq */
-  function start (seq) {
+  /** @param {number} seq @param {number | undefined} userId */
+  function start (seq, userId) {
     /** @type {Spawned} */
     let spawned
     try {
-      spawned = spawnRefresh(seq)
+      spawned = spawnRefresh(seq, userId)
     } catch (err) {
-      log(JSON.stringify({ event: 'build_spawn_failed', seq, code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: /** @type {Error} */ (err).message }))
+      log(JSON.stringify({ event: 'build_spawn_failed', seq, ...who(userId), code: /** @type {NodeJS.ErrnoException} */ (err).code ?? null, message: /** @type {Error} */ (err).message }))
       spawned = { child: null, exited: Promise.resolve({ code: null, signal: null }) }
     }
-    log(JSON.stringify({ event: 'build_started', seq }))
+    log(JSON.stringify({ event: 'build_started', seq, ...who(userId) }))
     const done = spawned.exited.then(async ({ code, signal }) => {
       if (code === 0) {
-        log(JSON.stringify({ event: 'build_finished', seq }))
+        log(JSON.stringify({ event: 'build_finished', seq, ...who(userId) }))
       } else {
-        log(JSON.stringify({ event: 'build_failed', seq, exitCode: code, signal: signal ?? null }))
-        try { await onFailure(seq) } catch (err) { log(JSON.stringify({ event: 'build_status_failed', message: /** @type {Error} */ (err).message })) }
+        log(JSON.stringify({ event: 'build_failed', seq, ...who(userId), exitCode: code, signal: signal ?? null }))
+        try { await onFailure(seq, userId) } catch (err) { log(JSON.stringify({ event: 'build_status_failed', message: /** @type {Error} */ (err).message })) }
       }
     }).finally(() => {
       running = null
-      if (queued != null && !stopped) {
-        const next = queued
-        queued = null
-        start(next)
+      const next = stopped ? undefined : queued.entries().next().value
+      if (next) {
+        queued.delete(next[0])
+        start(next[1], next[0])
       } else {
-        queued = null
+        queued.clear()
         settleIdle()
       }
     })
-    running = { seq, child: spawned.child, done }
+    running = { userId, seq, child: spawned.child, done }
   }
 
-  /** @param {number} seq */
-  function request (seq) {
+  /** @param {number} seq @param {number} [userId] */
+  function request (seq, userId) {
     if (stopped) return
     if (running) {
-      queued = Math.max(queued ?? 0, seq)
-      log(JSON.stringify({ event: 'build_queued', seq: queued, running: running.seq }))
+      const next = Math.max(queued.get(userId) ?? 0, seq)
+      queued.set(userId, next)
+      log(JSON.stringify({ event: 'build_queued', seq: next, ...who(userId), running: running.seq }))
       return
     }
-    start(seq)
+    start(seq, userId)
   }
 
   return {
@@ -174,11 +219,34 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
     /** @param {number} seq */
     async writeTrigger (seq) { request(seq) },
 
-    /** One run `bootDelayMs` after the call, then one every `intervalMs`, each for `currentSeq()`.
-     * @param {{ intervalMs: number, currentSeq: () => number, bootDelayMs?: number }} options */
-    startTimer ({ intervalMs, currentSeq, bootDelayMs = BOOT_BUILD_DELAY_MS }) {
-      const boot = setTimer(() => request(currentSeq()), bootDelayMs)
-      const repeat = setRepeat(() => request(currentSeq()), intervalMs)
+    /** The createSyncTrigger writer of one user's trigger. @param {number} userId @returns {(seq: number) => Promise<void>} */
+    writeTriggerFor (userId) {
+      return async (seq) => { request(seq, userId) }
+    },
+
+    /**
+     * One run `bootDelayMs` after the call, then one every `intervalMs`. Single-user: each for `currentSeq()`.
+     * Per user: `dueUsers()` answers who is due ([{ userId, seq }], at each user's current seq) on every tick; a lookup
+     * that fails is logged and the next tick tries again, and a tick that arrives while the previous lookup still
+     * runs is skipped.
+     * @param {{ intervalMs: number, currentSeq?: () => number, dueUsers?: () => Promise<{ userId: number, seq: number }[]>, bootDelayMs?: number }} options */
+    startTimer ({ intervalMs, currentSeq, dueUsers, bootDelayMs = BOOT_BUILD_DELAY_MS }) {
+      let ticking = false
+      const tick = () => {
+        if (!dueUsers) {
+          if (currentSeq) request(currentSeq())
+          return
+        }
+        if (ticking) return
+        ticking = true
+        dueUsers().then((due) => {
+          for (const { userId, seq } of due) request(seq, userId)
+        }).catch((err) => {
+          log(JSON.stringify({ event: 'build_users_failed', message: /** @type {Error} */ (err).message }))
+        }).finally(() => { ticking = false })
+      }
+      const boot = setTimer(tick, bootDelayMs)
+      const repeat = setRepeat(tick, intervalMs)
       boot.unref?.()
       repeat.unref?.()
       timers = [() => clearTimer(boot), () => clearRepeat(repeat)]
@@ -186,7 +254,7 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
 
     /** Resolves once no child runs and nothing is queued. */
     idle () {
-      if (!running && queued == null) return Promise.resolve()
+      if (!running && queued.size === 0) return Promise.resolve()
       return new Promise((/** @type {(value?: void) => void} */ resolve) => waiters.push(resolve))
     },
 
@@ -194,7 +262,7 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
      * publishes atomically, so a killed run leaves the last good page; the next boot run publishes the seq. */
     stop () {
       stopped = true
-      queued = null
+      queued.clear()
       for (const clear of timers) clear()
       timers = []
       const child = running?.child

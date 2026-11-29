@@ -9,8 +9,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  refresh, imageVersion, readPublished, pageIsSane, tryLock, acquireLock, runNode, main, ERROR_CODES, secondsEnv, realSteps, DEFAULTS,
+  refresh, imageVersion, readPublished, pageIsSane, tryLock, acquireLock, runNode, main, ERROR_CODES, secondsEnv, realSteps, DEFAULTS, defaultLockFile,
 } from './refresh.mjs';
+import { userRoots, userBuildDir } from '../lib/user-paths.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'refresh.mjs');
 const GOOD = '<!doctype html><html><body>fresh</body></html>\n';
@@ -313,5 +314,41 @@ test('realSteps: the import step runs scripts/import-health.mjs (no import folde
     const steps = realSteps({ buildDir: env.buildDir, siteDir: env.siteDir, stepTimeoutMs: 5000, manualsTimeoutMs: 5000, importTimeoutMs: 20_000, env: e });
     assert.equal(await /** @type {() => Promise<boolean>} */ (steps.import)(), true);
     assert.equal(fs.existsSync(data), false);
+  } finally { env.cleanup(); }
+});
+
+// ---- per user (lib/user-paths.mjs): the same script, pointed at a user's own folders by its environment ----
+
+test('per user: a pass with user 2\'s environment publishes only into users/2 of the site, under its own lock, and never touches the owner\'s page, status or lock', async () => {
+  const env = setup();
+  try {
+    const base = { dataDir: path.join(env.root, 'data'), filesDir: null, siteDir: env.siteDir };
+    const one = userRoots(base, 1);
+    const two = userRoots(base, 2);
+    // a distinct lock per site dir: two users never wait on each other's lock (the builder serialises them), and one user's own passes still exclude each other
+    assert.notEqual(defaultLockFile(one.siteDir), defaultLockFile(two.siteDir));
+    assert.equal(defaultLockFile(two.siteDir), defaultLockFile(userRoots(base, 2).siteDir));
+    // the owner publishes first
+    const ownerEnv = { siteDir: one.siteDir, buildDir: env.buildDir };
+    assert.deepEqual(await refresh({ seq: 42, siteDir: one.siteDir, buildDir: env.buildDir, lockFile: defaultLockFile(one.siteDir), steps: stubSteps(ownerEnv, { page: '<html>owner</html>\n' }).steps, version: '1', now: () => AT, log: () => {} }), { ok: true, processedSeq: 42 });
+    // user 2's CLI run: HC_SITE_DIR, HC_DATA_DIR, HC_FILES_DIR and HC_BUILD_DIR as the server gives that child
+    let got = /** @type {StepsOpts | null} */ (null);
+    const cliEnv = { HC_SITE_DIR: two.siteDir, HC_DATA_DIR: two.dataDir, HC_FILES_DIR: String(two.filesDir), HC_BUILD_DIR: userBuildDir(env.buildDir, 2), HC_VERSION: '3.0.0' };
+    const stepsFor = (/** @type {StepsOpts} */ o) => { got = o; return stubSteps({ buildDir: o.buildDir }, { page: '<html>andrea</html>\n' }).steps; };
+    assert.equal(await main({ seq: '8', 'wait-lock': true }, { env: cliEnv, stepsFor }), 0);
+    const g = /** @type {StepsOpts} */ (got);
+    assert.equal(g.siteDir, two.siteDir);
+    assert.equal(g.buildDir, userBuildDir(env.buildDir, 2));
+    assert.deepEqual([g.env?.HC_DATA_DIR, g.env?.HC_FILES_DIR], [two.dataDir, String(two.filesDir)], 'the steps (import, syncs, build, manuals) read the user\'s own folders from this environment');
+    assert.equal(fs.readFileSync(path.join(two.siteDir, 'index.html'), 'utf8'), '<html>andrea</html>\n');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(two.siteDir, 'status.json'), 'utf8')).processedSeq, 8);
+    // the owner's page and status are exactly as they were
+    assert.equal(fs.readFileSync(path.join(one.siteDir, 'index.html'), 'utf8'), '<html>owner</html>\n');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(one.siteDir, 'status.json'), 'utf8')).processedSeq, 42);
+    // user 2's failing pass keeps THEIR last good page and writes the error into THEIR status.json only
+    assert.equal(await main({ seq: '9' }, { env: cliEnv, stepsFor: (o) => stubSteps({ buildDir: o.buildDir }, { generate: false }).steps, error: () => {} }), 1);
+    const failed = JSON.parse(fs.readFileSync(path.join(two.siteDir, 'status.json'), 'utf8'));
+    assert.deepEqual([failed.error, failed.errorSeq, failed.processedSeq], ['build', 9, 8]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(one.siteDir, 'status.json'), 'utf8')).error, undefined);
   } finally { env.cleanup(); }
 });

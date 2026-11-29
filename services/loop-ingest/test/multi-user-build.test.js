@@ -1,0 +1,285 @@
+/**
+ * T4a end to end over HTTP, without Postgres or astro: three users (owner, andrea, dad) signed in with cookies, the REAL
+ * handler, routes, per-user triggers / statuses / serialised builder and the REAL child spawner, with a stand-in for
+ * scripts/refresh.mjs that does what the real one does with its environment (reads its data root, publishes into its
+ * site dir with status.json, calls back into the server with its INGEST_TOKEN). Asserts what each user's click built
+ * and where, each user's own sequence and status, serialisation, failure isolation and the run credential's lifetime.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createHandler } from '../src/server.js'
+import { createAuthService } from '../src/sessions.js'
+import { createAuthRoutes } from '../src/auth-routes.js'
+import { createSyncRoutes } from '../src/sync-routes.js'
+import { createSyncStatus } from '../src/status.js'
+import { createSyncTrigger } from '../src/trigger.js'
+import { createUserBuilds } from '../src/user-builds.js'
+import { createRunCredentials, withRunCredential } from '../src/run-credentials.js'
+import { createBearerCheck } from '../src/auth.js'
+import { createFilesExportRoutes } from '../src/files-export.js'
+import { writeJson } from '../src/http.js'
+import { userRoots, userBuildDir } from '../../../lib/user-paths.mjs'
+import { memoryAuthStore, FAST_SCRYPT } from './auth-helper.js'
+
+const ENV_TOKEN = 'e'.repeat(48)
+const PASSWORDS = /** @type {Record<string, string>} */ ({ owner: 'owner has a long password', andrea: 'andrea has a long password', dad: 'dad has a long password here' })
+
+/** A pool for status.js: one sync_status row per user, in memory. */
+function memoryPool (/** @type {Record<number, number>} */ seqs) {
+  /** @type {Record<number, number>} */
+  const rows = { ...seqs }
+  return {
+    rows,
+    /** @param {string} sql @param {any[]} [values] */
+    async query (sql, values = []) {
+      if (/INSERT INTO sync_status/.test(sql)) { const id = Number(values[8]); rows[id] = Math.max(rows[id] ?? 0, Number(values[4])); return { rows: [] } }
+      if (/FROM sync_status/.test(sql)) { const id = Number(values[0]); return { rows: id in rows ? [{ trigger_seq: rows[id], last_trigger_error: null, last_trigger_error_seq: null }] : [] } }
+      return { rows: [] }
+    }
+  }
+}
+
+/** The stand-in for scripts/refresh.mjs (see the header). `root` holds its evidence. */
+function writeFakeRefresh (/** @type {string} */ root) {
+  fs.mkdirSync(path.join(root, 'scripts'), { recursive: true })
+  const script = path.join(root, 'scripts', 'refresh.mjs')
+  fs.writeFileSync(script, `import fs from 'node:fs'
+import path from 'node:path'
+const root = ${JSON.stringify(root)}
+const seq = Number(process.argv[3])
+const { HC_SITE_DIR: site, HC_DATA_DIR: data, HC_FILES_DIR: files, HC_BUILD_DIR: buildDir, INGEST_URL: url, INGEST_TOKEN: token } = process.env
+const lock = path.join(root, 'running')
+try { fs.mkdirSync(lock) } catch { fs.appendFileSync(path.join(root, 'events.log'), 'OVERLAP\\n'); process.exit(9) }
+try {
+  await new Promise((r) => setTimeout(r, 60))
+  const auth = { authorization: 'Bearer ' + token }
+  const manifest = await (await fetch(url + '/export/files', { headers: auth })).json()
+  const who = await (await fetch(url + '/food/whoami', { headers: auth })).json()
+  const write = await fetch(url + '/ingest/health-auto-export', { method: 'POST', headers: auth, body: '{}' })
+  fs.mkdirSync(path.join(root, 'tokens'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'tokens', seq + '-' + path.basename(site) + '.txt'), token)
+  const event = { site, data, files, buildDir, seq, manifest: manifest.files.map((f) => f.path), manifestSeq: manifest.site.processedSeq, who, ingestStatus: write.status, tokenIsEnv: token === ${JSON.stringify(ENV_TOKEN)} }
+  fs.appendFileSync(path.join(root, 'events.log'), JSON.stringify(event) + '\\n')
+  const prev = (() => { try { return JSON.parse(fs.readFileSync(path.join(site, 'status.json'), 'utf8')).processedSeq } catch { return 0 } })()
+  fs.mkdirSync(site, { recursive: true })
+  if (fs.existsSync(path.join(data, 'FAIL'))) {
+    fs.writeFileSync(path.join(site, 'status.json'), JSON.stringify({ error: 'build', errorSeq: seq, processedSeq: prev, publishedAt: 'x' }))
+    process.exitCode = 1
+  } else {
+    fs.writeFileSync(path.join(site, 'index.html'), '<html>' + fs.readFileSync(path.join(data, 'extract', 'weight.csv'), 'utf8') + '</html>')
+    fs.writeFileSync(path.join(site, 'status.json'), JSON.stringify({ publishedAt: 'x', commit: 't', processedSeq: Math.max(prev, seq) }))
+  }
+} finally { fs.rmdirSync(lock) }
+`)
+  return script
+}
+
+async function setup () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'multi-user-build-'))
+  const base = { dataDir: path.join(dir, 'data'), filesDir: null, siteDir: path.join(dir, 'site') }
+  for (const id of [1, 2, 3]) {
+    const r = userRoots(base, id)
+    fs.mkdirSync(path.join(r.dataDir, 'extract'), { recursive: true })
+    fs.writeFileSync(path.join(r.dataDir, 'extract', 'weight.csv'), `weight of user ${id}\n`)
+  }
+  fs.writeFileSync(path.join(userRoots(base, 3).dataDir, 'FAIL'), '')
+  const evidence = path.join(dir, 'evidence')
+  fs.mkdirSync(evidence)
+  const script = writeFakeRefresh(evidence)
+
+  const store = memoryAuthStore()
+  const auth = createAuthService({ store, log: () => {}, params: FAST_SCRYPT })
+  await store.addUser('andrea')
+  await store.addUser('dad')
+  for (const name of ['owner', 'andrea', 'dad']) await auth.setPassword(name, PASSWORDS[name])
+  // the port first (the children call back into this server), the handler once everything it needs exists
+  const server = http.createServer()
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)))
+  const port = /** @type {import('node:net').AddressInfo} */ (server.address()).port
+  const url = `http://127.0.0.1:${port}`
+  const pool = memoryPool({ 1: 41, 2: 7 })
+  const defaultStatus = createSyncStatus({ pool: /** @type {any} */ (pool), userId: 1, stravaConfigured: false, log: () => {} })
+  await defaultStatus.load()
+  /** the owner's trigger exactly as server.js builds it: its writer is the builder's (set below) */
+  /** @type {(seq: number) => Promise<void>} */
+  let ownerWrite = async () => {}
+  const defaultTrigger = createSyncTrigger({ runStrava: null, writeTrigger: (seq) => ownerWrite(seq), status: defaultStatus, log: () => {}, minTriggerIntervalMs: 0 })
+  const runCredentials = createRunCredentials()
+  /** @type {string[]} */
+  const logs = []
+  const builds = createUserBuilds({
+    pool: /** @type {any} */ (pool),
+    defaultUserId: 1,
+    defaultStatus,
+    defaultTrigger,
+    roots: { base, userRoots, userBuildDir, buildDirBase: path.join(dir, 'tmp', 'loop-build', 'personal') },
+    runCredentials,
+    port,
+    spawnEnv: { PATH: process.env.PATH, HC_SITE_DIR: base.siteDir, HC_DATA_DIR: base.dataDir, INGEST_TOKEN: ENV_TOKEN, POSTGRES_PASSWORD: 'secret-db' },
+    script,
+    log: (l) => logs.push(l)
+  })
+  ownerWrite = (seq) => builds.builder?.writeTrigger(seq) ?? Promise.resolve()
+  const identify = withRunCredential((req) => auth.identify(req), runCredentials)
+  const checkBearer = createBearerCheck(ENV_TOKEN, { log: () => {}, resolveRunToken: runCredentials.resolve })
+  const food = { handle: async (/** @type {import('node:http').IncomingMessage} */ req, /** @type {import('node:http').ServerResponse} */ res, /** @type {URL} */ url) => {
+    if (url.pathname !== '/food/whoami') return false
+    const who = await identify(req)
+    writeJson(res, 200, who ? { userId: who.userId } : { userId: null })
+    return true
+  } }
+  /** @type {string[]} */
+  const ingested = []
+  server.on('request', createHandler({
+    token: ENV_TOKEN, checkBearer, maxBodyBytes: 1024, pool: /** @type {any} */ ({}), ping: async () => {},
+    insertRawPayload: async (_p, userId) => { ingested.push(String(userId)); return { id: 1, received_at: 'x' } },
+    syncStatus: { health: () => ({}) }, stravaEnabled: false, stravaSync: null,
+    identify,
+    authRoutes: createAuthRoutes({ auth, log: () => {}, addressLimit: 1000, usernameLimit: 1000 }),
+    foodRoutes: food,
+    filesExportRoutes: createFilesExportRoutes({ available: () => true, ...base, rootsFor: (id) => userRoots(base, id), checkBearer, log: () => {} }),
+    syncRoutes: createSyncRoutes({ status: defaultStatus, statusFor: builds.statusFor, trigger: defaultTrigger, triggerFor: builds.triggerFor }),
+    handleExport: async () => {}, handleStravaExport: async () => {}, handleAthleteExport: async () => {}
+  }))
+  /** @param {string} username */
+  const login = async (username) => {
+    const r = await fetch(`${url}/auth/login`, { method: 'POST', headers: { 'x-hc-auth': '1', 'content-type': 'application/json' }, body: JSON.stringify({ username, password: PASSWORDS[username] }) })
+    assert.equal(r.status, 200)
+    return /** @type {string} */ (r.headers.get('set-cookie')).split(';')[0]
+  }
+  const cookies = { owner: await login('owner'), andrea: await login('andrea'), dad: await login('dad') }
+  const events = () => fs.existsSync(path.join(evidence, 'events.log')) ? fs.readFileSync(path.join(evidence, 'events.log'), 'utf8').trim().split('\n').filter(Boolean) : []
+  return {
+    dir, base, url, cookies, builds, pool, logs, ingested, events, evidence, runCredentials,
+    /** @param {string} who @param {string} p @param {string} [method] */
+    call: (who, p, method = 'GET') => fetch(`${url}${p}`, { method, headers: { cookie: /** @type {any} */ (cookies)[who] } }),
+    close: async () => { builds.builder?.stop(); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }) }
+  }
+}
+
+const readJson = (/** @type {string} */ f) => JSON.parse(fs.readFileSync(f, 'utf8'))
+const settle = async (/** @type {Awaited<ReturnType<typeof setup>>} */ t) => { await new Promise((r) => setTimeout(r, 30)); await t.builds.builder?.idle() }
+
+test('two users click: each builds ONLY their own site dir from ONLY their own data root, under their own sequence; nothing of the other is touched', async () => {
+  const t = await setup()
+  try {
+    const r1 = await t.call('owner', '/sync', 'POST')
+    assert.equal(r1.status, 202)
+    assert.deepEqual(await r1.json(), { ok: true, seq: 42, coalesced: false, strava: 'disabled' })
+    await settle(t)
+    assert.equal(fs.readFileSync(path.join(t.base.siteDir, 'index.html'), 'utf8'), '<html>weight of user 1\n</html>')
+    assert.equal(readJson(path.join(t.base.siteDir, 'status.json')).processedSeq, 42)
+    assert.equal(fs.existsSync(path.join(t.base.siteDir, 'users')), false, 'the owner\'s build creates nothing for anybody else')
+
+    const r2 = await t.call('andrea', '/sync', 'POST')
+    assert.equal(r2.status, 202)
+    assert.deepEqual(await r2.json(), { ok: true, seq: 8, coalesced: false, strava: 'disabled' }, 'user 2\'s sequence is their own (stored 7), never the owner\'s 42')
+    await settle(t)
+    const site2 = userRoots(t.base, 2).siteDir
+    assert.equal(fs.readFileSync(path.join(site2, 'index.html'), 'utf8'), '<html>weight of user 2\n</html>')
+    assert.equal(readJson(path.join(site2, 'status.json')).processedSeq, 8)
+    assert.equal(fs.readFileSync(path.join(t.base.siteDir, 'index.html'), 'utf8'), '<html>weight of user 1\n</html>', 'user 1\'s page is untouched by user 2\'s build')
+    assert.equal(readJson(path.join(t.base.siteDir, 'status.json')).processedSeq, 42)
+
+    // GET /sync/status: each session reads its own sequence
+    const s1 = await (await t.call('owner', '/sync/status')).json()
+    const s2 = await (await t.call('andrea', '/sync/status')).json()
+    assert.equal(s1.triggerSeq, 42)
+    assert.equal(s2.triggerSeq, 8)
+    assert.equal(s1.lastTriggerError, null)
+    assert.equal(s2.lastTriggerError, null)
+    assert.equal(t.pool.rows[2], 8)
+    assert.equal(t.pool.rows[1], 42)
+
+    // exactly the two builds, each with its own environment
+    const [e1, e2] = t.events().map((l) => JSON.parse(l))
+    assert.equal(t.events().length, 2)
+    assert.deepEqual([e1.site, e1.data, e1.seq], [t.base.siteDir, t.base.dataDir, 42])
+    assert.deepEqual([e2.site, e2.data, e2.files, e2.seq], [site2, userRoots(t.base, 2).dataDir, userRoots(t.base, 2).filesDir, 8])
+    assert.equal(e2.buildDir, path.join(t.dir, 'tmp', 'loop-build', 'personal-users', '2'))
+  } finally { await t.close() }
+})
+
+test('the child\'s calls back into the server act for ITS user: the owner\'s child uses the env token as before, another user\'s a run credential that sees only their files, is read-only, and is refused once the child exited', async () => {
+  const t = await setup()
+  try {
+    await t.call('owner', '/sync', 'POST')
+    await settle(t)
+    await t.call('andrea', '/sync', 'POST')
+    await settle(t)
+    const [e1, e2] = t.events().map((l) => JSON.parse(l))
+    assert.equal(e1.tokenIsEnv, true, 'user 1\'s child keeps the env token')
+    // (the owner's child still sends the env token, which the person routes /food and /journal never accepted: unchanged)
+    assert.equal(e1.manifestSeq, 0, 'the owner\'s manifest, read before their own first publish')
+    assert.deepEqual(e1.manifest, ['extract/weight.csv'])
+    assert.equal(e2.tokenIsEnv, false)
+    assert.equal(e2.who.userId, 2, '/food/whoami with the run credential is user 2, not user 1 (the install is login-required)')
+    assert.equal(e2.manifestSeq, 0, 'user 2\'s manifest (their site had no status.json yet), not the owner\'s 42 published a moment ago')
+    assert.deepEqual(e2.manifest, ['extract/weight.csv'], 'their own tree')
+    assert.equal(e2.ingestStatus, 401, 'a run credential cannot write (ingest is a POST)')
+    assert.deepEqual(t.ingested, ['1'], 'only the owner\'s child (the env token, which can write) ingested; the run credential\'s write was refused')
+    // after the child exited its credential is dead on every route
+    const token = fs.readFileSync(path.join(t.evidence, 'tokens', '8-2.txt'), 'utf8')
+    assert.match(token, /^hcr_/)
+    assert.equal(t.runCredentials.size(), 0)
+    const dead = await fetch(`${t.url}/export/files`, { headers: { authorization: `Bearer ${token}` } })
+    assert.equal(dead.status, 401)
+    const who = await (await fetch(`${t.url}/food/whoami`, { headers: { authorization: `Bearer ${token}` } })).json()
+    assert.equal(who.userId, null, 'not signed in, and never open mode\'s user 1')
+    // and no log line carries it
+    assert.ok(t.logs.every((l) => !l.includes(token)))
+  } finally { await t.close() }
+})
+
+test('everybody clicks at once: builds never overlap, each user is built once for their own seq, and one user\'s failing build leaves the others\' pages, statuses and sequences working', async () => {
+  const t = await setup()
+  try {
+    const answers = await Promise.all([t.call('owner', '/sync', 'POST'), t.call('dad', '/sync', 'POST'), t.call('andrea', '/sync', 'POST')])
+    assert.deepEqual(answers.map((a) => a.status), [202, 202, 202])
+    await settle(t)
+    await settle(t)
+    const events = t.events()
+    assert.ok(!events.includes('OVERLAP'), 'two children never ran at the same time')
+    assert.equal(events.length, 3)
+    assert.deepEqual(events.map((l) => JSON.parse(l).seq).sort((a, b) => a - b), [1, 8, 42])
+    // dad's build failed: their status says so, nobody else's does, and the others published
+    const dad = await (await t.call('dad', '/sync/status')).json()
+    assert.equal(dad.lastTriggerError, 'build')
+    assert.equal(dad.lastTriggerErrorSeq, 1)
+    assert.equal(dad.triggerSeq, 1)
+    const siteDad = userRoots(t.base, 3).siteDir
+    assert.equal(readJson(path.join(siteDad, 'status.json')).error, 'build')
+    assert.equal(fs.existsSync(path.join(siteDad, 'index.html')), false)
+    for (const [who, id, seq] of /** @type {[string, number, number][]} */ ([['owner', 1, 42], ['andrea', 2, 8]])) {
+      const st = await (await t.call(who, '/sync/status')).json()
+      assert.equal(st.lastTriggerError, null, who)
+      assert.equal(st.triggerSeq, seq, who)
+      assert.equal(readJson(path.join(userRoots(t.base, id).siteDir, 'status.json')).processedSeq, seq, who)
+      assert.equal(fs.readFileSync(path.join(userRoots(t.base, id).siteDir, 'index.html'), 'utf8'), `<html>weight of user ${id}\n</html>`)
+    }
+    // a later click of dad is their own next number
+    assert.equal((await (await t.call('dad', '/sync', 'POST')).json()).seq, 2)
+    await settle(t)
+  } finally { await t.close() }
+})
+
+test('a user who is not signed in, or whose cookie is another\'s, never triggers or reads anybody else\'s build', async () => {
+  const t = await setup()
+  try {
+    const anon = await fetch(`${t.url}/sync`, { method: 'POST' })
+    assert.equal(anon.status, 401)
+    assert.equal((await fetch(`${t.url}/sync/status`)).status, 401)
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(t.events(), [])
+    // a run credential cannot trigger a build (it is not a write)
+    const run = t.runCredentials.issue(2)
+    const withRun = await fetch(`${t.url}/sync`, { method: 'POST', headers: { authorization: `Bearer ${run.token}` } })
+    assert.equal(withRun.status, 401)
+    run.revoke()
+    assert.deepEqual(t.events(), [])
+  } finally { await t.close() }
+})

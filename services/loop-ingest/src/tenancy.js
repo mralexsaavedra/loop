@@ -7,8 +7,9 @@
  *     (sessions.js: the login's session user; user 1 while the install is in open single-user mode);
  *   - the routes a MACHINE uses (the bearer-token routes: ingest, /export/*, /documents/*, annotate, /sync/strava|garmin)
  *     ask machineUserId(req): the user whose machine token the request carried (auth.js createBearerCheck records it
- *     with setMachineUser after the token checked out; the env INGEST_TOKEN is user 1's token). A few routes are still
- *     install-wide (one data root, one provider account): they refuse every user but user 1 (isInstallOwner);
+ *     with setMachineUser after the token checked out; the env INGEST_TOKEN is user 1's token; a refresh child of another
+ *     user carries a run credential, run-credentials.js). A few routes are still install-wide (one provider account): they
+ *     refuse every user but user 1 (isInstallOwner);
  *   - background work (the sync loops, the status bookkeeping, the start-up repair) is built with DEFAULT_USER_ID
  *     by server.js and the scripts.
  * grep for DEFAULT_USER_ID and machineUserId to find every place that still names the single user.
@@ -34,8 +35,9 @@ export function machineUserId (req) {
 }
 
 /** Whether this machine request is the owner's (user 1: the env token or one of user 1's tokens). The install-wide
- * routes (/export/files, /export/file, /sync/strava, /sync/garmin, annotate) serve only that user until their data
- * is per user. @param {import('node:http').IncomingMessage} req */
+ * routes (/sync/strava, /sync/garmin, annotate) serve only that user until the providers are per user (/export/files and
+ * /export/file serve each user their own tree when files-export.js has `rootsFor`).
+ * @param {import('node:http').IncomingMessage} req */
 export function isInstallOwner (req) {
   return machineUserId(req) === DEFAULT_USER_ID
 }

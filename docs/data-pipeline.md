@@ -8,6 +8,14 @@ for the documents, `files/import/export.xml` for the Health export); `lib/paths.
 [`development.md`](development.md#where-the-data-files-live) have the table and the one-time
 `npm run migrate:data-root` for a clone from before it.
 
+On a LOOP server with several users, user 1 (the owner of an install from before multi-user) keeps the data root and the
+files folder exactly where they are, and every other user has the same layout under `users/<id>/` of each (their data root
+`<HC_DATA_DIR>/users/<id>/`, their files `<files folder>/users/<id>/`): the server's per-user refresh child is simply this
+same pipeline run with that user's `HC_DATA_DIR` and `HC_FILES_DIR`, so the Health import (`files/import/`), the syncs and the
+manuals follow the user's own folders ([`lan-services.md` → Per-user data roots and the page build](lan-services.md#per-user-data);
+the path rule is `lib/user-paths.mjs`). `users` is reserved at those roots, never user 1's data. A coach clone is not
+affected: it always has one flat data root, whichever user's token it holds.
+
 **The data root guard** (`scripts/lib/data-root-guard.mjs`). A data root (`HC_DATA_DIR`) or files folder
 (`HC_FILES_DIR`) inside the clone is accepted only when `git check-ignore` matches it (the default `loop-data/` is in
 `.gitignore`; so is anything under `backups/`). Otherwise the commands that write there stop before writing anything,
@@ -577,12 +585,14 @@ gitignored with it). The token is never printed.
 The token is the one of the person the clone belongs to: the server's `INGEST_TOKEN` is the owner's (user 1), and any other
 person uses a per-user machine token the operator issues with `user.js token add <username>`
 ([`lan-services.md` → Machine tokens](lan-services.md#machine-tokens)); every read and write the clone makes (the exports, the
-owner documents, the annotate call) then acts for that person only. **A non-default user's clone cannot mirror files yet**:
-`/export/files` and `/export/file` serve one install-wide data root and refuse that token with `403`
-(`user_scope_unsupported`), so `npm run connect` answers `ERROR: ... answered HTTP 403 ...; nothing saved` for it. Such a clone
-puts `INGEST_URL` and `INGEST_TOKEN` in the environment or in the clone's `services/loop-ingest/.env` instead, and
-`npm run sync` treats the `403` like a server without the files route: it runs the local syncs, which read that user's own
-`/export/*` and `/documents/*`. `POST /sync/strava|garmin` are refused the same way until providers are per user.
+owner documents, the annotate call) then acts for that person only. **A non-default user's clone mirrors that user's data**:
+`/export/files` and `/export/file` serve the token user's own data root and files folder, which on the server sit under
+`users/<id>/` (`<HC_DATA_DIR>/users/<id>/`, and `<files folder>/users/<id>/` for the documents and manuals;
+[`lan-services.md` → Per-user data roots and the page build](lan-services.md#per-user-data)), so `npm run connect` with that
+token saves it and `npm run sync` mirrors that user's `extract/`, `profile/`, `foodlog/`, `files/documents/` and
+`files/manuals/` into the clone's own flat data root (the clone never sees `users/`, and never another user's file: the
+server picks the root from the token, nothing in the request does). The owner's clone (the env `INGEST_TOKEN`) is unchanged.
+`POST /sync/strava|garmin` are still refused to another user's token (`403`, `user_scope_unsupported`) until providers are per user.
 
 | `GET /export/files` answers | `npm run connect` |
 | --- | --- |

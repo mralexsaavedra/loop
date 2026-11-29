@@ -14,6 +14,16 @@
  * folders only regular files whose name is not hidden (.shortcut-cache.json, .sync-state.json) and not a temp, lock
  * or backup file (*.tmp, *.lock, *.bak); symlinks (files and folders) are never followed, listed or served.
  *
+ * PER USER (docs/lan-services.md -> Per-user data roots and the page build): the routes serve the TOKEN user's own tree. With
+ * `rootsFor(userId)` (server.js passes lib/user-paths.mjs userRoots over the configured roots) each request lists and serves
+ * the roots of the user its bearer token belongs to (machineUserId: the env INGEST_TOKEN is user 1, a machine token its
+ * user, a refresh child's run credential its run's user): user 1's are the configured data root, files folder and site
+ * dir exactly as before, user N's sit under users/<N>/ in each of them. The allowlist below only names folders inside
+ * a root, so the reserved `users` folder of user 1's roots is never listed, whatever it holds; a path naming `users/…`
+ * is simply not in any allowlisted folder (404), and nothing a user sends picks a root: it comes from the token. The
+ * hash cache is per user. Without `rootsFor` (the single-root shape) the one set of roots is user 1's and another
+ * user's token is refused 403 user_scope_unsupported, as before.
+ *
  * Security: bearer token only (INGEST_TOKEN, the shared checker), checked before anything else; the clients are
  * coach clones, never the browser, so loop-web's nginx never proxies /export/* (scripts/loop-web-config.test.mjs).
  * Mounted only in container mode: outside it the routes are not handled at all, so the server answers the plain
@@ -37,7 +47,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { writeJson } from './http.js'
-import { isInstallOwner, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
+import { isInstallOwner, machineUserId, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
 
 export const EXPORT_DIRS = Object.freeze(['extract', 'profile', 'foodlog', 'files/documents', 'files/manuals'])
 export const MAX_EXPORT_PATH = 1024
@@ -47,6 +57,8 @@ const NO_STORE = { 'cache-control': 'no-store', 'x-content-type-options': 'nosni
 
 /** Where the allowlisted folders live: the data root, and the files folder (HC_FILES_DIR; null = <dataDir>/files).
  * @typedef {{ dataDir: string, filesDir?: string | null }} ExportRoots */
+/** One user's roots: the above plus the site dir whose status.json reports their last build.
+ * @typedef {{ dataDir: string, filesDir?: string | null, siteDir: string }} UserRoots */
 /** A listed file: its export path, absolute path, the real base it lives under, its path relative to that base and
  * the real location openInside expects. @typedef {{ path: string, abs: string, base: string, rel: string, expected: string }} ListedFile */
 /** A manifest entry: the listed file + the inode, size and mtime it had (sha256 when hashed).
@@ -298,35 +310,45 @@ export function readSiteStatus (siteDir) {
 
 /**
  * @param {ExportRoots & { available: () => boolean, siteDir: string, checkBearer: (req: Req) => boolean | Promise<boolean>,
- *   hashCache?: HashCache, log?: (line: string) => void, fdDir?: string, beforeOpen?: BeforeOpen }} opts
+ *   rootsFor?: ((userId: number) => UserRoots) | null,
+ *   hashCache?: HashCache | null, log?: (line: string) => void, fdDir?: string, beforeOpen?: BeforeOpen }} opts
  */
-export function createFilesExportRoutes ({ available, dataDir, filesDir = null, siteDir, checkBearer, hashCache = createHashCache(), log = console.log, fdDir = PROC_FD, beforeOpen = null }) {
+export function createFilesExportRoutes ({ available, dataDir, filesDir = null, siteDir, checkBearer, rootsFor = null, hashCache = null, log = console.log, fdDir = PROC_FD, beforeOpen = null }) {
+  /** One hash cache per user (its keep() forgets what a listing did not name, so a shared one would thrash). @type {Map<number, HashCache>} */
+  const caches = new Map()
+  /** @param {number} userId @returns {HashCache} */
+  const cacheOf = (userId) => {
+    if (hashCache) return hashCache
+    let c = caches.get(userId)
+    if (!c) { c = createHashCache(); caches.set(userId, c) }
+    return c
+  }
   /** @param {Res} res @param {number} status @param {string} error @param {import('node:http').OutgoingHttpHeaders} [extra] */
   const fail = (res, status, error, extra = {}) => writeJson(res, status, { error }, { ...NO_STORE, ...extra })
 
-  /** @param {Req} req @param {Res} res */
-  async function manifest (req, res) {
+  /** @param {Req} req @param {Res} res @param {UserRoots} roots @param {number} userId */
+  async function manifest (req, res, roots, userId) {
     req.resume()
     // a listed file the manifest could not open (unreadable, swapped for a symlink, outside its folder) is left
     // out: one line per reason, the code and a count only (a path names a personal document)
     /** @type {Map<string, number>} */
     const skipped = new Map()
     const onSkip = (/** @type {string} */ code) => skipped.set(code, (skipped.get(code) ?? 0) + 1)
-    const files = await listExportFiles({ dataDir, filesDir, cache: hashCache, fdDir, beforeOpen, onSkip })
+    const files = await listExportFiles({ dataDir: roots.dataDir, filesDir: roots.filesDir ?? null, cache: cacheOf(userId), fdDir, beforeOpen, onSkip })
     for (const [code, count] of skipped) log(JSON.stringify({ event: 'export_file_skipped', code, count }))
-    const body = { files: files.map(({ path: p, size, sha256, mtimeMs }) => ({ path: p, size, sha256, mtimeMs })), site: readSiteStatus(siteDir) }
+    const body = { files: files.map(({ path: p, size, sha256, mtimeMs }) => ({ path: p, size, sha256, mtimeMs })), site: readSiteStatus(roots.siteDir) }
     log(JSON.stringify({ event: 'export_files', count: files.length, bytes: files.reduce((n, f) => n + f.size, 0) }))
     writeJson(res, 200, body, NO_STORE)
   }
 
-  /** @param {Req} req @param {Res} res @param {URL} url */
-  async function file (req, res, url) {
+  /** @param {Req} req @param {Res} res @param {UserRoots} roots @param {URL} url */
+  async function file (req, res, roots, url) {
     req.resume()
     const values = url.searchParams.getAll('path')
     const p = values.length === 1 ? values[0] : null
     if (exportPathError(p)) return fail(res, 400, 'invalid_path')
     if (!exportDirOf(/** @type {string} */ (p))) return fail(res, 404, 'not_found') // a string: exportPathError
-    const listed = (await listExportFiles({ dataDir, filesDir })).find((f) => f.path === p)
+    const listed = (await listExportFiles({ dataDir: roots.dataDir, filesDir: roots.filesDir ?? null })).find((f) => f.path === p)
     if (!listed) return fail(res, 404, 'not_found')
     // the opened file must be the listed inode AND sit at the listed place (no folder swapped for a symlink since)
     const opened = await openInside({ ...listed, want: { dev: listed.dev, ino: listed.ino }, fdDir, beforeOpen })
@@ -358,9 +380,10 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
           fail(res, 401, 'unauthorized')
           return true
         }
-        // one data root on disk, owned by user 1 (per-user roots come with the per-user page build): another user's token
-        // never reads it
-        if (!isInstallOwner(req)) {
+        // the roots of the TOKEN's user (never a client's choice); without `rootsFor` there is one set of roots, user 1's,
+        // which another user's token never reads
+        const userId = machineUserId(req)
+        if (!rootsFor && !isInstallOwner(req)) {
           req.resume()
           fail(res, 403, USER_SCOPE_UNSUPPORTED)
           return true
@@ -370,7 +393,9 @@ export function createFilesExportRoutes ({ available, dataDir, filesDir = null, 
           fail(res, 405, 'method_not_allowed', { allow: 'GET' })
           return true
         }
-        await route(req, res, url)
+        const roots = rootsFor ? rootsFor(userId) : { dataDir, filesDir, siteDir }
+        if (route === manifest) await manifest(req, res, roots, userId)
+        else await file(req, res, roots, url)
       } catch (err) {
         // the code only: an fs message carries the path
         log(JSON.stringify({ event: 'export_files_error', code: /** @type {{ code?: string } | null | undefined} */ (err)?.code ?? null }))

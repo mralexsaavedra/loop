@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { listZip, extractEntry } from './lib/zip.mjs';
 import { exportEntry, newestCandidate, main } from './import-health.mjs';
 import { syncDir } from '../data/apple-health/sync-shortcut.mjs';
+import { userRoots } from '../lib/user-paths.mjs';
 
 /** @typedef {import('./lib/zip.mjs').ZipEntry} ZipEntry */
 /** @typedef {NonNullable<ReturnType<typeof newestCandidate>>} Candidate */
@@ -499,4 +500,43 @@ test('A5: same name + size + mtime as the last import is skipped without hashing
     assert.equal(forced.status, 0, forced.stderr);
     assert.match(forced.stdout, /imported in/);
   } finally { x.cleanup(); }
+});
+
+// ---- per user: the import follows the user's own files folder and data root (lib/user-paths.mjs) ----
+
+test('per user: user 2\'s import reads files/users/2/import and writes users/2/extract; the owner\'s import never sees users/ and user 1\'s zip never lands in user 2\'s extract', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'import-users-'));
+  try {
+    const base = { dataDir: path.join(root, 'data'), filesDir: null, siteDir: path.join(root, 'site') };
+    const one = userRoots(base, 1);
+    const two = userRoots(base, 2);
+    const filesOf = (/** @type {ReturnType<typeof userRoots>} */ r) => r.filesDir ?? path.join(r.dataDir, 'files');
+    fs.mkdirSync(path.join(filesOf(one), 'import'), { recursive: true });
+    fs.mkdirSync(path.join(filesOf(two), 'import'), { recursive: true });
+    fs.writeFileSync(path.join(filesOf(one), 'import', 'owner.zip'), iphoneZip(exportXml({ days: ['2030-01-01'] })));
+    fs.writeFileSync(path.join(filesOf(two), 'import', 'andrea.zip'), iphoneZip(exportXml({ days: ['2031-05-05', '2031-05-06'] })));
+    /** @param {ReturnType<typeof userRoots>} r */
+    const envOf = (r) => {
+      /** @type {NodeJS.ProcessEnv} */
+      const env = { ...process.env, HC_DATA_DIR: r.dataDir };
+      delete env.EXTRACT_DIR;
+      delete env.HC_FILES_DIR;
+      if (r.filesDir) env.HC_FILES_DIR = r.filesDir;
+      return env;
+    };
+    // user 2's child environment is what server.js gives it: HC_DATA_DIR and HC_FILES_DIR of user 2
+    assert.equal(await main({}, { env: envOf(two), log: () => {}, error: (m) => assert.fail(m) }), 0);
+    const weight2 = fs.readFileSync(path.join(two.dataDir, 'extract', 'weight.csv'), 'utf8');
+    assert.match(weight2, /2031-05-05/);
+    assert.doesNotMatch(weight2, /2030-01-01/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(two.dataDir, 'import-state.json'), 'utf8')).file.endsWith('andrea.zip'), true);
+    assert.equal(fs.existsSync(path.join(one.dataDir, 'extract')), false, 'nothing was written to the owner\'s data root by user 2\'s import');
+    // the owner's import: their own zip only (files/users/2/import/andrea.zip is not in files/import), and users/ stays untouched
+    assert.equal(await main({}, { env: envOf(one), log: () => {}, error: (m) => assert.fail(m) }), 0);
+    const weight1 = fs.readFileSync(path.join(one.dataDir, 'extract', 'weight.csv'), 'utf8');
+    assert.match(weight1, /2030-01-01/);
+    assert.doesNotMatch(weight1, /2031-05/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(one.dataDir, 'import-state.json'), 'utf8')).file.endsWith('owner.zip'), true);
+    assert.equal(fs.readFileSync(path.join(two.dataDir, 'extract', 'weight.csv'), 'utf8'), weight2, 'user 2\'s extract is unchanged by the owner\'s import');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
