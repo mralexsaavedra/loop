@@ -11,7 +11,8 @@
  *   GET  /journal/settings                {behaviors: {key: on}} (every behaviour on by default)
  *   PUT  /journal/settings                partial {behaviors: {key: bool}}
  *
- * Same security model and layers as the food routes (food.js header; the shared helpers are http.js): unauthenticated, LAN only; a
+ * Same security model and layers as the food routes (food.js header; the shared helpers are http.js): no bearer token,
+ * LAN only, whose journal it is comes from the login (`identify`: a session once any user has a password, user 1 in open mode); a
  * Host allowlist (421), an Origin check on writes (http.js writeOriginOk, 403 forbidden_origin), the custom header
  * `X-HC-Journal: 1` on every request (403) and `Content-Type: application/json` on writes (415) — a
  * cross-site request needs a CORS preflight this server never approves. Bodies <= 16 KB (413), writes
@@ -26,7 +27,6 @@
  */
 import { JOURNAL_BEHAVIORS, JOURNAL_LIMITS as L } from './journal-calc.js'
 import { createWindowLimiter } from './limits.js'
-import { requestUserId } from './tenancy.js'
 import {
   JSON_BODY_LIMIT, validDate, hostAllowed, hostOfHeader, writeOriginOk, httpError, send, isJson, readJson, hasControlChars
 } from './http.js'
@@ -130,18 +130,18 @@ function behaviorsOf (disabled) {
 }
 
 /**
- * @param {{ store: JournalStore, now?: () => number, log?: (line: string) => void, writeLimit?: number,
+ * `identify`: who a request acts for (sessions.js): an identity with a userId, or null (401 unauthenticated).
+ * @param {{ store: JournalStore, identify: (req: Req) => Promise<{ userId: number } | null>, now?: () => number, log?: (line: string) => void, writeLimit?: number,
  *   summaryLimit?: number, available?: () => boolean, allowedHosts?: string[] }} options
  */
-export function createJournalRoutes ({ store, now = Date.now, log = console.log, writeLimit = JOURNAL_WRITE_LIMIT, summaryLimit = JOURNAL_SUMMARY_LIMIT, available = () => true, allowedHosts = [] }) {
+export function createJournalRoutes ({ store, identify, now = Date.now, log = console.log, writeLimit = JOURNAL_WRITE_LIMIT, summaryLimit = JOURNAL_SUMMARY_LIMIT, available = () => true, allowedHosts = [] }) {
   const writes = createWindowLimiter({ limit: writeLimit, windowMs: 60_000, now })
   const summaries = createWindowLimiter({ limit: summaryLimit, windowMs: 60_000, now })
 
-  /** @param {Req} req @param {Res} res @param {URL} url */
-  async function dispatch (req, res, url) {
+  /** @param {Req} req @param {Res} res @param {URL} url @param {number} userId the session's user (or the owner in open mode) */
+  async function dispatch (req, res, url, userId) {
     const m = req.method
     const path = url.pathname
-    const userId = requestUserId(req)
     if (path === '/journal/day') {
       if (m === 'GET') {
         const date = validDate(url.searchParams.get('date')) ?? bad('date')
@@ -192,8 +192,10 @@ export function createJournalRoutes ({ store, now = Date.now, log = console.log,
           if (!writes.take(req.socket?.remoteAddress ?? 'unknown')) throw httpError(429, 'rate_limited')
           if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
         }
+        const who = await identify(req)
+        if (!who) throw httpError(401, 'unauthenticated')
         if (req.method === 'GET') req.resume()
-        await dispatch(req, res, url)
+        await dispatch(req, res, url, who.userId)
       } catch (thrown) {
         // an HttpError, or anything else a bug threw (500)
         const err = /** @type {Partial<import('./http.js').HttpError> | null | undefined} */ (thrown)

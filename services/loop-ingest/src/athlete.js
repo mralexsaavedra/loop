@@ -1,7 +1,7 @@
 import { createBearerCheck } from './auth.js'
 import { writeJson as send } from './http.js'
 import { saveAthlete, recordAthleteFailure, loadAthlete, listDevices, activityGearIds } from './athlete-db.js'
-import { assertUserId, requestUserId } from './tenancy.js'
+import { assertUserId, machineUserId } from './tenancy.js'
 
 // the persistence moved to athlete-db.js; its functions keep their historical import path
 export { saveAthlete, recordAthleteFailure, loadAthlete, listDevices, activityGearIds } from './athlete-db.js'
@@ -268,7 +268,7 @@ export function createAthleteExportHandler ({ pool, token, log = console.log, ch
       send(res, 401, { error: 'unauthorized' })
       return
     }
-    const userId = requestUserId(req)
+    const userId = machineUserId(req)
     const [row, devices] = await Promise.all([loadAthlete(pool, userId), listDevices(pool, userId)])
     const body = toAthleteExport(row, devices)
     log(JSON.stringify({ event: 'exported_athlete', snapshot: Boolean(row), bikes: body.bikes.length, shoes: body.shoes.length, devices: devices.length }))

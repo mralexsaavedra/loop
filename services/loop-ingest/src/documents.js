@@ -23,7 +23,7 @@
  * routes. Logs carry the shape of a save (kind, revision, bytes), never its content.
  */
 import { send, readJson, isJson, httpError, containsNul } from './http.js'
-import { requestUserId } from './tenancy.js'
+import { machineUserId } from './tenancy.js'
 
 /** @typedef {import('./http.js').HttpError} HttpError */
 /** A stored document (documents-db.js): its JSON, revision and last save.
@@ -120,7 +120,7 @@ function sendError (thrown, req, res, log) {
 export function createDocumentRoutes ({ store, available = () => true, checkBearer, log = console.log }) {
   /** @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res @param {string} kind */
   async function dispatch (req, res, kind) {
-    const userId = requestUserId(req)
+    const userId = machineUserId(req)
     if (req.method === 'GET') {
       req.resume()
       const row = await store.get(userId, kind)

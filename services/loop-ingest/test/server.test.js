@@ -7,6 +7,7 @@ import { createJournalRoutes } from '../src/journal.js'
 import { createDocumentRoutes } from '../src/documents.js'
 import { createFilesExportRoutes } from '../src/files-export.js'
 import { createBearerCheck } from '../src/auth.js'
+import { openIdentify } from './auth-helper.js'
 
 const TOKEN = 'x'.repeat(40)
 
@@ -37,6 +38,7 @@ function setup ({ stravaSync = null, foodRoutes, journalRoutes, documentRoutes, 
     ping: async () => { calls.push('ping') },
     insertRawPayload: async (_pool, userId, row) => { calls.push(['insert', userId, row.source, row.byteSize]); return { id: 7, received_at: '2030-01-01T00:00:00Z' } },
     syncStatus: { health: () => ({ degraded: false }) },
+    identify: openIdentify,
     stravaEnabled: stravaSync !== null,
     stravaSync,
     foodRoutes: foodRoutes ?? {
@@ -122,6 +124,7 @@ test('an unknown /food/* subpath is 404 through the real food routes, never anot
     off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}),
     available: () => false,
     settingsAvailable: () => false,
+    identify: openIdentify,
     allowedHosts: [],
     log: () => {}
   })
@@ -138,7 +141,7 @@ test('an unknown /food/* subpath is 404 through the real food routes, never anot
 })
 
 test('/journal/* reaches the real journal routes (503 while its migration is missing, 404 unknown)', async (t) => {
-  const journalRoutes = createJournalRoutes({ store: /** @type {Parameters<typeof createJournalRoutes>[0]['store']} */ ({}), available: () => false, allowedHosts: [], log: () => {} })
+  const journalRoutes = createJournalRoutes({ store: /** @type {Parameters<typeof createJournalRoutes>[0]['store']} */ ({}), available: () => false, identify: openIdentify, allowedHosts: [], log: () => {} })
   const s = await setup({ journalRoutes })
   t.after(s.close)
   const h = { 'x-hc-journal': '1' }

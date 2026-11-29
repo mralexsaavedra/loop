@@ -66,6 +66,11 @@ the README.
   per-person table needs an owner: `user_id BIGINT NOT NULL REFERENCES app_user (id)` with no default
   ([data ownership](lan-services.md#tenancy)), and its store functions take the user id as a required argument
   (`src/tenancy.js`); `test/migrations.test.js` pins that every table of `001`-`015` got its owner.
+- A route that acts for a PERSON gets its user from the login (`identify(req)`, injected: `createFoodRoutes`,
+  `createJournalRoutes` and `createHandler` refuse to run without it); a bearer-token route uses
+  `machineUserId(req)`. Route tests pass `openIdentify` (`test/auth-helper.js`: user 1, the open-mode behaviour) or a real
+  `createAuthService` over `memoryAuthStore()`; `test/layering.test.js` pins which modules may name which
+  ([login](lan-services.md#login-loops-own-accounts)).
 - Each rule gets a test through the public interface; a changed command, option or message updates its help
   text and docs in the same commit.
 - Lib code that also runs in the page is the lib itself, bundled from each module's `CLIENT` descriptor by

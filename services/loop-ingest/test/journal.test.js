@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createJournalRoutes, validateDay } from '../src/journal.js'
 import { JOURNAL_BEHAVIORS } from '../src/journal-calc.js'
+import { openIdentify } from './auth-helper.js'
 
 /** @typedef {import('../src/journal.js').JournalDay} JournalDay @typedef {import('../src/journal.js').StoredJournalDay} StoredJournalDay */
 /** @typedef {import('../src/http.js').HttpError} HttpError */
@@ -43,7 +44,7 @@ function memoryStore () {
 /** @param {{ store?: ReturnType<typeof memoryStore>, available?: () => boolean, writeLimit?: number, summaryLimit?: number,
  *   allowedHosts?: string[], log?: (line: string) => void }} [options] */
 async function setup ({ store = memoryStore(), available, writeLimit, summaryLimit, allowedHosts, log = () => {} } = {}) {
-  const routes = createJournalRoutes({ store, available, writeLimit, summaryLimit, allowedHosts, log })
+  const routes = createJournalRoutes({ store, identify: openIdentify, available, writeLimit, summaryLimit, allowedHosts, log })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end('{"error":"outer"}') }

@@ -23,7 +23,10 @@ import { moveIdentityToDocument } from './profile-db.js'
 import { createDocumentRoutes } from './documents.js'
 import { createFilesExportRoutes } from './files-export.js'
 import { createActivityAnnotator, createStravaAnnotateRoutes } from './strava-annotate.js'
-import { DEFAULT_USER_ID, requestUserId } from './tenancy.js'
+import { DEFAULT_USER_ID, machineUserId } from './tenancy.js'
+import { createAuthStore } from './auth-db.js'
+import { createAuthService } from './sessions.js'
+import { createAuthRoutes } from './auth-routes.js'
 
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 /** The environment (process.env, or a test's object). @typedef {Record<string, string | undefined>} Env */
@@ -164,8 +167,9 @@ const NO_ROUTES = { handle: async () => false }
  *   garminEnabled?: boolean, garminSync?: { runOnce: () => Promise<{ count: number }> } | null, garminAvailable?: () => boolean,
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
  *   foodRoutes: RouteModule, journalRoutes?: RouteModule, documentRoutes?: RouteModule, filesExportRoutes?: RouteModule,
- *   stravaAnnotateRoutes?: RouteModule,
- *   syncRoutes: { handleSync: (req: Req, res: Res) => unknown, handleStatus: (req: Req, res: Res) => Promise<void> },
+ *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule,
+ *   identify: (req: Req) => Promise<{ userId: number } | null>,
+ *   syncRoutes: { handleSync: (req: Req, res: Res) => unknown, handleStatus: (req: Req, res: Res, userId: number) => Promise<void> },
  *   handleExport: (req: Req, res: Res, url: URL) => Promise<void>, handleStravaExport: (req: Req, res: Res, url: URL) => Promise<void>,
  *   handleAthleteExport: (req: Req, res: Res) => Promise<void>
  * }} HandlerDeps
@@ -190,6 +194,11 @@ export function createHandler ({
   filesExportRoutes = NO_ROUTES,
   // POST /strava/activities/:id/annotate (strava-annotate.js); absent in tests that do not exercise it
   stravaAnnotateRoutes = NO_ROUTES,
+  // POST /auth/login, /auth/logout, GET /auth/session (auth-routes.js)
+  authRoutes = NO_ROUTES,
+  // who a PERSON's request acts for (sessions.js): an identity, or null = not signed in (401); every route a person
+  // uses (/food, /journal, POST /sync, GET /sync/status) asks it; the bearer-token routes never do
+  identify,
   syncRoutes,
   handleExport,
   handleStravaExport,
@@ -228,7 +237,7 @@ export function createHandler ({
       return
     }
 
-    const saved = await insertRawPayload(pool, requestUserId(req), {
+    const saved = await insertRawPayload(pool, machineUserId(req), {
       source,
       automation: req.headers['automation-name'] ?? null,
       aggregation: req.headers['automation-aggregation'] ?? null,
@@ -266,6 +275,7 @@ export function createHandler ({
         return
       }
 
+      if (await authRoutes.handle(req, res, url)) return
       if (await foodRoutes.handle(req, res, url)) return
       if (await journalRoutes.handle(req, res, url)) return
       if (await documentRoutes.handle(req, res, url)) return
@@ -274,12 +284,21 @@ export function createHandler ({
 
       if (req.method === 'POST' && url.pathname === '/sync') {
         req.resume() // any body is ignored: drain it, never buffer it
+        if (!(await identify(req))) {
+          send(res, 401, { error: 'unauthenticated' }, { 'cache-control': 'no-store' })
+          return
+        }
         syncRoutes.handleSync(req, res)
         return
       }
 
       if (req.method === 'GET' && url.pathname === '/sync/status') {
-        await syncRoutes.handleStatus(req, res)
+        const who = await identify(req)
+        if (!who) {
+          send(res, 401, { error: 'unauthenticated' }, { 'cache-control': 'no-store' })
+          return
+        }
+        await syncRoutes.handleStatus(req, res, who.userId)
         return
       }
 
@@ -458,7 +477,7 @@ async function main () {
   const container = build.mode === 'container'
   const fileSeq = () => (container ? readPublishedSeq(build.siteDir) : readTriggerSeq(TRIGGER_DIR))
   // Single-user composition: the background work (the sync loops, the freshness bookkeeping, the start-up repair)
-  // acts for DEFAULT_USER_ID (tenancy.js); request handlers ask requestUserId(req) themselves.
+  // acts for DEFAULT_USER_ID (tenancy.js); the routes a person uses ask identify(req), the bearer-token routes machineUserId(req).
   const syncStatus = createSyncStatus({
     pool,
     userId: DEFAULT_USER_ID,
@@ -503,7 +522,28 @@ async function main () {
     writeTrigger: builder ? builder.writeTrigger : createTriggerWriter({ dir: TRIGGER_DIR }),
     status: syncStatus
   })
-  const syncRoutes = createSyncRoutes({ status: syncStatus, trigger: syncTrigger })
+  // GET /sync/status answers the SESSION's own freshness: the default user's is the live syncStatus above (the
+  // Strava / Garmin loops and the build run for it); any other user gets a reader of their own rows (their last
+  // Shortcut payload; no provider and no build is theirs yet)
+  /** @type {Map<number, ReturnType<typeof createSyncStatus>>} */
+  const userStatus = new Map()
+  const statusFor = (/** @type {number} */ userId) => {
+    if (userId === DEFAULT_USER_ID) return syncStatus
+    let reader = userStatus.get(userId)
+    if (!reader) {
+      reader = createSyncStatus({ pool, userId, stravaConfigured: false, garminConfigured: false, readTriggerSeq: null })
+      userStatus.set(userId, reader)
+    }
+    return reader
+  }
+  const syncRoutes = createSyncRoutes({ status: syncStatus, statusFor, trigger: syncTrigger })
+
+  // LOOP's own login (sessions.js, auth-routes.js, docs/lan-services.md -> Security). While no user has a password the
+  // install stays in open single-user mode (every person route acts as user 1, as before login existed); as soon as
+  // one has, a session is required. One line at start-up says which mode this is (see start()).
+  const auth = createAuthService({ store: createAuthStore(pool) })
+  const identify = (/** @type {Req} */ req) => auth.identify(req)
+  const authRoutes = createAuthRoutes({ auth, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
 
   // Food log (docs/nutrition-food-log.md): products, recipes, the daily log and a server-side Open Food Facts
   // lookup under /food/*. Unauthenticated and LAN-only like /sync (a static page cannot hold a
@@ -521,6 +561,7 @@ async function main () {
     available: () => foodReady,
     settingsAvailable: () => settingsReady,
     profileAvailable: () => profileReady,
+    identify,
     allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS)
   })
   // Behaviour journal (Q7) under /journal/*: same LAN-only layers as the food routes (its own
@@ -529,6 +570,7 @@ async function main () {
   const journalRoutes = createJournalRoutes({
     store: createJournalStore(pool),
     available: () => journalReady,
+    identify,
     allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS)
   })
 
@@ -571,6 +613,8 @@ async function main () {
       annotate: stravaSync ? createActivityAnnotator({ getAccessToken: stravaSync.getAccessToken, pool, userId: DEFAULT_USER_ID }) : null
     }),
     syncRoutes,
+    identify,
+    authRoutes,
     handleExport,
     handleStravaExport,
     handleAthleteExport,
@@ -598,6 +642,15 @@ async function main () {
       } catch (err) {
         console.error(JSON.stringify({ event: 'profile_identity_move_failed', message: /** @type {Error} */ (err).message }))
       }
+    }
+    // which mode the login is in (a failing check is not fatal here: every person route fails closed on its own)
+    try {
+      const open = await auth.isOpen()
+      console.log(JSON.stringify(open
+        ? { event: 'auth_mode', mode: 'open', message: 'running in open single-user mode: no user has a password, so /food, /journal and /sync act for user 1 without a login; set a password with scripts/user.js to require one' }
+        : { event: 'auth_mode', mode: 'login_required' }))
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'auth_mode_check_failed', message: /** @type {Error} */ (err).message }))
     }
     await syncStatus.load() // never throws: a failed load is retried on the next status read
     // A seq handed out but never written (crash before the write) leaves the DB

@@ -63,7 +63,7 @@ const NEEDED = [
   'data/nutrition/plan-data.example.json', 'data/training/training-data.example.json', 'data/apple-health/sync-shortcut.mjs',
   'data/profile/sync-profile.mjs', 'services/loop-ingest/package.json', 'services/loop-ingest/package-lock.json',
   'services/loop-ingest/src/server.js', 'services/loop-ingest/src/files-export.js', 'services/loop-ingest/sql/012_documents.sql',
-  'services/loop-ingest/scripts/strava-auth.js',
+  'services/loop-ingest/scripts/strava-auth.js', 'services/loop-ingest/scripts/user.js',
   'services/loop-web/nginx.conf.template', 'services/loop-web/hosts.sh',
 ];
 

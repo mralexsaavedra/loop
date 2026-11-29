@@ -1,7 +1,7 @@
 # Serves the Astro-built plan page (web/dist/personal/index.html) on the LAN.
 # refresh.sh rebuilds it and copies the output into ./site; only that
 # directory is mounted, so nothing else under data/ or web/ is reachable
-# over HTTP. /api/sync, /api/sync/status, /api/food/*, /api/journal/* and
+# over HTTP. /api/sync, /api/sync/status, /api/food/*, /api/journal/*, /api/auth/* and
 # /ingest/health-auto-export (and nothing else) are proxied to the loop-ingest
 # service over the ingest stack's network (loop-net, below), and only requests
 # naming an allowed Host are answered, see nginx.conf.template.

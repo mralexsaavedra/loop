@@ -1,0 +1,79 @@
+/**
+ * Shared stand-ins for the login tests: an in-memory auth store with the contract of src/auth-db.js, a cheap
+ * scrypt setting (the real one costs ~0.2 s per hash) and the open-mode identity the pre-login route tests pass.
+ */
+import { createHash } from 'node:crypto'
+import { DEFAULT_USER_ID } from '../src/tenancy.js'
+
+/** scrypt parameters cheap enough for a test (the stored string carries them, so verification follows). */
+export const FAST_SCRYPT = { N: 1024, r: 8, p: 1, keylen: 32, saltLen: 16 }
+
+/** What `identify` answers in open mode: the routes act as user 1 without a session (the pre-login behaviour). */
+export const openIdentify = async () => ({ userId: DEFAULT_USER_ID, username: null, open: true })
+
+/** @typedef {{ id: number, username: string, passwordHash: string | null, createdAt: Date }} MemUser */
+/** @typedef {{ userId: number, createdAt: Date, lastSeenAt: Date, expiresAt: Date }} MemSession */
+
+/** In-memory auth store. `users` / `sessions` (keyed by the hex of the token hash) are exposed for assertions. */
+export function memoryAuthStore () {
+  /** @type {MemUser[]} */
+  const users = [{ id: 1, username: 'owner', passwordHash: null, createdAt: new Date('2030-01-01T00:00:00Z') }]
+  /** @type {Map<string, MemSession>} */
+  const sessions = new Map()
+  const key = (/** @type {Buffer} */ h) => h.toString('hex')
+  const calls = { anyPassword: 0 }
+  return {
+    users,
+    sessions,
+    calls,
+    /** @param {string} username */
+    async addUser (username) {
+      if (users.some((u) => u.username === username)) return null
+      const user = { id: Math.max(...users.map((u) => u.id)) + 1, username, passwordHash: null, createdAt: new Date() }
+      users.push(user)
+      return { id: user.id }
+    },
+    /** @param {string} username */
+    async findUserByUsername (username) {
+      const u = users.find((x) => x.username === username)
+      return u ? { id: u.id, username: u.username, passwordHash: u.passwordHash } : null
+    },
+    async anyPassword () { calls.anyPassword++; return users.some((u) => u.passwordHash != null) },
+    /** @param {number} userId @param {string} hash */
+    async setPassword (userId, hash) {
+      const u = users.find((x) => x.id === userId)
+      if (!u) return false
+      u.passwordHash = hash
+      for (const [k, s] of sessions) if (s.userId === userId) sessions.delete(k)
+      return true
+    },
+    async listUsers () { return users.map((u) => ({ id: u.id, username: u.username, hasPassword: u.passwordHash != null, createdAt: u.createdAt })) },
+    /** @param {{ tokenHash: Buffer, userId: number, now: Date, expiresAt: Date }} s */
+    async insertSession ({ tokenHash, userId, now, expiresAt }) {
+      sessions.set(key(tokenHash), { userId, createdAt: now, lastSeenAt: now, expiresAt })
+    },
+    /** @param {Buffer} tokenHash @param {Date} now */
+    async findSession (tokenHash, now) {
+      const s = sessions.get(key(tokenHash))
+      if (!s || s.expiresAt <= now) return null
+      const u = users.find((x) => x.id === s.userId)
+      return u ? { userId: u.id, username: u.username, lastSeenAt: s.lastSeenAt } : null
+    },
+    /** @param {Buffer} tokenHash @param {Date} now */
+    async touchSession (tokenHash, now) {
+      const s = sessions.get(key(tokenHash))
+      if (s) s.lastSeenAt = now
+    },
+    /** @param {Buffer} tokenHash */
+    async deleteSession (tokenHash) { return sessions.delete(key(tokenHash)) },
+    /** @param {Date} now */
+    async deleteExpired (now) {
+      let n = 0
+      for (const [k, s] of sessions) if (s.expiresAt <= now) { sessions.delete(k); n++ }
+      return n
+    }
+  }
+}
+
+/** sha-256 of a presented cookie token the way sessions.js stores it. @param {string} token */
+export const hashOfToken = (token) => createHash('sha256').update(Buffer.from(token, 'base64url')).digest()

@@ -7,6 +7,7 @@ import {
 } from '../src/strava-annotate.js'
 import { createHandler } from '../src/server.js'
 import { createBearerCheck } from '../src/auth.js'
+import { openIdentify } from './auth-helper.js'
 
 /** @typedef {import('../src/http.js').HttpError} HttpError @typedef {import('../src/strava-annotate.js').AnnotateRequest} AnnotateRequest */
 /** @typedef {import('../src/server.js').HandlerDeps} HandlerDeps */
@@ -184,6 +185,7 @@ function serve (annotate) {
     ping: noop,
     insertRawPayload: /** @type {HandlerDeps['insertRawPayload']} */ (/** @type {unknown} */ (noop)), // never reached
     syncStatus: { health: () => ({}) },
+    identify: openIdentify,
     stravaEnabled: annotate !== null,
     stravaSync: null,
     foodRoutes: { handle: async () => false },

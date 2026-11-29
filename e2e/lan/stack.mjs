@@ -137,18 +137,23 @@ function dropOrphanBuildLock() {
 
 
 /** nginx's /api route for a request: null (no such route: 404), { deny: true } (a method nginx's limit_except
- * refuses: 403), or { path, body, forwardHost }: the upstream path, whether the body is passed on, and whether the
- * browser's Host goes upstream as X-Forwarded-Host (the food / journal blocks; the service checks a write's Origin
- * against it). The X-HC-* headers pass through untouched, like nginx's proxy_set_header of the same value.
+ * refuses: 403), or { path, body, forwardHost, forwardProto }: the upstream path, whether the body is passed on, and whether the
+ * browser's Host goes upstream as X-Forwarded-Host (the food / journal / auth blocks; the service checks a write's Origin
+ * against it) and the scheme as X-Forwarded-Proto (the auth block: the session cookie's Secure flag). Cookies and Set-Cookie pass untouched. The X-HC-* headers pass through untouched, like nginx's proxy_set_header of the same value.
  * @param {string} method
  * @param {string} pathname
- * @returns {{ deny: true, path?: undefined, body?: undefined, forwardHost?: undefined } | { deny?: undefined, path: string, body: boolean, forwardHost?: boolean } | null} */
+ * @returns {{ deny: true, path?: undefined, body?: undefined, forwardHost?: undefined, forwardProto?: undefined } | { deny?: undefined, path: string, body: boolean, forwardHost?: boolean, forwardProto?: boolean } | null} */
 export function upstreamFor(method, pathname) {
   if (pathname === '/api/sync') return method === 'POST' ? { path: '/sync', body: false } : { deny: true };
   if (pathname === '/api/sync/status') return method === 'GET' ? { path: '/sync/status', body: false } : { deny: true };
   if (pathname.startsWith('/api/food/')) {
     return ['GET', 'POST', 'PUT', 'DELETE'].includes(method)
       ? { path: '/food/' + pathname.slice('/api/food/'.length), body: true, forwardHost: true }
+      : { deny: true };
+  }
+  if (pathname.startsWith('/api/auth/')) {
+    return ['GET', 'POST'].includes(method)
+      ? { path: '/auth/' + pathname.slice('/api/auth/'.length), body: true, forwardHost: true, forwardProto: true }
       : { deny: true };
   }
   if (pathname.startsWith('/api/journal/')) {
@@ -235,6 +240,8 @@ export function createFront({ siteDir, ingestPort }) {
     const client = req.headers[CLIENT_HEADER];
     delete headers[CLIENT_HEADER];
     if (route.forwardHost) headers['x-forwarded-host'] = req.headers.host;
+    // nginx's $hc_forwarded_proto: https only when the tunnel in front said so, else the scheme this front saw (plain http)
+    if (route.forwardProto) headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     if (!route.body) {
       delete headers['content-length'];
       delete headers['content-type'];

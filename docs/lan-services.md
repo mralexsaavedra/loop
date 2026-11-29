@@ -131,7 +131,7 @@ the proxied routes answer `502` / `504` and the page itself is still served.
 
 Both modes serve the same page with the same nginx configuration (`services/loop-web/nginx.conf.template`, copied
 unchanged into the `loop-web` image): gzipped (server level: the page, CSS / JS / JSON, ≥ 1 KB, level 5, `Vary`;
-the five proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`,
+the six proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`,
 `/ingest/health-auto-export`) are `gzip off` — their responses reflect request input next to stored data, a
 BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is rebuilt hourly AND on demand under a
 **sequence protocol** (no clock comparison anywhere):
@@ -155,9 +155,10 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   actualizar, reintenta". The block ships `hidden` and stays hidden when `/api/sync/status` is
   unreachable (example build, file://, the claude.ai artifact, a clone without ingest). Nothing
   time-based is baked, so builds stay byte-identical.
-- **Security + exposure.** `POST /sync` and `GET /sync/status` are UNAUTHENTICATED on purpose (a
-  static page cannot hold a secret): the trigger only schedules work the services already do on a
-  timer, reads no body and returns only a seq; status returns timestamps, seqs and COARSE codes
+- **Security + exposure.** `POST /sync` and `GET /sync/status` carry no bearer token on purpose (a
+  static page cannot hold a secret); who may call them is the [login](#login-loops-own-accounts) (a session once any
+  user has a password; open single-user mode before that, exactly as before). The trigger only schedules work the
+  services already do on a timer, reads no body and returns only a seq; status returns timestamps, seqs and COARSE codes
   (`strava_auth`, `strava_network`, `strava_other`, `strava_token_save`, `trigger_write`, `build` in the server image's container mode;
   `garmin_auth`, `garmin_network`, `garmin_other` in `lastGarminError`), cached 5 s,
   never health data or raw error text (messages stay in logs; tests pin the key set and no leaks).
@@ -168,7 +169,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   Shortcut's header-less step 5)
   plus the food log prefix `/api/food/*` → ingest `/food/*` (GET / POST / PUT / DELETE, 16 KB, the
   `X-HC-Food` header forwarded; see [`nutrition-food-log.md` → Security](nutrition-food-log.md#security)), the journal prefix `/api/journal/*` →
-  ingest `/journal/*` (GET / PUT, 16 KB, the `X-HC-Journal` header forwarded; `docs/journal.md`) and EXACTLY `POST /ingest/health-auto-export`
+  ingest `/journal/*` (GET / PUT, 16 KB, the `X-HC-Journal` header forwarded; `docs/journal.md`), the login prefix `/api/auth/*` →
+  ingest `/auth/*` (GET / POST, 16 KB, the `X-HC-Auth` header and `X-Forwarded-Proto` forwarded; cookies pass through untouched) and EXACTLY `POST /ingest/health-auto-export`
   → the same ingest route (the iOS Shortcut upload when loop-web is the public entry and ingest is not
   exposed: `Authorization` / `Automation-Name` / `Content-Type` forwarded, no `Bearer` token → `401`
   before the body is read, ingest checks the bearer, `client_max_body_size 8m` = ingest's
@@ -204,8 +206,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   `SETGID`; `loop-web`: `CHOWN`, `SETUID`, `SETGID`; `loop-server` / host-mode `loop-ingest`: none), `no-new-privileges`, memory / CPU /
   process limits and json-file logs rotated at 3 x 10 MB; `loop-web` has a healthcheck on `/nginx-health`
   (nginx answers it, no proxy). Details: each service's README; pinned by `scripts/loop-web-config.test.mjs`.
-- **Rate limits.** nginx `limit_req` on the five proxied locations only (`429` over the burst, per client
-  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*` share 10 r/s, burst 60;
+- **Rate limits.** nginx `limit_req` on the six proxied locations only (`429` over the burst, per client
+  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*`, `/api/auth/*` share 10 r/s, burst 60;
   `/ingest/health-auto-export` 60 r/min, burst 20. The page, `status.json` and `/manuales/` are never limited
   (pinned by `scripts/loop-web-config.test.mjs`).
 - **Health + tokens.** `/healthz` stays 200 but adds `degraded: true` when Strava is configured and its
@@ -245,8 +247,63 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   stored stays and the Strava pull, the build and the other routes go on. Fix: create a new key at the address above,
   replace `GARMIN_API_KEY` and `GARMIN_API_KEY_EXPIRES` in `docker/.env`, `docker compose up -d`. Details:
   [`services/loop-ingest/README.md` → Garmin](../services/loop-ingest/README.md#garmin).
+- <a id="login-loops-own-accounts"></a>**Login (LOOP's own accounts).** LOOP authenticates people itself (not a
+  reverse-proxy identity header). There is no sign-up: the operator creates users and passwords with the user script
+  (below). **Open mode:** while NO user has a password the server behaves exactly as before the login existed: `/food/*`,
+  `/journal/*`, `POST /sync` and `GET /sync/status` act for user 1 without a session, and the start-up log says so once
+  (`{"event":"auth_mode","mode":"open",…}`). As soon as any user has a password, those routes need a session
+  everywhere (`401 {"error":"unauthenticated"}` without one) and act on the session's user, so a user's session never
+  reads or writes another user's food log, journal, settings or sync status (`GET /sync/status` answers the session's own
+  freshness; `POST /sync` is still one shared page rebuild per install, it returns only a sequence number). The answer
+  is cached so a request is not a second query: an "open" answer for at most 2 s (so a password set by the script, a
+  separate process, ends open mode within 2 s; setting one inside the server's own process drops it at once), a
+  "login required" answer for the life of the process; a failing check is a `500`, never an open door. Bearer-token
+  routes (`/ingest`, `/export/*`, `/documents/*`, `/sync/strava`, `/sync/garmin`) are unchanged and still act for user 1;
+  `/healthz` stays open.
+  - **Routes** (JSON; `/api/auth/*` through loop-web, `/auth/*` on the service). Every one needs `X-HC-Auth: 1` (`403
+    forbidden`, reads included: from another site it forces a CORS preflight this server never approves, which also
+    keeps a "login CSRF" out), the Host allowlist (`421`) and, for the POSTs, the Origin / `Sec-Fetch-Site` check (`403
+    forbidden_origin`); login also needs `Content-Type: application/json` (`415`) and a body of at most 16 KB (`413`).
+    `POST /auth/login` `{username, password}` → `200 {username}` + `Set-Cookie`; a malformed body is `400 bad_json` /
+    `400 bad_request`; EVERY credential failure (unknown user, a user without a password, a wrong password, a username or
+    password no user could have) is the same `401 {"error":"invalid_credentials"}`. `POST /auth/logout` → `204`, the
+    session row deleted and the cookie cleared (`Max-Age=0`), also without a session. `GET /auth/session` → `200
+    {"open":true}` in open mode, `200 {"open":false,"username":…}` with a session, `401 {"error":"unauthenticated"}`
+    without one. Unknown `/auth/*` path `404`, wrong method `405`.
+  - **Session cookie** `hc_session`: 32 random bytes (base64url), `HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+    and `Secure` when the browser used HTTPS. HTTPS is read from `X-Forwarded-Proto: https` only, which loop-web's
+    nginx sets (`$hc_forwarded_proto`: the tunnel's own `https`, else the scheme nginx saw); a client reaching the
+    service directly can send it too, which can only add or drop `Secure` on that client's own cookie. The database
+    stores only the SHA-256 of the token (`app_session`, `sql/023_auth.sql`), the user, created / last-seen / expiry times;
+    deleting a user deletes their sessions. A session ends at a FIXED 30 days after the login (signing in again renews
+    it; the login also ends the session it was sent with); `last_seen_at` slides, written at most once a minute. An
+    expired or unknown token is "no session"; expired rows are deleted at every login and, at most once a minute, when a
+    lookup misses. `SameSite=Lax` also keeps the cookie off cross-site `POST /sync`.
+  - **Passwords** (`src/password.js`): `node:crypto` scrypt, a random 16-byte salt per password, stored in
+    `app_user.password_hash` as `scrypt$N=65536,r=8,p=1$<salt>$<key>` (base64url; 32-byte key; the parameters are in the
+    string, so they can be raised later and old hashes keep verifying, within bounds N ≤ 2^20, r, p ≤ 16); compared with
+    `timingSafeEqual`; `NULL` = the user cannot sign in. An unknown username, or a user without a password, is checked
+    against a dummy hash made with the same parameters, so it costs the same work and gives the same answer as a wrong
+    password. Passwords are 12 to 256 characters; usernames are lowercase `[a-z0-9._-]`, 1 to 64 characters, and are
+    folded to lowercase before any comparison. Nothing secret is ever logged (events carry the client address and, on a
+    success, the username) or put in an error body.
+  - **Brute force**: login attempts are limited per client address (30 per 15 minutes) AND per username (8 per 15 minutes),
+    `429 {"error":"rate_limited"}` before any password work (in-memory counters, a restart starts fresh), on top of
+    nginx's `limit_req`. Behind loop-web every request comes from nginx, so the address budget is one shared budget, and
+    someone guessing can use up a username's budget: that locks the person out for the rest of the window, it never lets
+    anybody in.
+  - **User script** (`services/loop-ingest/scripts/user.js`; in the image
+    `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
+    sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
+    input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
+    never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
+    never a hash). Setting the first password ends open mode.
+  - **Not safe yet to add a second user.** Until the per-user page build lands, the baked page itself (`/`, `status.json`,
+    the health data in it) is still served WITHOUT a session, and the page has no sign-in screen yet: creating a second
+    user, or setting any password, does not protect the page, and the page's own calls (`/api/food/*` …) will answer `401`
+    from then on. Use passwords only to try the login routes until the page side and the per-user build ship.
 - <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
-  person (`HC_INSTANCE` is unchanged, and so is every route). `app_user` (`id`, `username`, `created_at`) lists the
+  person (`HC_INSTANCE` is unchanged, and so is every route in open mode). `app_user` (`id`, `username`, `created_at`) lists the
   people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
   per-person table has `user_id` (`NOT NULL`, foreign key to `app_user`, **no default**: an insert that forgets the user
   fails instead of landing on user 1): `raw_payload`, `strava_activity`, `strava_activity_hr`, `food_product`,
@@ -263,10 +320,13 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   In the code, every store function (`services/loop-ingest/src/*-db.js`) takes the user id as an explicit, required
   argument (`fn(pool, userId, …)`; the store objects take it first in every method; a missing or invalid id throws, there
   is no default user inside a store) and filters its SQL by it. Only the route and composition layers choose the user, in
-  one place, `src/tenancy.js`: `requestUserId(req)` for a request handler and `DEFAULT_USER_ID` (1) for the background work
-  `server.js` wires (the sync loops, the freshness status, the start-up repair). Both answer the one user for now.
+  one place, `src/tenancy.js` and its callers: the routes a person uses (`/food/*`, `/journal/*`, `POST /sync`,
+  `GET /sync/status`) ask the login's `identify(req)` ([below](#login-loops-own-accounts)); the bearer-token routes
+  (`/ingest`, `/export/*`, `/documents/*`, `/sync/strava|garmin`) ask `machineUserId(req)`, which is still user 1 for every
+  token (per-user machine tokens are a later step); `DEFAULT_USER_ID` (1) is for the background work `server.js` wires
+  (the sync loops, the freshness status, the start-up repair).
   Isolation and the upgrade of a single-user database are tested on a real Postgres (`npm run test:pg`:
-  `tenancy.pg.test.js`, `migrations.pg.test.js`).
+  `tenancy.pg.test.js`, `migrations.pg.test.js`; the login: `auth.pg.test.js`).
 
 ## Development / legacy host mode — `services/loop-web` + `services/loop-ingest`
 

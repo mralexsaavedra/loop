@@ -34,6 +34,9 @@
  *     server never approves (it sends no CORS headers at all), so a plain cross-site request is not sent.
  * Together they stop a website opened on a LAN device from reading or writing the log; none of them
  * stops a device on the LAN that talks to the service directly (that is the LAN-only trust model).
+ * Whose log it is comes from the login (sessions.js, passed in as `identify`): once any user has a password every
+ * /food/* request needs a session cookie (401 unauthenticated) and acts on that session's user; while no user has
+ * one (open single-user mode) a request acts on user 1 as before. The checks above run first, then the login.
  * Bodies are capped at 16 KB (413), writes share one rate limit per client address (429; behind
  * loop-web every request comes from nginx, so it is one shared budget), the whole feature answers 503
  * food_unavailable when its tables failed to migrate, and every error is a COARSE code
@@ -49,7 +52,6 @@
  */
 import { FOOD_LIMITS as L } from './food-calc.js'
 import { createWindowLimiter } from './limits.js'
-import { requestUserId } from './tenancy.js'
 import {
   JSON_BODY_LIMIT, httpError, send, isJson, readJson, validDate, hostAllowed, hostOfHeader, writeOriginOk
 } from './http.js'
@@ -187,20 +189,20 @@ async function offLookup (off, res, url) {
 }
 
 /**
- * @param {{ store: import('./food-db.js').FoodStore, off: import('./off.js').OffClient, now?: () => number,
+ * `identify`: who a request acts for (sessions.js createAuthService().identify): an identity with a userId, or null (401).
+ * @param {{ store: import('./food-db.js').FoodStore, off: import('./off.js').OffClient, identify: (req: Req) => Promise<{ userId: number } | null>, now?: () => number,
  *   log?: (line: string) => void, writeLimit?: number, summaryLimit?: number, available?: () => boolean,
  *   settingsAvailable?: () => boolean, profileAvailable?: () => boolean, allowedHosts?: string[] }} opts
  */
-export function createFoodRoutes ({ store, off, now = Date.now, log = console.log, writeLimit = FOOD_WRITE_LIMIT, summaryLimit = FOOD_SUMMARY_LIMIT, available = () => true, settingsAvailable = () => true, profileAvailable = () => true, allowedHosts = [] }) {
+export function createFoodRoutes ({ store, off, identify, now = Date.now, log = console.log, writeLimit = FOOD_WRITE_LIMIT, summaryLimit = FOOD_SUMMARY_LIMIT, available = () => true, settingsAvailable = () => true, profileAvailable = () => true, allowedHosts = [] }) {
   const writes = createWindowLimiter({ limit: writeLimit, windowMs: 60_000, now })
   const summaries = createWindowLimiter({ limit: summaryLimit, windowMs: 60_000, now })
   const food = createFoodService(store)
 
-  /** @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
-  async function dispatch (req, res, url, idParam) {
+  /** @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam @param {number} userId the session's user (or the owner in open mode) */
+  async function dispatch (req, res, url, idParam, userId) {
     const m = req.method
     const path = url.pathname
-    const userId = requestUserId(req)
     if (path === '/food/settings') {
       if (m === 'GET') return send(res, 200, { settings: await food.getSettings(userId) })
       return send(res, 200, { settings: await food.updateSettings(userId, validateSettings(await readJson(req))) })
@@ -252,8 +254,10 @@ export function createFoodRoutes ({ store, off, now = Date.now, log = console.lo
         const hit = routeOf(path)
         if (!hit) throw httpError(404, 'not_found')
         if (!admit(req, res, hit.route)) return true
+        const who = await identify(req)
+        if (!who) throw httpError(401, 'unauthenticated')
         if (req.method === 'GET' || req.method === 'DELETE') req.resume()
-        await dispatch(req, res, url, hit.match[1] != null ? pathId(hit.match[1]) : null)
+        await dispatch(req, res, url, hit.match[1] != null ? pathId(hit.match[1]) : null, who.userId)
       } catch (err) {
         sendError(err, req, res, log)
       }

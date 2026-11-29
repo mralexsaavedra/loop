@@ -8,6 +8,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { skip, freshDatabase } from './pg-helper.js'
+import { openIdentify } from '../auth-helper.js'
 import { createPool, migrate, insertRawPayload, ping } from '../../src/db.js'
 import { listRawPayloads, listStravaActivities } from '../../src/export.js'
 import { createFoodStore } from '../../src/food-db.js'
@@ -193,9 +194,9 @@ test('sync status: the row persists and a fresh status loads it back', { skip },
 })
 
 test('HTTP: the food and journal routes write through to Postgres', { skip }, async () => {
-  const foodRoutes = createFoodRoutes({ store: createFoodStore(pool), off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}), available: () => true, settingsAvailable: () => true, profileAvailable: () => true, allowedHosts: [] })
-  const journalRoutes = createJournalRoutes({ store: createJournalStore(pool), available: () => true, allowedHosts: [] })
-  const server = http.createServer(createHandler(/** @type {HandlerDeps} */ (/** @type {unknown} */ ({ token: 'x'.repeat(32), maxBodyBytes: 1024, pool, ping, insertRawPayload, syncStatus: { health: () => ({}) }, foodRoutes, journalRoutes }))))
+  const foodRoutes = createFoodRoutes({ store: createFoodStore(pool), off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}), available: () => true, settingsAvailable: () => true, profileAvailable: () => true, identify: openIdentify, allowedHosts: [] })
+  const journalRoutes = createJournalRoutes({ store: createJournalStore(pool), available: () => true, identify: openIdentify, allowedHosts: [] })
+  const server = http.createServer(createHandler(/** @type {HandlerDeps} */ (/** @type {unknown} */ ({ token: 'x'.repeat(32), maxBodyBytes: 1024, pool, ping, insertRawPayload, syncStatus: { health: () => ({}) }, identify: openIdentify, foodRoutes, journalRoutes }))))
   await /** @type {Promise<void>} */ (new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)))
   /** @param {string} method @param {string} path @param {object} [body] @param {Record<string, string>} [extra] @returns {Promise<Answer>} */
   const call = async (method, path, body, extra = {}) => {
@@ -285,9 +286,9 @@ test('ingest (C3): Postgres jsonb refuses U+0000, which is why the route answers
 
 test('food / journal / profile text with U+0000: Postgres refuses it (22021), so the routes answer 400 invalid, never 500', { skip }, async () => {
   await assert.rejects(pool.query('SELECT $1::text', ['a\u0000b']), (/** @type {Error & { code?: string }} */ err) => err.code === '22021')
-  const foodRoutes = createFoodRoutes({ store: createFoodStore(pool), off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}), available: () => true, settingsAvailable: () => true, profileAvailable: () => true, allowedHosts: [] })
-  const journalRoutes = createJournalRoutes({ store: createJournalStore(pool), available: () => true, allowedHosts: [] })
-  const server = http.createServer(createHandler(/** @type {HandlerDeps} */ (/** @type {unknown} */ ({ token: 'x'.repeat(32), maxBodyBytes: 1024, pool, ping, insertRawPayload, syncStatus: { health: () => ({}) }, foodRoutes, journalRoutes }))))
+  const foodRoutes = createFoodRoutes({ store: createFoodStore(pool), off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}), available: () => true, settingsAvailable: () => true, profileAvailable: () => true, identify: openIdentify, allowedHosts: [] })
+  const journalRoutes = createJournalRoutes({ store: createJournalStore(pool), available: () => true, identify: openIdentify, allowedHosts: [] })
+  const server = http.createServer(createHandler(/** @type {HandlerDeps} */ (/** @type {unknown} */ ({ token: 'x'.repeat(32), maxBodyBytes: 1024, pool, ping, insertRawPayload, syncStatus: { health: () => ({}) }, identify: openIdentify, foodRoutes, journalRoutes }))))
   await /** @type {Promise<void>} */ (new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)))
   /** @param {string} method @param {string} path @param {object} body @returns {Promise<[number, unknown]>} */
   const call = async (method, path, body) => {

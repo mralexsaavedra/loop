@@ -1,8 +1,8 @@
 /* Static guards for the on-demand refresh wiring (services/loop-web nginx + compose + systemd units,
  * services/loop-ingest compose). They pin the SECURITY boundary: the loop-web server may proxy
  * exactly three exact ingest routes (POST /sync, GET /sync/status, and the Shortcut's bearer-checked
- * POST /ingest/health-auto-export) plus the food log prefix (/api/food/ -> /food/) and the journal
- * prefix (/api/journal/ -> /journal/), never a data
+ * POST /ingest/health-auto-export) plus the food log prefix (/api/food/ -> /food/), the journal
+ * prefix (/api/journal/ -> /journal/) and the login prefix (/api/auth/ -> /auth/), never a data
  * export endpoint. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,15 +29,15 @@ function locations(conf) {
   return [...conf.matchAll(/location\s+((?:"[^"]*"|[^{"])+?)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)].map((m) => ({ spec: m[1].trim(), body: m[2] }));
 }
 
-test('nginx proxies ONLY /api/sync, /api/sync/status, /ingest/health-auto-export (exact) and the /api/food/ + /api/journal/ prefixes, to the loop-ingest service over loop-net', () => {
+test('nginx proxies ONLY /api/sync, /api/sync/status, /ingest/health-auto-export (exact) and the /api/food/ + /api/journal/ + /api/auth/ prefixes, to the loop-ingest service over loop-net', () => {
   const proxied = locations(nginx).filter((l) => /proxy_pass\s/.test(l.body));
-  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/food/', '/api/journal/', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
+  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/auth/', '/api/food/', '/api/journal/', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
   const target = (/** @type {string} */ spec) => /** @type {RegExpExecArray} */ (/proxy_pass\s+([^;]+);/.exec(/** @type {Location} */ (proxied.find((l) => l.spec === spec)).body))[1];
   assert.equal(target('= /api/sync'), 'http://loop-ingest/sync');
   assert.equal(target('= /api/sync/status'), 'http://loop-ingest/sync/status');
   assert.match(/** @type {Location} */ (proxied.find((l) => l.spec === '= /api/sync')).body, /limit_except POST/);
   assert.match(/** @type {Location} */ (proxied.find((l) => l.spec === '= /api/sync/status')).body, /limit_except GET/);
-  assert.equal((nginx.match(/proxy_pass\s/g) || []).length, 5, 'no other proxy_pass anywhere');
+  assert.equal((nginx.match(/proxy_pass\s/g) || []).length, 6, 'no other proxy_pass anywhere');
 });
 
 test('nginx /api/food/: ingest /food/ only, GET/POST/PUT/DELETE, the body passed, 16 KB cap, the X-HC-Food header forwarded', () => {
@@ -65,8 +65,29 @@ test('nginx /api/journal/: ingest /journal/ only, GET/PUT, 16 KB cap, the X-HC-J
   assert.doesNotMatch(j.body, /add_header\s+Access-Control/i, 'never approves a cross-site request');
 });
 
-test('nginx /api/food/ + /api/journal/ forward the Host the browser asked for as X-Forwarded-Host (ingest binds the write Origin to it)', () => {
-  for (const spec of ['/api/food/', '/api/journal/']) {
+test('nginx /api/auth/: ingest /auth/ only, GET/POST, 16 KB cap, the X-HC-Auth header and the browser scheme forwarded, cookies never stripped', () => {
+  const a = locations(nginx).find((l) => l.spec === '/api/auth/');
+  assert.ok(a, 'a prefix location for the login');
+  assert.match(a.body, /proxy_pass\s+http:\/\/loop-ingest\/auth\/;/);
+  assert.match(a.body, /limit_except GET POST \{ deny all; \}/);
+  assert.doesNotMatch(a.body, /proxy_pass_request_body off/, 'login carries a JSON body');
+  assert.match(a.body, /client_max_body_size 16k;/, 'same cap as the service');
+  assert.match(a.body, /proxy_set_header X-HC-Auth \$http_x_hc_auth;/);
+  assert.match(a.body, /proxy_set_header Host loop-ingest;/);
+  assert.match(a.body, /proxy_set_header X-Forwarded-Proto \$hc_forwarded_proto;/, 'ingest reads the scheme only from here');
+  assert.match(a.body, /limit_req zone=hc_api burst=\d+ nodelay;/, 'rate limited like every proxied route (ingest adds its own per-address / per-username limit)');
+  assert.doesNotMatch(a.body, /add_header\s+Access-Control/i, 'never approves a cross-site request');
+  // the session cookie must reach ingest and come back: nothing hides or rewrites it anywhere
+  const directives = nginx.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.doesNotMatch(directives, /proxy_hide_header\s+Set-Cookie|proxy_set_header\s+Cookie|proxy_ignore_headers[^;]*Set-Cookie|proxy_cookie_/i);
+  // X-Forwarded-Proto: the scheme nginx saw, or https when the tunnel in front said so; never an arbitrary client value
+  const map = /map \$http_x_forwarded_proto \$hc_forwarded_proto \{([^}]*)\}/.exec(nginx);
+  assert.ok(map, 'a map for the forwarded scheme');
+  assert.deepEqual(map[1].split('\n').map((x) => x.trim().replace(/\s+/g, ' ')).filter(Boolean), ['default $scheme;', 'https https;']);
+});
+
+test('nginx /api/food/ + /api/journal/ + /api/auth/ forward the Host the browser asked for as X-Forwarded-Host (ingest binds the write Origin to it)', () => {
+  for (const spec of ['/api/food/', '/api/journal/', '/api/auth/']) {
     const l = locations(nginx).find((x) => x.spec === spec);
     assert.match(/** @type {Location} */ (l).body, /proxy_set_header X-Forwarded-Host \$http_host;/, spec);
   }
@@ -164,7 +185,7 @@ test('nginx: no host.docker.internal / host port left; one upstream loop-ingest:
   const directives = nginx.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   assert.doesNotMatch(directives, /host\.docker\.internal|INGEST_PORT/);
   const targets = [...directives.matchAll(/proxy_pass\s+([^;]+);/g)].map((m) => m[1]);
-  assert.equal(targets.length, 5);
+  assert.equal(targets.length, 6);
   for (const t of targets) assert.match(t, /^http:\/\/loop-ingest\//, t);
   assert.match(directives, /^resolver 127\.0\.0\.11 valid=\d+s ipv6=off;$/m, 'Docker embedded DNS: a recreated ingest container is followed');
   assert.match(directives, /upstream loop-ingest \{\n\s+zone loop-ingest \d+k;\n\s+server loop-ingest:8088 resolve;\n\s*\}/,
@@ -414,7 +435,7 @@ test('nginx limit_req: every proxied /api/* and /ingest/* location is rate-limit
   const head = directives.slice(directives.indexOf('server {'), directives.indexOf('location '));
   assert.match(head, /^\s*limit_req_status 429;/m);
   const proxied = locations(nginx).filter((l) => /proxy_pass\s/.test(l.body));
-  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/food/', '/api/journal/', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
+  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/auth/', '/api/food/', '/api/journal/', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
   for (const l of proxied) {
     const zone = l.spec === '= /ingest/health-auto-export' ? 'hc_ingest' : 'hc_api';
     const m = new RegExp(`limit_req zone=${zone} burst=(\\d+) nodelay;`).exec(l.body);

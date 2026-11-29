@@ -19,6 +19,14 @@ map $host $hc_host_ok {
     include /etc/nginx/conf.d/hc-extra-hosts.map;
 }
 
+# The scheme the browser used, for ingest's session cookie (its Secure flag). Behind a TLS-terminating tunnel nginx
+# itself sees plain http, so a tunnel's own X-Forwarded-Proto: https is kept; anything else is the scheme nginx saw.
+# A client reaching this port directly can claim https too; that only adds Secure to that client's own cookie.
+map $http_x_forwarded_proto $hc_forwarded_proto {
+    default $scheme;
+    https   https;
+}
+
 # Rate limits for the proxied ingest routes ONLY (never the page or status.json), per client address: the
 # page polls /api/sync/status after a Sync and loads a few food / journal calls at once; the Shortcut uploads
 # a handful of payloads in a row. Generous on purpose: they stop a runaway client or a flood, never a person.
@@ -122,6 +130,12 @@ server {
     #     talks to it directly can: LAN only, never publish this server.
     #   - the behaviour journal, /api/journal/* -> ingest /journal/* (day,
     #     summary, settings), the same layers with its own X-HC-Journal header.
+    #   - LOOP's own login, /api/auth/* -> ingest /auth/* (login, logout,
+    #     session), the same layers with its own X-HC-Auth header; ingest sets
+    #     the session cookie (HttpOnly, SameSite=Lax) and rate limits attempts
+    #     per client address and per username. Cookies and Set-Cookie pass
+    #     through this proxy untouched (nginx's default), so /api/food/,
+    #     /api/journal/ and /api/sync* carry the session too.
     # Plus ONE bearer-protected route, for the iOS Shortcut when this server is
     # the public entry (an SSO tunnel that bypasses exactly /ingest/* and
     # /api/sync): POST /ingest/health-auto-export, exact match. ingest checks
@@ -178,6 +192,23 @@ server {
         proxy_connect_timeout 5s;
         proxy_read_timeout 15s;
         proxy_pass http://loop-ingest/journal/;
+    }
+
+    location /api/auth/ {
+        gzip off;
+        limit_req zone=hc_api burst=60 nodelay;
+        limit_except GET POST { deny all; }
+        client_max_body_size 16k;
+        proxy_set_header X-HC-Auth $http_x_hc_auth;
+        # the hop's Host: a name the ingest Host check accepts (the browser's Origin is passed on)
+        proxy_set_header Host loop-ingest;
+        # the Host the browser asked for (port included): ingest refuses a write whose Origin is not exactly it
+        proxy_set_header X-Forwarded-Host $http_host;
+        # https when the browser used it: ingest adds Secure to the session cookie
+        proxy_set_header X-Forwarded-Proto $hc_forwarded_proto;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_pass http://loop-ingest/auth/;
     }
 
     location = /ingest/health-auto-export {

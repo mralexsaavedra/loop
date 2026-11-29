@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createFoodRoutes, FOOD_BODY_LIMIT } from '../src/food.js'
 import { hostAllowed, parseAllowedHosts } from '../src/http.js'
+import { openIdentify } from './auth-helper.js'
 
 /** @typedef {import('../src/http.js').HttpError} HttpError */
 /** A row of the in-memory tables: a JSON clone of what the routes wrote, untyped like a pg row (db.js QueryResult).
@@ -141,7 +142,7 @@ async function setup ({ store = memoryStore(), off = stubOff(), writeLimit, summ
   const routes = createFoodRoutes({
     store: /** @type {import('../src/food-db.js').FoodStore} */ (/** @type {unknown} */ (store)),
     off: /** @type {import('../src/off.js').OffClient} */ (/** @type {unknown} */ (off)),
-    writeLimit, summaryLimit, log, available, settingsAvailable, profileAvailable, allowedHosts })
+    identify: openIdentify, writeLimit, summaryLimit, log, available, settingsAvailable, profileAvailable, allowedHosts })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end() }
@@ -491,6 +492,7 @@ test('handle() returns false for non-/food paths so the server keeps routing', a
   const routes = createFoodRoutes({
     store: /** @type {import('../src/food-db.js').FoodStore} */ (/** @type {unknown} */ (memoryStore())),
     off: /** @type {import('../src/off.js').OffClient} */ (/** @type {unknown} */ (stubOff())),
+    identify: openIdentify,
     log: () => {}
   })
   // never read: a non-/food path is refused before the request or the response is touched

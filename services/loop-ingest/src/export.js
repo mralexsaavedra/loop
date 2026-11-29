@@ -3,7 +3,7 @@ import { writeJson as send } from './http.js'
 import { listStravaActivities } from './strava-db.js'
 import { listRawPayloads } from './raw-payload-db.js'
 import { listGarminActivities } from './garmin-db.js'
-import { requestUserId } from './tenancy.js'
+import { machineUserId } from './tenancy.js'
 
 // the strava_activity read moved to strava-db.js; it keeps its historical import path
 export { listStravaActivities } from './strava-db.js'
@@ -72,7 +72,7 @@ export function createExportHandler ({ pool, token, log = console.log, checkBear
       return
     }
 
-    const { rows, more } = await listRawPayloads(pool, requestUserId(req), query)
+    const { rows, more } = await listRawPayloads(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', automation: query.automation, since_id: query.sinceId, count: rows.length, more }))
     // the body stays the plain array the paging contract expects; `X-Has-More: true` = a byte-capped short
     // page with rows after it (a client that only checks `page.length < limit` stops and resumes from its
@@ -104,7 +104,7 @@ export function createStravaExportHandler ({ pool, token, log = console.log, che
       return
     }
 
-    const rows = await listStravaActivities(pool, requestUserId(req), query)
+    const rows = await listStravaActivities(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', since_id: query.sinceId, count: rows.length }))
     send(res, 200, rows)
   }
@@ -143,7 +143,7 @@ export function createGarminExportHandler ({ pool, token, configured, available,
       return
     }
 
-    const rows = await listGarminActivities(pool, requestUserId(req), query)
+    const rows = await listGarminActivities(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', source: 'garmin', since_id: query.sinceId, count: rows.length }))
     send(res, 200, rows)
   }

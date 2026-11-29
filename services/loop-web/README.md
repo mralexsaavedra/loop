@@ -287,7 +287,7 @@ older than 20.10 a container cannot bind port 80 without `NET_BIND_SERVICE` (the
 0.0.0.0:80 failed (13: Permission denied)`): add it to `cap_add` there.
 
 **Rate limits** (`limit_req`, per client address, `429` over the burst): the proxied `/api/sync`,
-`/api/sync/status`, `/api/food/*` and `/api/journal/*` share 10 requests/s with a burst of 60, and
+`/api/sync/status`, `/api/food/*`, `/api/journal/*` and `/api/auth/*` share 10 requests/s with a burst of 60, and
 `/ingest/health-auto-export` gets 60/min with a burst of 20. The page itself, `status.json` and `/manuales/` are
 never limited. Behind an SSO tunnel every request arrives from the tunnel's address, so it is one shared
 budget, still far above one person's use.
@@ -338,7 +338,7 @@ What each proxy may forward:
 
 | Proxy | Forwards | Never |
 | ----- | -------- | ----- |
-| **loop-web nginx** (this service) | `POST /api/sync` -> `/sync`, `GET /api/sync/status` -> `/sync/status`, `POST /ingest/health-auto-export` -> the same path (bearer checked by ingest, 8 MB, ingest's `MAX_BODY_BYTES` default) (exact match, method restricted); `/api/food/*` -> `/food/*` (GET / POST / PUT / DELETE, 16 KB, `X-HC-Food` forwarded); `/api/journal/*` -> `/journal/*` (GET / PUT, 16 KB, `X-HC-Journal` forwarded) | anything else under `/api/` (beyond these four) or `/ingest/` (404), `/export`, `/sync/strava` |
+| **loop-web nginx** (this service) | `POST /api/sync` -> `/sync`, `GET /api/sync/status` -> `/sync/status`, `POST /ingest/health-auto-export` -> the same path (bearer checked by ingest, 8 MB, ingest's `MAX_BODY_BYTES` default) (exact match, method restricted); `/api/food/*` -> `/food/*` (GET / POST / PUT / DELETE, 16 KB, `X-HC-Food` forwarded); `/api/journal/*` -> `/journal/*` (GET / PUT, 16 KB, `X-HC-Journal` forwarded); `/api/auth/*` -> `/auth/*` (the login, GET / POST, 16 KB, `X-HC-Auth` and `X-Forwarded-Proto` forwarded, cookies untouched; [`docs/lan-services.md` → Login](../../docs/lan-services.md#login-loops-own-accounts)) | anything else under `/api/` (beyond these five) or `/ingest/` (404), `/export`, `/sync/strava` |
 
 There is no second proxy: loop-ingest's port stays on the LAN (published for loop-web, never forwarded to the
 internet), and a public entry (an SSO tunnel) points at loop-web. `POST /ingest/health-auto-export` is here so the iOS Shortcut can reach ingest
