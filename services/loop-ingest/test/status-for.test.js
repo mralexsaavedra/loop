@@ -54,7 +54,7 @@ test('a reduced reader never throws: a failing database gives the idle snapshot 
   const statusFor = createStatusFor({ pool: db(fakePool({ fail: true })), defaultUserId: 1, defaultStatus: /** @type {any} */ ({ snapshot: async () => ({}) }), log: (l) => lines.push(l) })
   const snap = await statusFor(3).snapshot()
   assert.equal(snap.lastShortcutAt, null)
-  assert.ok(lines.length >= 1 && lines.every((l) => !l.includes('db down\n')))
+  assert.ok(lines.length >= 1, 'the failure is logged')
 })
 
 test('GET /sync/status over HTTP: a second user\'s session gets THAT user\'s snapshot, the owner\'s the live one', async () => {

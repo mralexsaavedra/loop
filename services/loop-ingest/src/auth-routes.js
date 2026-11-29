@@ -26,8 +26,8 @@
  * or lock a named user out through the username budget, and every username's cap still holds, so it gains no way in.
  * Behind a TLS tunnel in front of loop-web, nginx itself sees the tunnel, so all people share that one address budget
  * (30 failed or successful attempts per 15 minutes). The username budget counts FAILED attempts only: it is taken
- * before the password is checked (parallel guesses cannot beat the cap) and given back when the login succeeds, so a
- * user's own sign-ins never lock them out; a guesser can still use up a named user's budget (that user can sign in
+ * before the password is checked (parallel guesses cannot beat the cap) and that one attempt is given back when the
+ * login succeeds (failures recorded in the same window stay counted), so a user's own sign-ins never lock them out; a guesser can still use up a named user's budget (that user can sign in
  * again when the window ends: a lock-out, never a way in). The counters are in memory; a restart starts fresh. Every
  * failure is the same 401 invalid_credentials (unknown user, no password, wrong password, a credential no user could
  * have). Nothing secret is logged: only events, the client address and, on success, the username.
@@ -103,7 +103,7 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
       throw httpError(429, 'rate_limited')
     }
     const session = await auth.login(body.username, body.password, req)
-    if (session) byUsername.reset(usernameKey)
+    if (session) byUsername.refund(usernameKey)
     if (!session) {
       log(JSON.stringify({ event: 'login_failed', remote }))
       throw httpError(401, 'invalid_credentials')

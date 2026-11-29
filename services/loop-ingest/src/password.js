@@ -44,8 +44,18 @@ function derive (password, salt, { N, r, p }, keylen) {
   })
 }
 
+/** Whether scrypt parameters are ones this module will run: N a power of two N_MIN..N_MAX, r and p 1..16, and the
+ * memory and work products within their caps. @param {number} N @param {number} r @param {number} p */
+function withinBounds (N, r, p) {
+  if (!Number.isInteger(N) || !Number.isInteger(r) || !Number.isInteger(p)) return false
+  if (!Number.isInteger(Math.log2(N)) || N < N_MIN || N > N_MAX || r < 1 || r > 16 || p < 1 || p > 16) return false
+  return 128 * N * r <= MAX_SCRYPT_BYTES && N * r * p <= MAX_SCRYPT_WORK
+}
+
 /** The stored string for a password. @param {string} password @param {ScryptParams} [params] @returns {Promise<string>} */
 export async function hashPassword (password, params = SCRYPT_DEFAULTS) {
+  // the same bounds the verifier applies to a stored string: a hash that could never verify is never created
+  if (!withinBounds(params.N, params.r, params.p)) throw new RangeError(`scrypt parameters out of bounds: N=${params.N}, r=${params.r}, p=${params.p}`)
   const salt = randomBytes(params.saltLen)
   const key = await derive(password, salt, params, params.keylen)
   return `scrypt$N=${params.N},r=${params.r},p=${params.p}$${salt.toString('base64url')}$${key.toString('base64url')}`
@@ -58,8 +68,7 @@ export function parseStored (stored) {
   const m = STORED_RE.exec(stored)
   if (!m) return null
   const N = Number(m[1]); const r = Number(m[2]); const p = Number(m[3])
-  if (!Number.isInteger(Math.log2(N)) || N < N_MIN || N > N_MAX || r < 1 || r > 16 || p < 1 || p > 16) return null
-  if (128 * N * r > MAX_SCRYPT_BYTES || N * r * p > MAX_SCRYPT_WORK) return null
+  if (!withinBounds(N, r, p)) return null
   const salt = Buffer.from(m[4], 'base64url'); const key = Buffer.from(m[5], 'base64url')
   if (salt.length < SALT_BYTES[0] || salt.length > SALT_BYTES[1] || key.length < KEY_BYTES[0] || key.length > KEY_BYTES[1]) return null
   return { N, r, p, salt, key }

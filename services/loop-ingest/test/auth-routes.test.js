@@ -235,15 +235,15 @@ test('the address budget is per CLIENT address: the X-HC-Client-Address loop-web
   } finally { await t.close() }
 })
 
-test('the per-username budget counts FAILED attempts: any number of successful logins never locks a user out, a success clears their failures, and failures are still capped', async () => {
+test('the per-username budget counts FAILED attempts: any number of successful logins never locks a user out, a success gives back only its own attempt (a guesser\'s failures stay counted), and failures are still capped', async () => {
   const t = await setup({ addressLimit: 1000, usernameLimit: 3 })
   try {
     for (let i = 0; i < 10; i++) assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200, `success ${i}`)
     assert.equal((await t.login('andrea', 'wrong password here!')).status, 401)
     assert.equal((await t.login('andrea', 'wrong password here!')).status, 401)
     assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200, 'a success under the cap')
-    // the success cleared the two failures: three more are allowed, the fourth attempt is refused unseen
-    for (let i = 0; i < 3; i++) assert.equal((await t.login('ANDREA', 'wrong password here!')).status, 401, `failure ${i}`)
+    // the success gave back only its own attempt: the two failures still count, so one more is allowed and the next attempt is refused unseen
+    assert.equal((await t.login('ANDREA', 'wrong password here!')).status, 401, 'the third failure')
     const over = await t.login('andrea', 'andrea has a long password')
     assert.deepEqual([over.status, over.body], [429, { error: 'rate_limited' }], 'an anonymous client can lock a named user out for the window')
     assert.equal(over.headers['set-cookie'], undefined)

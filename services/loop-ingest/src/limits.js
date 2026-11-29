@@ -34,9 +34,11 @@ export function createWindowLimiter ({ limit, windowMs, now = Date.now, maxKeys 
       return true
     },
 
-    /** Forgets a key's count (a success that must not consume the budget it took). @param {string} key */
-    reset (key) {
-      windows.delete(key)
+    /** Gives back ONE take of a key (a success that must not consume the budget it took); what others took in the
+     * same window stays counted. @param {string} key */
+    refund (key) {
+      const w = windows.get(key)
+      if (w && w.count > 0) w.count--
     }
   }
 }
