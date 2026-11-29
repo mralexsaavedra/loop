@@ -54,8 +54,9 @@ test('raw payloads: each user lists and counts only their own, with the same aut
   const pageOf = async (/** @type {number} */ u) => (await listRawPayloads(pool, u, { automation: 'shortcut', sinceId: 0, limit: 10 })).rows.map((r) => r.payload)
   assert.deepEqual(await pageOf(A), [{ n: 1 }, { n: 3 }])
   assert.deepEqual(await pageOf(B), [{ n: 2 }])
-  // a cursor from the other user's id space never reveals a row
-  assert.deepEqual((await listRawPayloads(pool, B, { automation: 'shortcut', sinceId: a1.id, limit: 10 })).rows.map((r) => r.payload), [])
+  // ids come from one sequence: a cursor taken from the other user's rows still pages only the caller's own
+  assert.deepEqual((await listRawPayloads(pool, B, { automation: 'shortcut', sinceId: a1.id, limit: 10 })).rows.map((r) => r.payload), [{ n: 2 }])
+  assert.deepEqual((await listRawPayloads(pool, B, { automation: 'shortcut', sinceId: a2.id, limit: 10 })).rows.map((r) => r.payload), [])
   assert.equal(String((await listRawPayloads(pool, B, { automation: 'shortcut', sinceId: 0, limit: 10 })).rows[0].id), String(b1.id))
   assert.deepEqual((await lastRawPayloadAt(pool, A)), a2.received_at)
   await pool.query('DELETE FROM raw_payload WHERE user_id = $1', [A])
@@ -120,7 +121,9 @@ test('strava: the same activity id for two users is two rows; upsert, rename, ne
 test('sync status: one row per user, trigger_seq only ever grows within the user, the other user is untouched', { skip }, async () => {
   /** @type {(seq: number, extra?: Partial<SyncStatusState>) => SyncStatusState} */
   const state = (seq, extra = {}) => ({ stravaOkAt: null, stravaError: null, stravaErrorAt: null, tokenSaveFailed: false, triggerAt: null, triggerSeq: seq, triggerError: null, triggerErrorSeq: null, ...extra })
-  assert.equal(await loadSyncStatus(pool, A), undefined, 'no row before the first write')
+  // user 1 keeps the row 003 seeded; a user created later has none until the first write
+  assert.equal(Number((await loadSyncStatus(pool, A))?.trigger_seq), 0, 'the owner keeps the seeded row')
+  assert.equal(await loadSyncStatus(pool, B), undefined, 'no row before the first write')
   await saveSyncStatus(pool, A, state(5, { stravaError: 'strava_auth' }))
   await saveSyncStatus(pool, B, state(9))
   await saveSyncStatus(pool, A, state(3))
