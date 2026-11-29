@@ -61,6 +61,11 @@ the README.
   checksum. **Never edit an applied migration; add a new file** (and list it in `src/migrations.js`): the
   service refuses to start when a recorded file changed
   ([`services/loop-ingest/README.md` → Database migrations](../services/loop-ingest/README.md#database-migrations)).
+- A migration that alters a table of an optional group (food, settings, profile, journal, documents, garmin) goes in
+  THAT group's list, so a failing group still disables only its own feature; core tables go in a core file. A new
+  per-person table needs an owner: `user_id BIGINT NOT NULL REFERENCES app_user (id)` with no default
+  ([data ownership](lan-services.md#tenancy)), and its store functions take the user id as a required argument
+  (`src/tenancy.js`); `test/migrations.test.js` pins that every table of `001`-`015` got its owner.
 - Each rule gets a test through the public interface; a changed command, option or message updates its help
   text and docs in the same commit.
 - Lib code that also runs in the page is the lib itself, bundled from each module's `CLIENT` descriptor by

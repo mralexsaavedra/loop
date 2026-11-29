@@ -21,6 +21,7 @@
  */
 import { httpError, readJson, isJson, writeJson, hasControlChars, containsNul } from './http.js'
 import { renameStoredActivity } from './strava-db.js'
+import { assertUserId } from './tenancy.js'
 
 const ACTIVITY_URL = 'https://www.strava.com/api/v3/activities/'
 const FETCH_TIMEOUT_MS = 15_000
@@ -136,10 +137,12 @@ function stravaFailure (res, phase) {
 
 /**
  * The annotator: `annotate(id, { name?, description?, dryRun, overwrite })` → the decision and what was written.
- * `pool` (optional) keeps the stored row's name in step after a rename.
- * @param {{ getAccessToken: GetAccessToken, pool?: Queryable | null, fetchImpl?: FetchImpl, log?: Log }} options
+ * `pool` (optional) keeps the stored row's name in step after a rename; with it, `userId` (whose activity row that is,
+ * passed by the composition layer, no default) is required.
+ * @param {{ getAccessToken: GetAccessToken, pool?: Queryable | null, userId?: number, fetchImpl?: FetchImpl, log?: Log }} options
  */
-export function createActivityAnnotator ({ getAccessToken, pool = null, fetchImpl = fetch, log = console.log }) {
+export function createActivityAnnotator ({ getAccessToken, pool = null, userId, fetchImpl = fetch, log = console.log }) {
+  if (pool) assertUserId(userId)
   /** @param {'GET' | 'PUT'} method @param {string | number} id @param {AnnotateFields} [body] @returns {Promise<Response>} */
   async function call (method, id, body) {
     let token
@@ -195,7 +198,7 @@ export function createActivityAnnotator ({ getAccessToken, pool = null, fetchImp
     await write.text().catch(() => '')
     if (fields.name && pool) {
       try {
-        await renameStoredActivity(pool, id, fields.name)
+        await renameStoredActivity(pool, /** @type {number} */ (userId), id, fields.name)
       } catch (err) {
         // Strava already holds the new name; the next pull of this activity stores it anyway
         log(JSON.stringify({ event: 'strava_annotate_store_failed', message: /** @type {Error} */ (err).message }))

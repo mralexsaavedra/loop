@@ -24,6 +24,7 @@
  * the database) stops the batch without recording anything.
  */
 import { usedBudget, pendingHrActivities, saveHr, saveFailure } from './hr-db.js'
+import { assertUserId } from './tenancy.js'
 
 // the persistence and its back-off policy moved to hr-db.js; they keep their historical import path
 export { BACKOFF_BASE_MIN, BACKOFF_CAP_MIN, MAX_ATTEMPTS, usedBudget, pendingHrActivities, saveHr, saveFailure } from './hr-db.js'
@@ -122,10 +123,12 @@ export function streamBudget ({ lastWindow, lastDay }, { batch = BATCH_PER_RUN, 
  * backfill(): one bounded batch (see the budget above). Never throws; returns {fetched, stored,
  * retried, pending, stop} where retried = transient failures recorded for back-off and stop =
  * 'budget' | 'rate_limited' | 'failed' | null. Concurrent calls share one in-flight batch.
- * @param {{ pool: Queryable, getAccessToken: GetAccessToken, fetchImpl?: FetchImpl, log?: Log,
+ * `userId`: whose activities and budget it works on (the composition layer passes it; there is no default).
+ * @param {{ pool: Queryable, userId: number, getAccessToken: GetAccessToken, fetchImpl?: FetchImpl, log?: Log,
  *   limits?: { batch?: number, windowMax?: number, dayMax?: number } }} options
  */
-export function createHrBackfill ({ pool, getAccessToken, fetchImpl = fetch, log = console.log, limits = {} }) {
+export function createHrBackfill ({ pool, userId, getAccessToken, fetchImpl = fetch, log = console.log, limits = {} }) {
+  assertUserId(userId)
   /** @type {Promise<BackfillResult> | null} */
   let inflight = null
 
@@ -135,9 +138,9 @@ export function createHrBackfill ({ pool, getAccessToken, fetchImpl = fetch, log
     let stored = 0
     let retried = 0
     try {
-      const budget = streamBudget(await usedBudget(pool), limits)
+      const budget = streamBudget(await usedBudget(pool, userId), limits)
       if (budget === 0) return { fetched, stored, retried, pending: null, stop: 'budget' }
-      const pending = await pendingHrActivities(pool, budget)
+      const pending = await pendingHrActivities(pool, userId, budget)
       for (const { id, attempts } of pending) {
         fetched++
         let r
@@ -146,12 +149,12 @@ export function createHrBackfill ({ pool, getAccessToken, fetchImpl = fetch, log
         } catch (err) {
           const e = /** @type {StravaError} */ (err)
           if (!e.transient) throw err
-          const status = await saveFailure(pool, id, attempts + 1)
+          const status = await saveFailure(pool, userId, id, attempts + 1)
           retried++
           log(JSON.stringify({ event: 'strava_hr_activity_failed', id, attempts: attempts + 1, status, message: e.message }))
           continue
         }
-        await saveHr(pool, id, r)
+        await saveHr(pool, userId, id, r)
         stored++
       }
       log(JSON.stringify({ event: 'strava_hr_backfill', fetched, stored, retried }))

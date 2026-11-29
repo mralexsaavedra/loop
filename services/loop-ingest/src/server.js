@@ -23,6 +23,7 @@ import { moveIdentityToDocument } from './profile-db.js'
 import { createDocumentRoutes } from './documents.js'
 import { createFilesExportRoutes } from './files-export.js'
 import { createActivityAnnotator, createStravaAnnotateRoutes } from './strava-annotate.js'
+import { DEFAULT_USER_ID, requestUserId } from './tenancy.js'
 
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 /** The environment (process.env, or a test's object). @typedef {Record<string, string | undefined>} Env */
@@ -158,7 +159,7 @@ const NO_ROUTES = { handle: async () => false }
  * @typedef {{
  *   token?: string | null, checkBearer?: (req: Req) => boolean, maxBodyBytes: number, pool: Queryable,
  *   ping: (pool: Queryable) => Promise<unknown>,
- *   insertRawPayload: (pool: Queryable, record: import('./raw-payload-db.js').RawPayloadRecord) => Promise<{ id: string | number, received_at: unknown }>,
+ *   insertRawPayload: (pool: Queryable, userId: number, record: import('./raw-payload-db.js').RawPayloadRecord) => Promise<{ id: string | number, received_at: unknown }>,
  *   syncStatus: { health: () => object }, stravaEnabled: boolean, stravaSync: { runOnce: () => Promise<{ count: number }> } | null,
  *   garminEnabled?: boolean, garminSync?: { runOnce: () => Promise<{ count: number }> } | null, garminAvailable?: () => boolean,
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
@@ -227,7 +228,7 @@ export function createHandler ({
       return
     }
 
-    const saved = await insertRawPayload(pool, {
+    const saved = await insertRawPayload(pool, requestUserId(req), {
       source,
       automation: req.headers['automation-name'] ?? null,
       aggregation: req.headers['automation-aggregation'] ?? null,
@@ -456,14 +457,17 @@ async function main () {
   const TRIGGER_DIR = process.env.TRIGGER_DIR ?? '/trigger'
   const container = build.mode === 'container'
   const fileSeq = () => (container ? readPublishedSeq(build.siteDir) : readTriggerSeq(TRIGGER_DIR))
+  // Single-user composition: the background work (the sync loops, the freshness bookkeeping, the start-up repair)
+  // acts for DEFAULT_USER_ID (tenancy.js); request handlers ask requestUserId(req) themselves.
   const syncStatus = createSyncStatus({
     pool,
+    userId: DEFAULT_USER_ID,
     stravaConfigured: STRAVA_ENABLED,
     garminConfigured: garmin.enabled,
     garminKeyExpires: garmin.keyExpires,
     readTriggerSeq: fileSeq
   })
-  const stravaSync = STRAVA_ENABLED ? createStravaSync(pool, process.env, { status: syncStatus }) : null
+  const stravaSync = STRAVA_ENABLED ? createStravaSync(pool, process.env, { userId: DEFAULT_USER_ID, status: syncStatus }) : null
   /** @type {ReturnType<typeof startSyncLoop> | null} */
   let stravaLoop = null
 
@@ -471,7 +475,7 @@ async function main () {
   // so a refused key or Garmin being down never touches Strava, the build or another route. Its tables are an
   // optional migration group: until 015_garmin.sql ran (or if it failed) the loop stays off and its routes answer 503.
   let garminReady = false
-  const garminSync = garmin.enabled ? createGarminSync(pool, process.env, { status: syncStatus }) : null
+  const garminSync = garmin.enabled ? createGarminSync(pool, process.env, { userId: DEFAULT_USER_ID, status: syncStatus }) : null
   /** @type {ReturnType<typeof startGarminLoop> | null} */
   let garminLoop = null
   const handleGarminExport = createGarminExportHandler({ pool, token: INGEST_TOKEN, configured: garmin.enabled, available: () => garminReady, checkBearer })
@@ -564,7 +568,7 @@ async function main () {
     filesExportRoutes,
     stravaAnnotateRoutes: createStravaAnnotateRoutes({
       checkBearer,
-      annotate: stravaSync ? createActivityAnnotator({ getAccessToken: stravaSync.getAccessToken, pool }) : null
+      annotate: stravaSync ? createActivityAnnotator({ getAccessToken: stravaSync.getAccessToken, pool, userId: DEFAULT_USER_ID }) : null
     }),
     syncRoutes,
     handleExport,
@@ -589,7 +593,7 @@ async function main () {
     // identity; an onboarding row from before that layout moves its identity there first (profile-db.js)
     if (optional.profile === true && documentsReady) {
       try {
-        await moveIdentityToDocument(pool)
+        await moveIdentityToDocument(pool, DEFAULT_USER_ID)
         profileReady = true
       } catch (err) {
         console.error(JSON.stringify({ event: 'profile_identity_move_failed', message: /** @type {Error} */ (err).message }))

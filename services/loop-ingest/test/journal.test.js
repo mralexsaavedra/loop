@@ -13,25 +13,30 @@ function memoryStore () {
   const db = { days: new Map(), disabled: null }
   /** @type {<T>(v: T) => T} */
   const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
+  // single-user fake: every call must arrive for the default user (tenancy.js), as the routes pass it
+  const own = (/** @type {unknown} */ userId) => assert.equal(userId, 1, 'the routes pass the default user to the store')
   return {
     db,
-    /** @param {string} date */
-    async getDay (date) { return clone(db.days.get(date) ?? null) },
-    /** @param {JournalDay} d */
-    async putDay (d) {
+    /** @param {number} userId @param {string} date */
+    async getDay (userId, date) { own(userId); return clone(db.days.get(date) ?? null) },
+    /** @param {number} userId @param {JournalDay} d */
+    async putDay (userId, d) {
+      own(userId)
       const row = { date: d.date, answers: clone(d.answers), notes: d.notes, updatedAt: '2030-01-10T12:00:00.000Z' }
       db.days.set(d.date, row)
       return clone(row)
     },
-    /** @param {string} date */
-    async deleteDay (date) { db.days.delete(date) },
-    /** @param {string} from @param {string} to */
-    async listRange (from, to) {
+    /** @param {number} userId @param {string} date */
+    async deleteDay (userId, date) { own(userId); db.days.delete(date) },
+    /** @param {number} userId @param {string} from @param {string} to */
+    async listRange (userId, from, to) {
+      own(userId)
       return clone([...db.days.values()].filter((d) => d.date >= from && d.date <= to).sort((a, b) => (a.date < b.date ? -1 : 1)))
     },
-    async getDisabled () { return clone(db.disabled ?? []) },
-    /** @param {string[]} list */
-    async setDisabled (list) { db.disabled = clone(list); return clone(list) }
+    /** @param {number} userId */
+    async getDisabled (userId) { own(userId); return clone(db.disabled ?? []) },
+    /** @param {number} userId @param {string[]} list */
+    async setDisabled (userId, list) { own(userId); db.disabled = clone(list); return clone(list) }
   }
 }
 

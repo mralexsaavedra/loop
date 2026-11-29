@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   fetchAthlete, fetchGearDetails, gearIdsOf, isGearScopeMissing, buildGear,
-  saveAthlete, loadAthlete, listDevices, activityGearIds, toAthleteExport,
+  saveAthlete, recordAthleteFailure, loadAthlete, listDevices, activityGearIds, toAthleteExport,
   createAthleteRefresher, createAthleteExportHandler, ATHLETE_REFRESH_MS, ATHLETE_RETRY_MS, GEAR_PARTIAL_RETRY_MS
 } from '../src/athlete.js'
 
@@ -161,27 +161,59 @@ test('buildGear never emits NaN or non-numeric distances', () => {
 
 // ---- persistence -----------------------------------------------------------------------
 
-test('saveAthlete upserts the single snapshot row with parameters', async () => {
+test('saveAthlete upserts the user\'s snapshot row with parameters', async () => {
   const pool = fakePool()
-  await saveAthlete(pool, { athlete: ATHLETE, gear: { bikes: [], shoes: [] }, gearScopeMissing: true })
+  await saveAthlete(pool, 1, { athlete: ATHLETE, gear: { bikes: [], shoes: [] }, gearScopeMissing: true })
   assert.match(pool.calls[0].sql, /INSERT INTO strava_athlete/)
-  assert.match(pool.calls[0].sql, /ON CONFLICT \(id\) DO UPDATE/)
+  assert.match(pool.calls[0].sql, /ON CONFLICT \(user_id\) DO UPDATE/)
   assert.equal(pool.calls[0].values[2], true)
+  assert.equal(pool.calls[0].values[4], 1, 'the user id reaches the SQL')
 })
 
 test('loadAthlete returns null when no snapshot is stored', async () => {
-  assert.equal(await loadAthlete(fakePool()), null)
+  const pool = fakePool()
+  assert.equal(await loadAthlete(pool, 1), null)
+  assert.match(pool.calls[0].sql, /WHERE user_id = \$1/)
+  assert.deepEqual(pool.calls[0].values, [1])
+})
+
+test('recordAthleteFailure stamps the user\'s row', async () => {
+  const pool = fakePool()
+  await recordAthleteFailure(pool, 1, Date.parse('2030-01-02T12:00:00Z'))
+  assert.match(pool.calls[0].sql, /ON CONFLICT \(user_id\) DO UPDATE SET last_failure_at/)
+  assert.deepEqual(pool.calls[0].values, ['2030-01-02T12:00:00.000Z', 1])
+})
+
+test('every athlete store function refuses a missing or invalid user id before any query (no default user)', async () => {
+  const pool = fakePool()
+  for (const bad of [undefined, null, 0, -1, 1.5, '1']) {
+    const u = /** @type {any} */ (bad)
+    for (const call of [
+      () => saveAthlete(pool, u, { athlete: ATHLETE, gear: { bikes: [], shoes: [] }, gearScopeMissing: false }), () => recordAthleteFailure(pool, u, 0),
+      () => loadAthlete(pool, u), () => listDevices(pool, u), () => activityGearIds(pool, u)
+    ]) await assert.rejects(call, TypeError, String(bad))
+  }
+  assert.deepEqual(pool.calls, [])
+})
+
+test('a refresher built without a valid user id is refused', () => {
+  for (const userId of [undefined, null, 0, '1']) {
+    assert.throws(() => createAthleteRefresher(/** @type {any} */ ({ pool: fakePool(), userId, getAccessToken: async () => 'tok' })), TypeError, String(userId))
+  }
 })
 
 test('listDevices groups stored activities by device_name (count + last used day)', async () => {
   const pool = fakePool([[/device_name/, [{ name: 'Demo Watch', count: 3, last: '2030-01-05T07:00:00Z' }]]])
-  assert.deepEqual(await listDevices(pool), [{ name: 'Demo Watch', count: 3, lastUsed: '2030-01-05' }])
+  assert.deepEqual(await listDevices(pool, 1), [{ name: 'Demo Watch', count: 3, lastUsed: '2030-01-05' }])
   assert.match(pool.calls[0].sql, /GROUP BY/)
+  assert.match(pool.calls[0].sql, /WHERE user_id = \$1/)
+  assert.deepEqual(pool.calls[0].values, [1])
 })
 
 test('activityGearIds lists distinct non-null gear ids', async () => {
   const pool = fakePool([[/gear_id/, [{ id: 'b1' }, { id: 'g2' }]]])
-  assert.deepEqual(await activityGearIds(pool), ['b1', 'g2'])
+  assert.deepEqual(await activityGearIds(pool, 1), ['b1', 'g2'])
+  assert.deepEqual(pool.calls[0].values, [1])
 })
 
 // ---- export shape ----------------------------------------------------------------------
@@ -236,6 +268,7 @@ test('refresher fetches when no snapshot exists and stores athlete + gear', asyn
   /** @type {string[]} */
   const urls = []
   const r = createAthleteRefresher({
+    userId: 1,
     pool,
     getAccessToken: async () => 'tok',
     fetchImpl: async (url) => { urls.push(String(url)); return String(url).endsWith('/athlete') ? okJson(ATHLETE) : okJson({ id: 'b1', brand_name: 'B' }) },
@@ -251,7 +284,7 @@ test('refresher skips while the stored snapshot is younger than 24 h', async () 
   const now = Date.parse('2030-01-02T12:00:00Z')
   const { pool } = refresherPool(now - ATHLETE_REFRESH_MS + 60_000)
   let calls = 0
-  const r = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return okJson(ATHLETE) }, now: () => now, log: () => {} })
+  const r = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return okJson(ATHLETE) }, now: () => now, log: () => {} })
   assert.equal(await r.maybeRefresh(), 'fresh')
   assert.equal(calls, 0)
 })
@@ -262,7 +295,7 @@ test('refresher never throws; after a failure it waits the retry delay', async (
   /** @type {string[]} */
   const logs = []
   let calls = 0
-  const r = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return /** @type {Response} */ ({ ok: false, status: 500 }) }, now: () => now, log: (l) => logs.push(l) })
+  const r = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return /** @type {Response} */ ({ ok: false, status: 500 }) }, now: () => now, log: (l) => logs.push(l) })
   assert.equal(await r.maybeRefresh(), 'failed')
   assert.match(logs[0], /strava_athlete_failed/)
   assert.equal(await r.maybeRefresh(), 'backoff')
@@ -275,13 +308,13 @@ test('refresher never throws; after a failure it waits the retry delay', async (
 test('refresher persists the failure time so a restarted service does not retry immediately', async () => {
   const now = Date.parse('2030-01-02T12:00:00Z')
   const { pool, state } = refresherPool(null)
-  const first = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async () => (/** @type {Response} */ ({ ok: false, status: 500 })), now: () => now, log: () => {} })
+  const first = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async () => (/** @type {Response} */ ({ ok: false, status: 500 })), now: () => now, log: () => {} })
   assert.equal(await first.maybeRefresh(), 'failed')
   assert.ok(state.failure, 'failure written to strava_athlete')
   assert.equal(new Date(/** @type {Date} */ (state.failure[0])).getTime(), now)
 
   let calls = 0
-  const restarted = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return okJson(ATHLETE) }, now: () => now + 60_000, log: () => {} })
+  const restarted = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async () => { calls++; return okJson(ATHLETE) }, now: () => now + 60_000, log: () => {} })
   assert.equal(await restarted.maybeRefresh(), 'backoff', 'a fresh process reads the persisted failure')
   assert.equal(calls, 0)
 })
@@ -290,25 +323,27 @@ test('refresher: a stored failure older than the last success does not block a d
   const now = Date.parse('2030-01-03T12:00:00Z')
   const old = now - ATHLETE_REFRESH_MS - 60_000
   const { pool } = refresherPool(old, { last_ok_at: new Date(old), last_failure_at: new Date(old - 1000) })
-  const r = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now, log: () => {} })
+  const r = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now, log: () => {} })
   assert.equal(await r.maybeRefresh(), 'refreshed')
 })
 
 test('refresher stores last_ok_at and clears last_failure_at on success', async () => {
   const now = Date.parse('2030-01-02T12:00:00Z')
   const { pool, state } = refresherPool(null)
-  const r = createAthleteRefresher({ pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now, log: () => {} })
+  const r = createAthleteRefresher({ userId: 1, pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now, log: () => {} })
   assert.equal(await r.maybeRefresh(), 'refreshed')
   const insert = /** @type {Call} */ (pool.calls.find((c) => /INSERT INTO strava_athlete/.test(c.sql) && /gear_partial/.test(c.sql)))
   assert.match(insert.sql, /last_ok_at/)
   assert.match(insert.sql, /last_failure_at = NULL/)
   assert.equal(/** @type {readonly unknown[]} */ (state.saved)[3], false, 'gear_partial false when every gear call answered')
+  assert.equal(/** @type {readonly unknown[]} */ (state.saved)[4], 1, 'the refresher saves for its own user')
 })
 
 test('refresher saves a partial gear snapshot and retries it after GEAR_PARTIAL_RETRY_MS, not 24 h', async () => {
   const now = Date.parse('2030-01-02T12:00:00Z')
   const { pool, state } = refresherPool(null)
   const r = createAthleteRefresher({
+    userId: 1,
     pool,
     getAccessToken: async () => 'tok',
     fetchImpl: async (url) => (String(url).endsWith('/athlete') ? okJson(ATHLETE) : /** @type {Response} */ ({ ok: false, status: 502 })),
@@ -320,10 +355,10 @@ test('refresher saves a partial gear snapshot and retries it after GEAR_PARTIAL_
   assert.ok(GEAR_PARTIAL_RETRY_MS < ATHLETE_REFRESH_MS)
 
   const younger = refresherPool(now, { gear_partial: true })
-  const r2 = createAthleteRefresher({ pool: younger.pool, getAccessToken: async () => 'tok', fetchImpl: async () => okJson(ATHLETE), now: () => now + GEAR_PARTIAL_RETRY_MS - 1000, log: () => {} })
+  const r2 = createAthleteRefresher({ userId: 1, pool: younger.pool, getAccessToken: async () => 'tok', fetchImpl: async () => okJson(ATHLETE), now: () => now + GEAR_PARTIAL_RETRY_MS - 1000, log: () => {} })
   assert.equal(await r2.maybeRefresh(), 'fresh')
   const older = refresherPool(now, { gear_partial: true })
-  const r3 = createAthleteRefresher({ pool: older.pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now + GEAR_PARTIAL_RETRY_MS + 1000, log: () => {} })
+  const r3 = createAthleteRefresher({ userId: 1, pool: older.pool, getAccessToken: async () => 'tok', fetchImpl: async (url) => okJson(String(url).endsWith('/athlete') ? ATHLETE : { id: 'b1' }), now: () => now + GEAR_PARTIAL_RETRY_MS + 1000, log: () => {} })
   assert.equal(await r3.maybeRefresh(), 'refreshed')
 })
 
@@ -333,6 +368,7 @@ test('refresher: concurrent calls share one in-flight refresh (it never overlaps
   let release = /** @type {(value?: unknown) => void} */ (/** @type {unknown} */ (undefined)) // set by the promise executor
   const gate = new Promise((resolve) => { release = resolve })
   const r = createAthleteRefresher({
+    userId: 1,
     pool,
     getAccessToken: async () => 'tok',
     fetchImpl: async (url) => {
@@ -354,6 +390,7 @@ test('refresher aborts its Strava calls after its own timeout and records a fail
   /** @type {string[]} */
   const logs = []
   const r = createAthleteRefresher({
+    userId: 1,
     pool,
     getAccessToken: async () => 'tok',
     timeoutMs: 20,
@@ -371,6 +408,7 @@ test('refresher records gearScopeMissing for a read-only token and still stores 
   const { pool, state } = refresherPool(null)
   const { bikes, shoes, ...summary } = ATHLETE
   const r = createAthleteRefresher({
+    userId: 1,
     pool,
     getAccessToken: async () => 'tok',
     fetchImpl: async (url) => (String(url).endsWith('/athlete') ? okJson(summary) : /** @type {Response} */ ({ ok: false, status: 403 })),
@@ -405,6 +443,7 @@ test('athlete export answers the filtered snapshot and logs no field values', as
   assert.equal(res.body.firstname, 'Alex')
   assert.equal(res.body.bikes.length, 1)
   assert.equal(res.body.devices[0].name, 'Demo Watch')
+  assert.deepEqual(pool.calls.map((c) => c.values), [[1], [1]], 'both reads are for the default user')
   assert.doesNotMatch(logs.join('\n'), /Alex|Sampletown|Demo Watch/)
 })
 

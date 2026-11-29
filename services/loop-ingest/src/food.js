@@ -49,6 +49,7 @@
  */
 import { FOOD_LIMITS as L } from './food-calc.js'
 import { createWindowLimiter } from './limits.js'
+import { requestUserId } from './tenancy.js'
 import {
   JSON_BODY_LIMIT, httpError, send, isJson, readJson, validDate, hostAllowed, hostOfHeader, writeOriginOk
 } from './http.js'
@@ -126,49 +127,49 @@ function sendError (err, req, res, log) {
 }
 
 // /food/products and /food/products/:id (DELETE = archive)
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
-async function products (food, req, res, path, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
+async function products (food, userId, req, res, path, idParam) {
   if (path === '/food/products') {
-    if (req.method === 'GET') return send(res, 200, { products: await food.listProducts() })
-    return send(res, 201, { product: await food.createProduct(validateProduct(await readJson(req))) })
+    if (req.method === 'GET') return send(res, 200, { products: await food.listProducts(userId) })
+    return send(res, 201, { product: await food.createProduct(userId, validateProduct(await readJson(req))) })
   }
   if (idParam == null) throw httpError(404, 'not_found')
   if (req.method === 'DELETE') {
-    await food.archiveProduct(idParam)
+    await food.archiveProduct(userId, idParam)
     return send(res, 200, { ok: true })
   }
-  return send(res, 200, { product: await food.updateProduct(idParam, validateProduct(await readJson(req))) })
+  return send(res, 200, { product: await food.updateProduct(userId, idParam, validateProduct(await readJson(req))) })
 }
 
 // /food/recipes and /food/recipes/:id (DELETE = archive), answered with their computed macros
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
-async function recipes (food, req, res, path, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
+async function recipes (food, userId, req, res, path, idParam) {
   if (path === '/food/recipes') {
-    if (req.method === 'GET') return send(res, 200, { recipes: await food.listRecipes() })
-    return send(res, 201, { recipe: await food.createRecipe(validateRecipe(await readJson(req))) })
+    if (req.method === 'GET') return send(res, 200, { recipes: await food.listRecipes(userId) })
+    return send(res, 201, { recipe: await food.createRecipe(userId, validateRecipe(await readJson(req))) })
   }
   if (idParam == null) throw httpError(404, 'not_found')
   if (req.method === 'DELETE') {
-    await food.archiveRecipe(idParam)
+    await food.archiveRecipe(userId, idParam)
     return send(res, 200, { ok: true })
   }
-  return send(res, 200, { recipe: await food.updateRecipe(idParam, validateRecipe(await readJson(req))) })
+  return send(res, 200, { recipe: await food.updateRecipe(userId, idParam, validateRecipe(await readJson(req))) })
 }
 
 // /food/log?date= (a day + its totals), POST /food/log (add) and DELETE /food/log/:id
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
-async function logEntries (food, req, res, url, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
+async function logEntries (food, userId, req, res, url, idParam) {
   if (url.pathname === '/food/log') {
     if (req.method === 'GET') {
       const date = validDate(url.searchParams.get('date')) ?? bad('date')
-      const { entries, totals } = await food.dayLog(date)
+      const { entries, totals } = await food.dayLog(userId, date)
       return send(res, 200, { date, entries, totals })
     }
-    const { entry, created, totals } = await food.addLog(validateLog(await readJson(req)))
+    const { entry, created, totals } = await food.addLog(userId, validateLog(await readJson(req)))
     return send(res, created ? 201 : 200, { entry, totals })
   }
   if (idParam == null) throw httpError(404, 'not_found')
-  await food.deleteLog(idParam)
+  await food.deleteLog(userId, idParam)
   return send(res, 200, { ok: true })
 }
 
@@ -199,22 +200,23 @@ export function createFoodRoutes ({ store, off, now = Date.now, log = console.lo
   async function dispatch (req, res, url, idParam) {
     const m = req.method
     const path = url.pathname
+    const userId = requestUserId(req)
     if (path === '/food/settings') {
-      if (m === 'GET') return send(res, 200, { settings: await food.getSettings() })
-      return send(res, 200, { settings: await food.updateSettings(validateSettings(await readJson(req))) })
+      if (m === 'GET') return send(res, 200, { settings: await food.getSettings(userId) })
+      return send(res, 200, { settings: await food.updateSettings(userId, validateSettings(await readJson(req))) })
     }
     if (path === '/food/profile') {
-      if (m === 'GET') return send(res, 200, { profile: await food.getProfile() })
-      return send(res, 200, { profile: await food.putProfile(validateProfile(await readJson(req), now())) })
+      if (m === 'GET') return send(res, 200, { profile: await food.getProfile(userId) })
+      return send(res, 200, { profile: await food.putProfile(userId, validateProfile(await readJson(req), now())) })
     }
     if (path === '/food/log/summary') {
       if (!summaries.take(req.socket?.remoteAddress ?? 'unknown')) throw httpError(429, 'rate_limited')
       const { from, to } = validateRange(url.searchParams)
-      return send(res, 200, { from, to, days: await food.summary(from, to) })
+      return send(res, 200, { from, to, days: await food.summary(userId, from, to) })
     }
-    if (path === '/food/products' || path.startsWith('/food/products/')) return products(food, req, res, path, idParam)
-    if (path === '/food/recipes' || path.startsWith('/food/recipes/')) return recipes(food, req, res, path, idParam)
-    if (path === '/food/log' || path.startsWith('/food/log/')) return logEntries(food, req, res, url, idParam)
+    if (path === '/food/products' || path.startsWith('/food/products/')) return products(food, userId, req, res, path, idParam)
+    if (path === '/food/recipes' || path.startsWith('/food/recipes/')) return recipes(food, userId, req, res, path, idParam)
+    if (path === '/food/log' || path.startsWith('/food/log/')) return logEntries(food, userId, req, res, url, idParam)
     return offLookup(off, res, url)
   }
   /** The checks before a known route runs: its migration group is ready, the method is allowed (else a 405 is

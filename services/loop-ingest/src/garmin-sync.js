@@ -15,6 +15,7 @@ import {
   createGarminClient, pullGarminActivities, fetchActivityWorkouts, compactWorkoutSteps, classifyGarminError, garminBaseUrl
 } from './garmin.js'
 import * as garminDb from './garmin-db.js'
+import { assertUserId } from './tenancy.js'
 
 export const OVERLAP_DAYS = 7
 export const WORKOUTS_PER_RUN = 50
@@ -28,18 +29,20 @@ export const DEFAULT_GARMIN_SYNC_MINUTES = 60
  *   'upsertGarminActivities' | 'saveGarminHistoryComplete' | 'pendingGarminWorkouts' | 'saveGarminWorkout' | 'saveGarminWorkoutFailure'>} GarminDb */
 
 /**
+ * `userId`: whose activities it stores (the composition layer passes it; there is no default).
  * @param {import('./db.js').Pool} pool @param {Record<string, string | undefined>} env
- * @param {{ status?: GarminStatus | null, fetchImpl?: FetchImpl, log?: Log, db?: GarminDb, workoutsPerRun?: number }} [options]
+ * @param {{ userId: number, status?: GarminStatus | null, fetchImpl?: FetchImpl, log?: Log, db?: GarminDb, workoutsPerRun?: number }} options
  */
-export function createGarminSync (pool, env, { status = null, fetchImpl = fetch, log = console.log, db = garminDb, workoutsPerRun = WORKOUTS_PER_RUN } = {}) {
+export function createGarminSync (pool, env, { userId, status = null, fetchImpl = fetch, log = console.log, db = garminDb, workoutsPerRun = WORKOUTS_PER_RUN }) {
+  assertUserId(userId)
   const client = createGarminClient({ apiKey: String(env.GARMIN_API_KEY ?? '').trim(), baseUrl: garminBaseUrl(env), fetchImpl })
 
   async function run () {
-    const state = await db.loadGarminState(pool)
-    const newest = state.historyComplete ? await db.newestGarminStartMs(pool) : null
+    const state = await db.loadGarminState(pool, userId)
+    const newest = state.historyComplete ? await db.newestGarminStartMs(pool, userId) : null
     const sinceMs = newest != null ? newest - OVERLAP_DAYS * 86_400_000 : null
-    const { count, complete } = await pullGarminActivities(client, { sinceMs }, (batch) => db.upsertGarminActivities(pool, batch))
-    if (complete && !state.historyComplete) await db.saveGarminHistoryComplete(pool)
+    const { count, complete } = await pullGarminActivities(client, { sinceMs }, (batch) => db.upsertGarminActivities(pool, userId, batch))
+    if (complete && !state.historyComplete) await db.saveGarminHistoryComplete(pool, userId)
     return { count, sinceMs }
   }
 
@@ -47,7 +50,7 @@ export function createGarminSync (pool, env, { status = null, fetchImpl = fetch,
   async function backfillOnce () {
     /** @type {WorkoutBackfillResult} */
     const result = { fetched: 0, stored: 0, retried: 0, stop: null }
-    for (const { id, attempts } of await db.pendingGarminWorkouts(pool, workoutsPerRun)) {
+    for (const { id, attempts } of await db.pendingGarminWorkouts(pool, userId, workoutsPerRun)) {
       result.fetched += 1
       let workouts
       try {
@@ -57,11 +60,11 @@ export function createGarminSync (pool, env, { status = null, fetchImpl = fetch,
         // a refused token and a rate limit hold for every activity: stop the batch, record nothing for this one
         if (err.status === 429) { result.stop = 'rate_limited'; break }
         if (classifyGarminError(err) === 'garmin_auth') { result.stop = 'failed'; break }
-        await db.saveGarminWorkoutFailure(pool, id, attempts + 1)
+        await db.saveGarminWorkoutFailure(pool, userId, id, attempts + 1)
         result.retried += 1
         continue
       }
-      await db.saveGarminWorkout(pool, id, compactWorkoutSteps(workouts))
+      await db.saveGarminWorkout(pool, userId, id, compactWorkoutSteps(workouts))
       result.stored += 1
     }
     return result

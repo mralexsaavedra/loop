@@ -40,44 +40,44 @@ async function reset () {
   await pool.query('DELETE FROM app_profile')
   await pool.query('DELETE FROM app_document')
 }
-const rawRow = async () => (await pool.query('SELECT data FROM app_profile WHERE id = 1')).rows[0]?.data ?? null
+const rawRow = async () => (await pool.query('SELECT data FROM app_profile WHERE user_id = 1')).rows[0]?.data ?? null
 
 test('a wizard save stores the identity in the profile document and only its own fields in the onboarding row', { skip }, async () => {
   await reset()
   const store = createProfileStore(pool)
   const docs = createDocumentStore(pool)
-  assert.equal(await store.getProfile(), null)
-  const saved = await store.putProfile(WIZARD)
+  assert.equal(await store.getProfile(1), null)
+  const saved = await store.putProfile(1, WIZARD)
   const { updatedAt, ...composed } = saved
   assert.deepEqual(composed, WIZARD)
   assert.equal(typeof updatedAt, 'string')
   assert.deepEqual(await rawRow(), OWN, 'no identity field in the onboarding row')
-  const doc = /** @type {StoredDoc} */ (await docs.get('profile'))
+  const doc = /** @type {StoredDoc} */ (await docs.get(1, 'profile'))
   assert.deepEqual([doc.data, doc.revision], [{ name: 'Ana', sex: 'female', birthdate: '1995-03-02', heightCm: 165 }, 1])
-  const { updatedAt: _u, ...read } = /** @type {ComposedProfile} */ (await store.getProfile())
+  const { updatedAt: _u, ...read } = /** @type {ComposedProfile} */ (await store.getProfile(1))
   assert.deepEqual(read, WIZARD)
 })
 
 test('a wizard save keeps the rest of an existing profile document, its key order, and bumps its revision', { skip }, async () => {
   await reset()
   const docs = createDocumentStore(pool)
-  await docs.put('profile', { devices: [{ name: 'Watch' }], heightCm: 180, maxHr: 190 }, 0)
-  await createProfileStore(pool).putProfile({ ...WIZARD, name: undefined })
-  const doc = /** @type {StoredDoc} */ (await docs.get('profile'))
+  await docs.put(1, 'profile', { devices: [{ name: 'Watch' }], heightCm: 180, maxHr: 190 }, 0)
+  await createProfileStore(pool).putProfile(1, { ...WIZARD, name: undefined })
+  const doc = /** @type {StoredDoc} */ (await docs.get(1, 'profile'))
   assert.equal(doc.revision, 2)
   assert.deepEqual(Object.keys(doc.data), ['devices', 'heightCm', 'maxHr', 'sex', 'birthdate'])
   assert.deepEqual(doc.data, { devices: [{ name: 'Watch' }], heightCm: 165, maxHr: 190, sex: 'female', birthdate: '1995-03-02' })
   // a save with the same identity does not write the document again
-  await createProfileStore(pool).putProfile({ ...WIZARD, name: undefined })
-  assert.equal(/** @type {StoredDoc} */ (await docs.get('profile')).revision, 2)
+  await createProfileStore(pool).putProfile(1, { ...WIZARD, name: undefined })
+  assert.equal(/** @type {StoredDoc} */ (await docs.get(1, 'profile')).revision, 2)
 })
 
 test('a wizard save without a name leaves the document name alone', { skip }, async () => {
   await reset()
   const store = createProfileStore(pool)
-  await store.putProfile(WIZARD)
+  await store.putProfile(1, WIZARD)
   const { name: _n, ...noName } = WIZARD
-  const { updatedAt: _u, ...read } = await store.putProfile(noName)
+  const { updatedAt: _u, ...read } = await store.putProfile(1, noName)
   assert.equal(read.name, 'Ana')
 })
 
@@ -85,24 +85,24 @@ test('the identity is read from the profile document: a coach edit there is what
   await reset()
   const store = createProfileStore(pool)
   const docs = createDocumentStore(pool)
-  await store.putProfile(WIZARD)
-  const doc = /** @type {StoredDoc} */ (await docs.get('profile'))
-  await docs.put('profile', { ...doc.data, heightCm: 166 }, doc.revision)
-  assert.equal(/** @type {ComposedProfile} */ (await store.getProfile()).heightCm, 166)
+  await store.putProfile(1, WIZARD)
+  const doc = /** @type {StoredDoc} */ (await docs.get(1, 'profile'))
+  await docs.put(1, 'profile', { ...doc.data, heightCm: 166 }, doc.revision)
+  assert.equal(/** @type {ComposedProfile} */ (await store.getProfile(1)).heightCm, 166)
   // no onboarding row: null, whatever the document holds (the owner's case: a profile without the page wizard)
   await pool.query('DELETE FROM app_profile')
-  assert.equal(await store.getProfile(), null)
+  assert.equal(await store.getProfile(1), null)
 })
 
 test('concurrent wizard and coach saves: no lost update, the document revision counts both', { skip }, async () => {
   await reset()
   const store = createProfileStore(pool)
   const docs = createDocumentStore(pool)
-  await docs.put('profile', { devices: [] }, 0)
-  const coach = docs.put('profile', { devices: [{ name: 'Edge' }] }, 1)
-  const wizard = store.putProfile(WIZARD)
+  await docs.put(1, 'profile', { devices: [] }, 0)
+  const coach = docs.put(1, 'profile', { devices: [{ name: 'Edge' }] }, 1)
+  const wizard = store.putProfile(1, WIZARD)
   const [coachRow] = await Promise.all([coach, wizard])
-  const doc = /** @type {StoredDoc} */ (await docs.get('profile'))
+  const doc = /** @type {StoredDoc} */ (await docs.get(1, 'profile'))
   assert.equal(doc.data.sex, 'female', 'the wizard identity is in the document')
   if (coachRow) {
     // the coach saved first or second: either way both changes are present, at revision 3
@@ -118,28 +118,28 @@ test('moveIdentityToDocument: an onboarding row from before moves its identity i
   await reset()
   /** @type {unknown[]} */
   const logs = []
-  await pool.query('INSERT INTO app_profile (id, data) VALUES (1, $1)', [JSON.stringify(WIZARD)])
-  assert.deepEqual(await moveIdentityToDocument(pool, (l) => logs.push(JSON.parse(l))), { moved: ['name', 'sex', 'birthdate', 'heightCm'] })
+  await pool.query('INSERT INTO app_profile (user_id, data) VALUES (1, $1)', [JSON.stringify(WIZARD)])
+  assert.deepEqual(await moveIdentityToDocument(pool, 1, (l) => logs.push(JSON.parse(l))), { moved: ['name', 'sex', 'birthdate', 'heightCm'] })
   assert.deepEqual(await rawRow(), OWN)
-  const doc = /** @type {StoredDoc} */ (await createDocumentStore(pool).get('profile'))
+  const doc = /** @type {StoredDoc} */ (await createDocumentStore(pool).get(1, 'profile'))
   assert.deepEqual([doc.data, doc.revision], [{ name: 'Ana', sex: 'female', birthdate: '1995-03-02', heightCm: 165 }, 1])
   assert.deepEqual(logs, [{ event: 'profile_identity_moved', keys: ['name', 'sex', 'birthdate', 'heightCm'], kept: [] }])
   // a second start has nothing to move
-  assert.deepEqual(await moveIdentityToDocument(pool, quiet), { moved: [] })
-  assert.equal(/** @type {StoredDoc} */ (await createDocumentStore(pool).get('profile')).revision, 1)
-  const { updatedAt: _u, ...read } = /** @type {ComposedProfile} */ (await createProfileStore(pool).getProfile())
+  assert.deepEqual(await moveIdentityToDocument(pool, 1, quiet), { moved: [] })
+  assert.equal(/** @type {StoredDoc} */ (await createDocumentStore(pool).get(1, 'profile')).revision, 1)
+  const { updatedAt: _u, ...read } = /** @type {ComposedProfile} */ (await createProfileStore(pool).getProfile(1))
   assert.deepEqual(read, WIZARD)
 })
 
 test('moveIdentityToDocument: a value the document already has wins over the old onboarding copy', { skip }, async () => {
   await reset()
-  await createDocumentStore(pool).put('profile', { heightCm: 170, devices: [] }, 0)
-  await pool.query('INSERT INTO app_profile (id, data) VALUES (1, $1)', [JSON.stringify(WIZARD)])
+  await createDocumentStore(pool).put(1, 'profile', { heightCm: 170, devices: [] }, 0)
+  await pool.query('INSERT INTO app_profile (user_id, data) VALUES (1, $1)', [JSON.stringify(WIZARD)])
   /** @type {unknown[]} */
   const logs = []
-  await moveIdentityToDocument(pool, (l) => logs.push(JSON.parse(l)))
+  await moveIdentityToDocument(pool, 1, (l) => logs.push(JSON.parse(l)))
   assert.deepEqual(logs, [{ event: 'profile_identity_moved', keys: ['name', 'sex', 'birthdate', 'heightCm'], kept: ['heightCm'] }])
-  const doc = /** @type {StoredDoc} */ (await createDocumentStore(pool).get('profile'))
+  const doc = /** @type {StoredDoc} */ (await createDocumentStore(pool).get(1, 'profile'))
   assert.deepEqual(doc.data, { heightCm: 170, devices: [], name: 'Ana', sex: 'female', birthdate: '1995-03-02' })
   assert.equal(doc.revision, 2)
   assert.deepEqual(await rawRow(), OWN)
@@ -147,8 +147,8 @@ test('moveIdentityToDocument: a value the document already has wins over the old
 
 test('moveIdentityToDocument: no onboarding row, or one without identity: nothing written', { skip }, async () => {
   await reset()
-  assert.deepEqual(await moveIdentityToDocument(pool, quiet), { moved: [] })
-  await pool.query('INSERT INTO app_profile (id, data) VALUES (1, $1)', [JSON.stringify(OWN)])
-  assert.deepEqual(await moveIdentityToDocument(pool, quiet), { moved: [] })
-  assert.equal(await createDocumentStore(pool).get('profile'), null)
+  assert.deepEqual(await moveIdentityToDocument(pool, 1, quiet), { moved: [] })
+  await pool.query('INSERT INTO app_profile (user_id, data) VALUES (1, $1)', [JSON.stringify(OWN)])
+  assert.deepEqual(await moveIdentityToDocument(pool, 1, quiet), { moved: [] })
+  assert.equal(await createDocumentStore(pool).get(1, 'profile'), null)
 })

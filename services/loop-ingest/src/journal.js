@@ -26,6 +26,7 @@
  */
 import { JOURNAL_BEHAVIORS, JOURNAL_LIMITS as L } from './journal-calc.js'
 import { createWindowLimiter } from './limits.js'
+import { requestUserId } from './tenancy.js'
 import {
   JSON_BODY_LIMIT, validDate, hostAllowed, hostOfHeader, writeOriginOk, httpError, send, isJson, readJson, hasControlChars
 } from './http.js'
@@ -39,14 +40,14 @@ const BY_KEY = new Map(JOURNAL_BEHAVIORS.map((b) => [b.key, b]))
 
 /** @typedef {import('../../../lib/journal/journal.mjs').JournalDay} JournalDay */
 /** A stored day: the validated day plus its last write (ISO, null when unknown). @typedef {JournalDay & { updatedAt: string | null }} StoredJournalDay */
-/** The journal's persistence (journal-db.js createJournalStore; a fake in the tests).
+/** The journal's persistence (journal-db.js createJournalStore; a fake in the tests): every method takes the user id first.
  * @typedef {{
- *   getDay: (date: string) => Promise<StoredJournalDay | null>,
- *   putDay: (day: JournalDay) => Promise<StoredJournalDay>,
- *   deleteDay: (date: string) => Promise<void>,
- *   listRange: (from: string, to: string) => Promise<StoredJournalDay[]>,
- *   getDisabled: () => Promise<string[]>,
- *   setDisabled: (disabled: string[]) => Promise<string[]>
+ *   getDay: (userId: number, date: string) => Promise<StoredJournalDay | null>,
+ *   putDay: (userId: number, day: JournalDay) => Promise<StoredJournalDay>,
+ *   deleteDay: (userId: number, date: string) => Promise<void>,
+ *   listRange: (userId: number, from: string, to: string) => Promise<StoredJournalDay[]>,
+ *   getDisabled: (userId: number) => Promise<string[]>,
+ *   setDisabled: (userId: number, disabled: string[]) => Promise<string[]>
  * }} JournalStore */
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
@@ -140,32 +141,33 @@ export function createJournalRoutes ({ store, now = Date.now, log = console.log,
   async function dispatch (req, res, url) {
     const m = req.method
     const path = url.pathname
+    const userId = requestUserId(req)
     if (path === '/journal/day') {
       if (m === 'GET') {
         const date = validDate(url.searchParams.get('date')) ?? bad('date')
-        const day = await store.getDay(date)
+        const day = await store.getDay(userId, date)
         return send(res, 200, { day: day ?? { date, answers: {}, notes: null, updatedAt: null } })
       }
       const d = validateDay(await readJson(req))
       if (!Object.keys(d.answers).length && d.notes == null) {
-        await store.deleteDay(d.date)
+        await store.deleteDay(userId, d.date)
         return send(res, 200, { day: { date: d.date, answers: {}, notes: null, updatedAt: null } })
       }
-      return send(res, 200, { day: await store.putDay(d) })
+      return send(res, 200, { day: await store.putDay(userId, d) })
     }
     if (path === '/journal/summary') {
       if (!summaries.take(req.socket?.remoteAddress ?? 'unknown')) throw httpError(429, 'rate_limited')
       const { from, to } = validateRange(url.searchParams)
-      const days = (await store.listRange(from, to)).map((d) => ({ date: d.date, answers: d.answers, notes: d.notes }))
+      const days = (await store.listRange(userId, from, to)).map((d) => ({ date: d.date, answers: d.answers, notes: d.notes }))
       return send(res, 200, { from, to, days })
     }
     // /journal/settings
-    if (m === 'GET') return send(res, 200, { behaviors: behaviorsOf(await store.getDisabled()) })
+    if (m === 'GET') return send(res, 200, { behaviors: behaviorsOf(await store.getDisabled(userId)) })
     const patch = validateSettings(await readJson(req))
-    const current = behaviorsOf(await store.getDisabled())
+    const current = behaviorsOf(await store.getDisabled(userId))
     const next = { ...current, ...patch }
     const disabled = JOURNAL_BEHAVIORS.filter((b) => !next[b.key]).map((b) => b.key)
-    return send(res, 200, { behaviors: behaviorsOf(await store.setDisabled(disabled)) })
+    return send(res, 200, { behaviors: behaviorsOf(await store.setDisabled(userId, disabled)) })
   }
 
   return {

@@ -245,6 +245,28 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   stored stays and the Strava pull, the build and the other routes go on. Fix: create a new key at the address above,
   replace `GARMIN_API_KEY` and `GARMIN_API_KEY_EXPIRES` in `docker/.env`, `docker compose up -d`. Details:
   [`services/loop-ingest/README.md` → Garmin](../services/loop-ingest/README.md#garmin).
+- <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
+  person (`HC_INSTANCE` is unchanged, and so is every route). `app_user` (`id`, `username`, `created_at`) lists the
+  people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
+  per-person table has `user_id` (`NOT NULL`, foreign key to `app_user`, **no default**: an insert that forgets the user
+  fails instead of landing on user 1): `raw_payload`, `strava_activity`, `strava_activity_hr`, `food_product`,
+  `food_recipe`, `food_log`, `journal_day`, `app_document`, `garmin_activity`, `garmin_activity_workout`, and the eight
+  former one-row tables (`strava_sync_state`, `sync_status`, `strava_token`, `strava_athlete`, `app_settings`,
+  `journal_settings`, `app_profile`, `garmin_sync_state`), which are now one row per user, keyed by `user_id` (the `id`
+  column and its `CHECK (id = 1)` are gone). Keys and unique indexes are per user: `journal_day` (user, date),
+  `app_document` (user, kind; each user's `revision` counts that user's saves), `strava_activity` and `garmin_activity`
+  (user, provider id; their child tables follow through a composite foreign key), the barcode of an active
+  `food_product` and the `request_id` of a `food_log` entry (a retry is idempotent within one user). Food products and
+  recipes are owned per user, not shared. The files follow the migration groups: `016` is core (`app_user` and the core
+  tables), `017` food, `018` settings, `019` profile, `020` journal, `021` documents and `022` garmin, so a failing
+  optional group still disables only its own feature.
+  In the code, every store function (`services/loop-ingest/src/*-db.js`) takes the user id as an explicit, required
+  argument (`fn(pool, userId, …)`; the store objects take it first in every method; a missing or invalid id throws, there
+  is no default user inside a store) and filters its SQL by it. Only the route and composition layers choose the user, in
+  one place, `src/tenancy.js`: `requestUserId(req)` for a request handler and `DEFAULT_USER_ID` (1) for the background work
+  `server.js` wires (the sync loops, the freshness status, the start-up repair). Both answer the one user for now.
+  Isolation and the upgrade of a single-user database are tested on a real Postgres (`npm run test:pg`:
+  `tenancy.pg.test.js`, `migrations.pg.test.js`).
 
 ## Development / legacy host mode — `services/loop-web` + `services/loop-ingest`
 

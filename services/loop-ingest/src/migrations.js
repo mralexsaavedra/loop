@@ -25,9 +25,9 @@ import { createHash } from 'node:crypto'
 /** Whether each optional group's migrations ran ({group: false} = that feature is unavailable).
  * @typedef {Record<string, boolean>} MigrationAvailability */
 
-export const CORE_MIGRATIONS = ['001_init.sql', '002_strava.sql', '003_sync.sql', '004_athlete.sql', '005_athlete_refresh.sql', '008_strava_hr.sql', '009_strava_hr_retry.sql']
+export const CORE_MIGRATIONS = ['001_init.sql', '002_strava.sql', '003_sync.sql', '004_athlete.sql', '005_athlete_refresh.sql', '008_strava_hr.sql', '009_strava_hr_retry.sql', '016_tenancy_core.sql']
 // optional groups: a failure disables only that feature (its routes answer 503)
-export const OPTIONAL_MIGRATIONS = { food: ['006_food.sql', '014_food_serving_default.sql'], settings: ['007_settings.sql', '013_settings_locale.sql'], profile: ['011_profile.sql'], journal: ['010_journal.sql'], documents: ['012_documents.sql'], garmin: ['015_garmin.sql'] }
+export const OPTIONAL_MIGRATIONS = { food: ['006_food.sql', '014_food_serving_default.sql', '017_food_tenancy.sql'], settings: ['007_settings.sql', '013_settings_locale.sql', '018_settings_tenancy.sql'], profile: ['011_profile.sql', '019_profile_tenancy.sql'], journal: ['010_journal.sql', '020_journal_tenancy.sql'], documents: ['012_documents.sql', '021_documents_tenancy.sql'], garmin: ['015_garmin.sql', '022_garmin_tenancy.sql'] }
 
 /** pg_advisory_lock key of the migration run ('LOOP' as a 32-bit integer). */
 export const MIGRATION_LOCK_KEY = 0x4c4f4f50

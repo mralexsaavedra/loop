@@ -2,7 +2,8 @@
  * The page onboarding's storage, with ONE source for the person's identity. The wizard (PUT /food/profile, settings-profile.js
  * validateProfile) sends one document; its identity fields (IDENTITY_KEYS: name, sex, birthdate, heightCm) are
  * stored in the profile document (app_document kind 'profile', sql/012, the same one the coach pushes), and only
- * the onboarding's own fields (weight, activity, sports, goals, targets) in app_profile (sql/011). GET composes the
+ * the onboarding's own fields (weight, activity, sports, goals, targets) in app_profile (sql/011). Both rows are
+ * the user's own (sql/019, 021): every function takes the user id first (assertUserId). GET composes the
  * two back into the document the page and `npm run sync` have always read.
  *
  * Writes: one transaction holds both rows. The profile document is changed only when an identity value differs,
@@ -15,6 +16,8 @@
  * `kept`, the document's) and strips it from the row. Once;
  * a later start finds nothing to move.
  */
+import { assertUserId } from './tenancy.js'
+
 export const IDENTITY_KEYS = Object.freeze(['name', 'sex', 'birthdate', 'heightCm'])
 const MAX_ATTEMPTS = 3
 
@@ -61,18 +64,18 @@ function mergedDocument (doc, identity) {
   return changed ? { ...base, ...identity } : null
 }
 
-/** Writes `data` as the profile document inside the open transaction: revision + 1, or the first row (false = lost a race). */
-/** @param {PoolClient} client @param {DocumentRow | null} current @param {ProfileFields} data @returns {Promise<boolean>} */
-async function writeDocument (client, current, data) {
+/** Writes `data` as the user's profile document inside the open transaction: revision + 1, or the first row (false = lost a race). */
+/** @param {PoolClient} client @param {number} userId @param {DocumentRow | null} current @param {ProfileFields} data @returns {Promise<boolean>} */
+async function writeDocument (client, userId, current, data) {
   if (current) {
     await client.query(
-      "UPDATE app_document SET data = $1, revision = revision + 1, updated_at = now() WHERE kind = 'profile'",
-      [JSON.stringify(data)])
+      "UPDATE app_document SET data = $1, revision = revision + 1, updated_at = now() WHERE user_id = $2 AND kind = 'profile'",
+      [JSON.stringify(data), userId])
     return true
   }
   const { rowCount } = await client.query(
-    "INSERT INTO app_document (kind, data, revision) VALUES ('profile', $1, 1) ON CONFLICT (kind) DO NOTHING",
-    [JSON.stringify(data)])
+    "INSERT INTO app_document (user_id, kind, data, revision) VALUES ($2, 'profile', $1, 1) ON CONFLICT (user_id, kind) DO NOTHING",
+    [JSON.stringify(data), userId])
   return rowCount === 1
 }
 
@@ -98,38 +101,39 @@ async function inTransaction (pool, fn) {
   }
 }
 
-/** @type {(client: PoolClient) => Promise<DocumentRow | null>} */
-const lockDocument = async (client) =>
-  (await client.query("SELECT data FROM app_document WHERE kind = 'profile' FOR UPDATE")).rows[0] ?? null
+/** @type {(client: PoolClient, userId: number) => Promise<DocumentRow | null>} */
+const lockDocument = async (client, userId) =>
+  (await client.query("SELECT data FROM app_document WHERE user_id = $1 AND kind = 'profile' FOR UPDATE", [userId])).rows[0] ?? null
 
 /** @param {Pool} pool */
 export function createProfileStore (pool) {
   return {
-    /** The composed onboarding document, or null before the wizard's first save. */
-    /** @returns {Promise<ComposedProfile | null>} */
-    async getProfile () {
+    /** The user's composed onboarding document, or null before the wizard's first save. */
+    /** @param {number} userId @returns {Promise<ComposedProfile | null>} */
+    async getProfile (userId) {
       const { rows } = await pool.query(
         `SELECT p.data, p.updated_at, d.data AS doc
-         FROM app_profile p LEFT JOIN app_document d ON d.kind = 'profile'
-         WHERE p.id = 1`)
+         FROM app_profile p LEFT JOIN app_document d ON d.user_id = p.user_id AND d.kind = 'profile'
+         WHERE p.user_id = $1`, [assertUserId(userId)])
       const r = rows[0]
       return r ? composeProfile(r.data, r.doc, r.updated_at) : null
     },
 
     /** Saves a validated wizard document (settings-profile.js validateProfile) across the two rows; returns it composed. */
-    /** @param {import('../../../lib/profile/onboarding.mjs').OnboardingProfile} data @returns {Promise<ComposedProfile>} */
-    async putProfile (data) {
+    /** @param {number} userId @param {import('../../../lib/profile/onboarding.mjs').OnboardingProfile} data @returns {Promise<ComposedProfile>} */
+    async putProfile (userId, data) {
+      assertUserId(userId)
       const { own, identity } = splitProfile(data)
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         const saved = await inTransaction(pool, async (client) => {
           const { rows } = await client.query(
-            `INSERT INTO app_profile (id, data) VALUES (1, $1)
-             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+            `INSERT INTO app_profile (user_id, data) VALUES ($2, $1)
+             ON CONFLICT (user_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
              RETURNING updated_at`,
-            [JSON.stringify(own)])
-          const current = await lockDocument(client)
+            [JSON.stringify(own), userId])
+          const current = await lockDocument(client, userId)
           const next = mergedDocument(current?.data, identity)
-          if (next && !(await writeDocument(client, current, next))) return undefined // lost the first insert: retry
+          if (next && !(await writeDocument(client, userId, current, next))) return undefined // lost the first insert: retry
           return composeProfile(own, next ?? current?.data, rows[0].updated_at)
         })
         if (saved) return saved
@@ -139,26 +143,27 @@ export function createProfileStore (pool) {
   }
 }
 
-/** Moves the identity of an onboarding row from before this layout into the profile document. {moved: keys}. */
-/** @param {Pool} pool @param {(line: string) => void} [log] @returns {Promise<{ moved: string[] }>} */
-export async function moveIdentityToDocument (pool, log = console.log) {
+/** Moves the identity of a user's onboarding row from before this layout into the profile document. {moved: keys}. */
+/** @param {Pool} pool @param {number} userId @param {(line: string) => void} [log] @returns {Promise<{ moved: string[] }>} */
+export async function moveIdentityToDocument (pool, userId, log = console.log) {
+  assertUserId(userId)
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     /** @type {{ moved: string[], dropped?: string[] } | undefined} */
     const result = await inTransaction(pool, async (client) => {
-      const row = (await client.query('SELECT data FROM app_profile WHERE id = 1 FOR UPDATE')).rows[0]
+      const row = (await client.query('SELECT data FROM app_profile WHERE user_id = $1 FOR UPDATE', [userId])).rows[0]
       if (!row) return { moved: [] }
       const { own, identity } = splitProfile(row.data)
       const moved = Object.keys(identity)
       if (!moved.length) return { moved }
-      const current = await lockDocument(client)
+      const current = await lockDocument(client, userId)
       const base = current?.data ?? {}
       // a value the profile document already has wins over the old onboarding copy
       const missing = Object.fromEntries(Object.entries(identity).filter(([k]) => base[k] === undefined))
       // the old onboarding values a different document value replaces (named in the log, never their values)
       const dropped = Object.keys(identity).filter((k) => base[k] !== undefined && JSON.stringify(base[k]) !== JSON.stringify(identity[k]))
       const next = mergedDocument(current?.data, missing)
-      if (next && !(await writeDocument(client, current, next))) return undefined
-      await client.query('UPDATE app_profile SET data = $1 WHERE id = 1', [JSON.stringify(own)])
+      if (next && !(await writeDocument(client, userId, current, next))) return undefined
+      await client.query('UPDATE app_profile SET data = $1 WHERE user_id = $2', [JSON.stringify(own), userId])
       return { moved, dropped }
     })
     if (result) {

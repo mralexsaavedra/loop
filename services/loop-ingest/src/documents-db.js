@@ -1,12 +1,14 @@
 /**
- * Postgres access for the owner's documents (sql/012_documents.sql): one row per kind with its JSON document,
- * a revision counter and updated_at. Every query is parameterized. Validation lives in documents.js; this
+ * Postgres access for the user's documents (sql/012_documents.sql + 021): one row per (user, kind) with its JSON
+ * document, a revision counter and updated_at. Every method takes the user id first (assertUserId). Every query is parameterized. Validation lives in documents.js; this
  * module only stores what it is given.
  *
  * put() is a compare-and-set on the revision: `expected` 0 inserts the first row (nothing when one exists),
  * any other value updates only the row still at that revision. A lost race returns null (the route's 409);
  * never an overwrite.
  */
+
+import { assertUserId } from './tenancy.js'
 
 /** @typedef {import('./documents.js').DocumentRow} DocumentRow */
 
@@ -20,28 +22,29 @@ function rowOf (r) {
 /** @param {import('./db.js').Queryable} pool @returns {import('./documents.js').DocumentStore} */
 export function createDocumentStore (pool) {
   return {
-    /** The kind's row ({data, revision, updatedAt}) or null before its first save. */
-    /** @param {string} kind */
-    async get (kind) {
-      const { rows } = await pool.query('SELECT data, revision, updated_at FROM app_document WHERE kind = $1', [kind])
+    /** The user's kind row ({data, revision, updatedAt}) or null before its first save. */
+    /** @param {number} userId @param {string} kind */
+    async get (userId, kind) {
+      const { rows } = await pool.query('SELECT data, revision, updated_at FROM app_document WHERE user_id = $1 AND kind = $2', [assertUserId(userId), kind])
       return rowOf(rows[0])
     },
 
     /** Saves `data` when the stored revision is `expected` (0 = no row yet): the new row, or null on a conflict. */
-    /** @param {string} kind @param {unknown} data @param {number} expected */
-    async put (kind, data, expected) {
+    /** @param {number} userId @param {string} kind @param {unknown} data @param {number} expected */
+    async put (userId, kind, data, expected) {
+      assertUserId(userId)
       const json = JSON.stringify(data)
       const { rows } = expected === 0
         ? await pool.query(
-          `INSERT INTO app_document (kind, data, revision) VALUES ($1, $2, 1)
-           ON CONFLICT (kind) DO NOTHING
+          `INSERT INTO app_document (user_id, kind, data, revision) VALUES ($1, $2, $3, 1)
+           ON CONFLICT (user_id, kind) DO NOTHING
            RETURNING data, revision, updated_at`,
-          [kind, json])
+          [userId, kind, json])
         : await pool.query(
-          `UPDATE app_document SET data = $2, revision = revision + 1, updated_at = now()
-           WHERE kind = $1 AND revision = $3
+          `UPDATE app_document SET data = $3, revision = revision + 1, updated_at = now()
+           WHERE user_id = $1 AND kind = $2 AND revision = $4
            RETURNING data, revision, updated_at`,
-          [kind, json, expected])
+          [userId, kind, json, expected])
       return rowOf(rows[0])
     }
   }

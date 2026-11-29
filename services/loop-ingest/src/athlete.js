@@ -1,6 +1,7 @@
 import { createBearerCheck } from './auth.js'
 import { writeJson as send } from './http.js'
 import { saveAthlete, recordAthleteFailure, loadAthlete, listDevices, activityGearIds } from './athlete-db.js'
+import { assertUserId, requestUserId } from './tenancy.js'
 
 // the persistence moved to athlete-db.js; its functions keep their historical import path
 export { saveAthlete, recordAthleteFailure, loadAthlete, listDevices, activityGearIds } from './athlete-db.js'
@@ -200,9 +201,11 @@ export function toAthleteExport (row, devices) {
  * is persisted in strava_athlete, so a restart does not retry immediately. Concurrent calls share one
  * in-flight refresh (it never overlaps itself), and the whole refresh is capped at `timeoutMs` (its
  * Strava calls are aborted). Never throws: returns 'refreshed' | 'fresh' | 'backoff' | 'failed'.
- * @param {{ pool: Queryable, getAccessToken: GetAccessToken, fetchImpl?: FetchImpl, now?: () => number, log?: Log, timeoutMs?: number }} options
+ * `userId`: whose snapshot it refreshes (the composition layer passes it; there is no default).
+ * @param {{ pool: Queryable, userId: number, getAccessToken: GetAccessToken, fetchImpl?: FetchImpl, now?: () => number, log?: Log, timeoutMs?: number }} options
  */
-export function createAthleteRefresher ({ pool, getAccessToken, fetchImpl = fetch, now = Date.now, log = console.log, timeoutMs = ATHLETE_TIMEOUT_MS }) {
+export function createAthleteRefresher ({ pool, userId, getAccessToken, fetchImpl = fetch, now = Date.now, log = console.log, timeoutMs = ATHLETE_TIMEOUT_MS }) {
+  assertUserId(userId)
   // in-memory copy of the last failure: still backs off when the failure could not be persisted
   let lastFailure = 0
   /** @type {Promise<RefreshOutcome> | null} */
@@ -214,7 +217,7 @@ export function createAthleteRefresher ({ pool, getAccessToken, fetchImpl = fetc
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
     try {
-      const row = await loadAthlete(pool)
+      const row = await loadAthlete(pool, userId)
       const failedAt = epochMs(row?.last_failure_at)
       if (failedAt > epochMs(row?.last_ok_at) && now() - failedAt < ATHLETE_RETRY_MS) return 'backoff'
       const fetchedAt = epochMs(row?.fetched_at)
@@ -222,11 +225,11 @@ export function createAthleteRefresher ({ pool, getAccessToken, fetchImpl = fetc
       if (fetchedAt && now() - fetchedAt < maxAge) return 'fresh'
 
       const athlete = await fetchAthlete(getAccessToken, fetchImpl, ctrl.signal)
-      const usedIds = await activityGearIds(pool)
+      const usedIds = await activityGearIds(pool, userId)
       const { details, partial } = await fetchGearDetails(getAccessToken, gearIdsOf(athlete, usedIds), fetchImpl, ctrl.signal)
       const gear = buildGear(athlete, details)
       const gearScopeMissing = isGearScopeMissing(athlete, usedIds)
-      await saveAthlete(pool, { athlete, gear, gearScopeMissing, gearPartial: partial })
+      await saveAthlete(pool, userId, { athlete, gear, gearScopeMissing, gearPartial: partial })
       lastFailure = 0
       log(JSON.stringify({ event: 'strava_athlete', bikes: gear.bikes.length, shoes: gear.shoes.length, gearScopeMissing, gearPartial: partial }))
       return 'refreshed'
@@ -236,7 +239,7 @@ export function createAthleteRefresher ({ pool, getAccessToken, fetchImpl = fetc
       const message = ctrl.signal.aborted ? `timed out after ${timeoutMs} ms` : e.message
       log(JSON.stringify({ event: 'strava_athlete_failed', message, rateLimited: Boolean(e.rateLimited) }))
       try {
-        await recordAthleteFailure(pool, lastFailure)
+        await recordAthleteFailure(pool, userId, lastFailure)
       } catch (dbErr) {
         log(JSON.stringify({ event: 'strava_athlete_failure_not_saved', message: /** @type {Error} */ (dbErr).message }))
       }
@@ -265,7 +268,8 @@ export function createAthleteExportHandler ({ pool, token, log = console.log, ch
       send(res, 401, { error: 'unauthorized' })
       return
     }
-    const [row, devices] = await Promise.all([loadAthlete(pool), listDevices(pool)])
+    const userId = requestUserId(req)
+    const [row, devices] = await Promise.all([loadAthlete(pool, userId), listDevices(pool, userId)])
     const body = toAthleteExport(row, devices)
     log(JSON.stringify({ event: 'exported_athlete', snapshot: Boolean(row), bikes: body.bikes.length, shoes: body.shoes.length, devices: devices.length }))
     send(res, 200, body)

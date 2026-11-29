@@ -116,10 +116,68 @@ test('migrations run without the pool\'s 30 s statement_timeout, which is restor
 
 test('the Garmin tables are their own optional group (a failure disables only Garmin), the other groups unchanged', async () => {
   const { CORE_MIGRATIONS, OPTIONAL_MIGRATIONS } = await import('../src/migrations.js')
-  assert.deepEqual(OPTIONAL_MIGRATIONS.garmin, ['015_garmin.sql'])
+  assert.deepEqual(OPTIONAL_MIGRATIONS.garmin, ['015_garmin.sql', '022_garmin_tenancy.sql'])
   assert.ok(!CORE_MIGRATIONS.includes('015_garmin.sql'))
   assert.deepEqual(Object.keys(OPTIONAL_MIGRATIONS), ['food', 'settings', 'profile', 'journal', 'documents', 'garmin'])
   const f = fakePool({ fail: { 'SQL 015_garmin.sql': 'boom' } })
   const r = await runMigrations(f.pool, { core: ['001'], optional: { food: ['006'], garmin: ['015_garmin.sql'] }, readSql, log: () => {} })
   assert.deepEqual(r, { food: true, garmin: false })
+})
+
+// --- tenancy (sql/016..022): every per-person table has an owner, and a file sits in the group of the tables it alters ---
+
+test('tenancy: every table created by 001-015 gets user_id (NOT NULL via a dropped DEFAULT, FK to app_user), in a file of its own group', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { CORE_MIGRATIONS, OPTIONAL_MIGRATIONS } = await import('../src/migrations.js')
+  const sqlOf = (/** @type {string} */ f) => readFile(new URL(`../sql/${f}`, import.meta.url), 'utf8')
+  const groups = { core: CORE_MIGRATIONS, ...OPTIONAL_MIGRATIONS }
+  const isTenancy = (/** @type {string} */ f) => /^(01[6-9]|02\d)_/.test(f)
+  /** table -> group, from the CREATE TABLEs of the pre-tenancy files */
+  /** @type {Map<string, string>} */
+  const owner = new Map()
+  /** group -> the tables its tenancy files alter */
+  /** @type {Map<string, Set<string>>} */
+  const altered = new Map()
+  /** @type {Map<string, string>} */
+  const alteredBy = new Map()
+  for (const [group, files] of Object.entries(groups)) {
+    for (const f of files) {
+      const sql = await sqlOf(f)
+      if (!isTenancy(f)) {
+        for (const m of sql.matchAll(/CREATE TABLE IF NOT EXISTS (\w+)/g)) owner.set(m[1], group)
+        continue
+      }
+      for (const m of sql.matchAll(/ALTER TABLE (\w+) ADD COLUMN user_id BIGINT NOT NULL DEFAULT 1 REFERENCES app_user \(id\);/g)) {
+        altered.set(group, (altered.get(group) ?? new Set()).add(m[1]))
+        alteredBy.set(m[1], f)
+        assert.match(sql, new RegExp(`ALTER TABLE ${m[1]} ALTER COLUMN user_id DROP DEFAULT;`), `${f}: ${m[1]} keeps no default (an insert without a user must fail)`)
+      }
+    }
+  }
+  assert.ok(owner.size >= 18, [...owner.keys()].join(', '))
+  const tenancyCore = await sqlOf('016_tenancy_core.sql')
+  assert.match(tenancyCore, /CREATE TABLE app_user \(/)
+  assert.match(tenancyCore, /INSERT INTO app_user \(id, username\) VALUES \(1, '\w+'\)/, 'user 1 owns the existing data')
+  for (const [table, group] of owner) {
+    assert.ok(alteredBy.has(table), `${table} has no user_id: add it in a tenancy file of the ${group} group`)
+    assert.ok(altered.get(group)?.has(table), `${table} (created in the ${group} group) is altered by ${alteredBy.get(table)}, which is listed in another group`)
+  }
+  assert.deepEqual([...alteredBy.keys()].filter((t) => !owner.has(t)), [], 'a tenancy file alters a table no earlier file creates')
+})
+
+test('tenancy: the singleton tables lose their id and are keyed by user_id; keys that named only the old id are re-scoped', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const all = (await Promise.all(['016_tenancy_core.sql', '017_food_tenancy.sql', '018_settings_tenancy.sql', '019_profile_tenancy.sql', '020_journal_tenancy.sql', '021_documents_tenancy.sql', '022_garmin_tenancy.sql']
+    .map((f) => readFile(new URL(`../sql/${f}`, import.meta.url), 'utf8')))).join('\n')
+  for (const t of ['strava_sync_state', 'sync_status', 'strava_token', 'strava_athlete', 'app_settings', 'journal_settings', 'app_profile', 'garmin_sync_state']) {
+    assert.match(all, new RegExp(`ALTER TABLE ${t} DROP COLUMN id;\\s+ALTER TABLE ${t} ADD PRIMARY KEY \\(user_id\\);`), `${t} is one row per user`)
+  }
+  for (const key of ['strava_activity ADD PRIMARY KEY \\(user_id, id\\)', 'strava_activity_hr ADD PRIMARY KEY \\(user_id, activity_id\\)', 'journal_day ADD PRIMARY KEY \\(user_id, date\\)',
+    'app_document ADD PRIMARY KEY \\(user_id, kind\\)', 'garmin_activity ADD PRIMARY KEY \\(user_id, id\\)', 'garmin_activity_workout ADD PRIMARY KEY \\(user_id, activity_id\\)']) {
+    assert.match(all, new RegExp(`ALTER TABLE ${key}`), key)
+  }
+  assert.match(all, /food_product_user_barcode_uq ON food_product \(user_id, barcode\) WHERE barcode IS NOT NULL AND NOT archived/)
+  assert.match(all, /food_log_user_request_uq ON food_log \(user_id, request_id\) WHERE request_id IS NOT NULL/)
+  assert.match(all, /FOREIGN KEY \(user_id, activity_id\) REFERENCES strava_activity \(user_id, id\) ON DELETE CASCADE/)
+  assert.match(all, /FOREIGN KEY \(user_id, activity_id\) REFERENCES garmin_activity \(user_id, id\) ON DELETE CASCADE/)
 })

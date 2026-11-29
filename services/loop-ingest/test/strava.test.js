@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createTokenProvider, fetchActivitiesSince, pullActivitiesSince, upsertActivities, classifyStravaError } from '../src/strava.js'
+import { createTokenProvider, createTokenStore, fetchActivitiesSince, pullActivitiesSince, upsertActivities, lastSyncedStart, classifyStravaError } from '../src/strava.js'
 
 /** @typedef {import('../src/strava.js').FetchImpl} FetchImpl @typedef {import('../src/strava.js').StravaError} StravaError */
 /** @typedef {Pick<import('../src/db.js').Pool, 'connect'>} ConnectPool */
@@ -389,7 +389,7 @@ test('a failing ROLLBACK never hides the original error, and the broken client i
     release: (/** @type {unknown} */ err) => { released.push(err) }
   }
   // a pool stand-in: only connect(), its client only query + release
-  await assert.rejects(upsertActivities(/** @type {ConnectPool} */ (/** @type {unknown} */ ({ connect: async () => client })), [{ id: 1, start_date_local: '2030-01-01T00:00:00Z' }]), /insert failed/)
+  await assert.rejects(upsertActivities(/** @type {ConnectPool} */ (/** @type {unknown} */ ({ connect: async () => client })), 1, [{ id: 1, start_date_local: '2030-01-01T00:00:00Z' }]), /insert failed/)
   assert.equal(released.length, 1)
   assert.match(/** @type {Error | undefined} */ (released[0])?.message ?? '', /insert failed/, 'release(err) so the pool discards the client')
 })
@@ -398,7 +398,7 @@ test('a successful upsert releases the client normally', async () => {
   /** @type {unknown[]} */
   const released = []
   const client = { query: async () => ({ rows: [] }), release: (/** @type {unknown} */ err) => { released.push(err) } }
-  assert.equal(await upsertActivities(/** @type {ConnectPool} */ (/** @type {unknown} */ ({ connect: async () => client })), [{ id: 1, start_date_local: '2030-01-01T00:00:00Z' }]), 1)
+  assert.equal(await upsertActivities(/** @type {ConnectPool} */ (/** @type {unknown} */ ({ connect: async () => client })), 1, [{ id: 1, start_date_local: '2030-01-01T00:00:00Z' }]), 1)
   assert.deepEqual(released, [undefined])
 })
 
@@ -420,12 +420,60 @@ test('upsert keys an activity by id_str, so an id above 2^53 is stored exactly',
   const { pool, inserts } = capturingPool()
   // JSON.parse turns 9007199254740993 into 9007199254740992: only id_str keeps the real value
   const activity = JSON.parse('{"id":9007199254740993,"id_str":"9007199254740993","start_date_local":"2030-01-01T00:00:00Z"}')
-  await upsertActivities(pool, [activity])
-  assert.equal(inserts[0][0], '9007199254740993')
+  await upsertActivities(pool, 1, [activity])
+  assert.equal(inserts[0][0], 1, 'the user id comes first')
+  assert.equal(inserts[0][1], '9007199254740993')
 })
 
 test('upsert still keys an activity without id_str by its numeric id', async () => {
   const { pool, inserts } = capturingPool()
-  await upsertActivities(pool, [{ id: 12345678901, start_date_local: '2030-01-01T00:00:00Z' }])
-  assert.equal(inserts[0][0], '12345678901')
+  await upsertActivities(pool, 1, [{ id: 12345678901, start_date_local: '2030-01-01T00:00:00Z' }])
+  assert.equal(inserts[0][1], '12345678901')
+})
+
+// --- the user id reaches the SQL (the isolation itself runs on a real Postgres, test/pg) ---------
+
+/** A pool stand-in recording each statement. @param {unknown[]} [rows] */
+function recordingPool (rows = []) {
+  /** @type {{ sql: string, values: readonly unknown[] | undefined }[]} */
+  const calls = []
+  const query = async (/** @type {string} */ sql, /** @type {readonly unknown[] | undefined} */ values) => { calls.push({ sql, values }); return { rows } }
+  return { calls, query, connect: async () => ({ query, release () {} }) }
+}
+
+test('upsert writes the activity and the sync cursor for the user, keyed (user, id)', async () => {
+  const pool = recordingPool()
+  await upsertActivities(/** @type {ConnectPool} */ (/** @type {unknown} */ (pool)), 1, [{ id: 5, start_date_local: '2030-01-01T00:00:00Z' }])
+  const insert = /** @type {{ sql: string, values: readonly unknown[] }} */ (pool.calls.find((c) => /INSERT INTO strava_activity\b/.test(c.sql)))
+  assert.match(insert.sql, /ON CONFLICT \(user_id, id\) DO UPDATE/)
+  assert.equal(insert.values[0], 1)
+  const cursor = /** @type {{ sql: string, values: readonly unknown[] }} */ (pool.calls.find((c) => /strava_sync_state/.test(c.sql)))
+  assert.match(cursor.sql, /ON CONFLICT \(user_id\) DO UPDATE SET last_synced_at = now\(\)/)
+  assert.deepEqual(cursor.values, [1])
+})
+
+test('the token store and the newest-start read are per user', async () => {
+  const pool = recordingPool([{ refresh_token: 'rt', newest: null }])
+  const tokens = createTokenStore(/** @type {any} */ (pool), 1)
+  assert.equal(await tokens.load(), 'rt')
+  await tokens.save('rt-2')
+  assert.match(pool.calls[0].sql, /FROM strava_token WHERE user_id = \$1/)
+  assert.deepEqual(pool.calls[0].values, [1])
+  assert.match(pool.calls[1].sql, /ON CONFLICT \(user_id\) DO UPDATE/)
+  assert.deepEqual(pool.calls[1].values, [1, 'rt-2'])
+  await lastSyncedStart(/** @type {any} */ (pool), 1)
+  assert.match(pool.calls[2].sql, /FROM strava_activity WHERE user_id = \$1/)
+  assert.deepEqual(pool.calls[2].values, [1])
+})
+
+test('the Strava store functions refuse a missing or invalid user id before any query (no default user)', async () => {
+  const pool = recordingPool()
+  for (const bad of [undefined, null, 0, -1, 1.5, '1']) {
+    const u = /** @type {any} */ (bad)
+    assert.throws(() => createTokenStore(/** @type {any} */ (pool), u), TypeError, String(bad))
+    await assert.rejects(upsertActivities(/** @type {any} */ (pool), u, [{ id: 1, start_date_local: '2030-01-01T00:00:00Z' }]), TypeError, String(bad))
+    await assert.rejects(upsertActivities(/** @type {any} */ (pool), u, []), TypeError, 'even for an empty page')
+    await assert.rejects(lastSyncedStart(/** @type {any} */ (pool), u), TypeError, String(bad))
+  }
+  assert.deepEqual(pool.calls, [])
 })

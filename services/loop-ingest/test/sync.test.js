@@ -103,7 +103,7 @@ test('createStravaSync returns the activity result without waiting for the athle
     if (u.endsWith('/api/v3/athlete')) { await athleteGate; return { ok: false, status: 500 } }
     return { ok: false, status: 500 }
   }
-  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
+  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { userId: 1, fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
   const result = await sync.runOnce()
   assert.equal(result.count, 0)
   assert.equal(/** @type {Record<string, unknown>} */ (result).athlete, undefined, 'the activity result no longer carries the profile outcome')
@@ -145,7 +145,7 @@ test('createStravaSync runs one HR-stream backfill batch after the athlete refre
     if (u.includes('/activities/77/streams')) return { ok: true, status: 200, json: async () => ({ time: { data: [0, 4] }, heartrate: { data: [140, 141] } }) }
     return { ok: false, status: 500 }
   }
-  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
+  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { userId: 1, fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
   await sync.runOnce()
   await new Promise((resolve) => setImmediate(resolve))
   const r = await sync.hrIdle()
@@ -162,7 +162,8 @@ function memoryPool () {
   const client = {
     /** @param {string} sql @param {readonly unknown[]} values */
     async query (sql, values) {
-      if (/^INSERT INTO strava_activity /.test(sql)) rows.set(values[0], values[1])
+      // (user_id, id, start_local, ...): the sync stores for the user it was built for
+      if (/^INSERT INTO strava_activity /.test(sql)) { assert.equal(values[0], 1); rows.set(values[1], values[2]) }
       return { rows: [] }
     },
     release () {}
@@ -171,8 +172,9 @@ function memoryPool () {
   return /** @type {Pool & { rows: Map<unknown, unknown> }} */ (/** @type {unknown} */ ({
     rows,
     connect: async () => client,
-    /** @param {string} sql */
-    query: async (sql) => {
+    /** @param {string} sql @param {readonly unknown[]} [values] */
+    query: async (sql, values) => {
+      if (/MAX\(start_local\)/.test(sql)) assert.deepEqual(values, [1], 'the newest-start read is for the sync\'s user')
       if (/MAX\(start_local\)/.test(sql)) return { rows: [{ newest: rows.size ? [...rows.values()].sort().at(-1) : null }] }
       return { rows: [] }
     }
@@ -199,7 +201,7 @@ test('createStravaSync: a first pull hit by a 429 keeps its pages, and the next 
     }
     return { ok: false, status: 500 }
   }
-  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
+  const sync = createStravaSync(pool, { STRAVA_CLIENT_ID: 'i', STRAVA_CLIENT_SECRET: 's', STRAVA_REFRESH_TOKEN: 'r' }, { userId: 1, fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (fetchImpl)), log: () => {} })
 
   await assert.rejects(sync.runOnce(), (/** @type {import('../src/strava.js').StravaError} */ err) => err.rateLimited === true)
   assert.equal(pool.rows.size, 100, 'the first page was stored before the rate limit')
@@ -238,4 +240,11 @@ test('a failed status write after a failed pull is logged and the Strava error i
   const runOnce = guardSync(async () => { throw new Error('strava activities failed: 401') }, { status, log: (l) => logs.push(JSON.parse(l)) })
   await assert.rejects(runOnce(), /activities failed: 401/)
   assert.deepEqual(logs, [{ event: 'sync_status_write_failed', outcome: 'error', message: 'db down' }])
+})
+
+test('createStravaSync refuses to be built without a valid user id (no default user)', async () => {
+  const { createStravaSync } = await import('../src/sync.js')
+  for (const userId of [undefined, null, 0, -1, '1']) {
+    assert.throws(() => createStravaSync(/** @type {Pool} */ ({}), {}, /** @type {any} */ ({ userId })), TypeError, String(userId))
+  }
 })

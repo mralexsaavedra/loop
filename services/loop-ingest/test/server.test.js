@@ -35,7 +35,7 @@ function setup ({ stravaSync = null, foodRoutes, journalRoutes, documentRoutes, 
     maxBodyBytes: 64,
     pool: /** @type {import('../src/db.js').Queryable} */ ({}), // never queried: ping and insertRawPayload are stubbed
     ping: async () => { calls.push('ping') },
-    insertRawPayload: async (_pool, row) => { calls.push(['insert', row.source, row.byteSize]); return { id: 7, received_at: '2030-01-01T00:00:00Z' } },
+    insertRawPayload: async (_pool, userId, row) => { calls.push(['insert', userId, row.source, row.byteSize]); return { id: 7, received_at: '2030-01-01T00:00:00Z' } },
     syncStatus: { health: () => ({ degraded: false }) },
     stravaEnabled: stravaSync !== null,
     stravaSync,
@@ -200,7 +200,7 @@ test('POST /ingest/health-auto-export: bearer, empty / bad / oversized body, the
   const ok = await s.call('POST', '/ingest/health-auto-export', { headers: auth, body: '{"data":1}' })
   assert.equal(ok.status, 202)
   assert.deepEqual(ok.body, { ok: true, id: '7', received_at: '2030-01-01T00:00:00Z' })
-  assert.deepEqual(s.calls, [['insert', 'health-auto-export', 10]])
+  assert.deepEqual(s.calls, [['insert', 1, 'health-auto-export', 10]])
 })
 
 test('POST /ingest/health-auto-export: a \\u0000 anywhere in the JSON (value or key) is a 400 with a code, never stored or a 500', async (t) => {

@@ -1,6 +1,7 @@
 import { createTokenProvider, createTokenStore, pullActivitiesSince, upsertActivities, lastSyncedStart, classifyStravaError } from './strava.js'
 import { createAthleteRefresher } from './athlete.js'
 import { createHrBackfill } from './hr-zones.js'
+import { assertUserId } from './tenancy.js'
 
 const DEFAULT_INTERVAL_MINUTES = 30
 // How far back to re-read on every run, so an activity edited after upload
@@ -82,16 +83,18 @@ export function guardSync (run, { status = null, afterOk = null, log = console.l
 }
 
 /**
+ * `userId`: whose activities, token and snapshot it syncs (the composition layer passes it; there is no default).
  * @param {Pool} pool @param {Env} env
- * @param {{ status?: SyncStatus | null, fetchImpl?: FetchImpl, log?: Log }} [options]
+ * @param {{ userId: number, status?: SyncStatus | null, fetchImpl?: FetchImpl, log?: Log }} options
  */
-export function createStravaSync (pool, env, { status = null, fetchImpl = fetch, log = console.log } = {}) {
+export function createStravaSync (pool, env, { userId, status = null, fetchImpl = fetch, log = console.log }) {
+  assertUserId(userId)
   const getAccessToken = createTokenProvider({
     clientId: env.STRAVA_CLIENT_ID,
     clientSecret: env.STRAVA_CLIENT_SECRET,
     // bootstrap only: a rotated token persisted in strava_token wins (strava.js)
     refreshToken: env.STRAVA_REFRESH_TOKEN,
-    store: createTokenStore(pool),
+    store: createTokenStore(pool, userId),
     onSaveResult: status ? (ok) => status.recordTokenSave(ok) : null,
     fetchImpl
   })
@@ -99,13 +102,13 @@ export function createStravaSync (pool, env, { status = null, fetchImpl = fetch,
   // recorded, in the background (at most once per 24 h, one in flight at a time, own timeout —
   // athlete.js); it never throws, so a profile failure or a slow Strava can not delay or fail the
   // activity pull, its status or a waiting POST /sync
-  const athlete = createAthleteRefresher({ pool, getAccessToken, fetchImpl, log })
+  const athlete = createAthleteRefresher({ pool, userId, getAccessToken, fetchImpl, log })
   /** @type {Promise<string | null>} */
   let athleteRun = Promise.resolve(null)
   // then one bounded batch of the HR-stream backfill (hr-zones.js: <= 10 streams per run, newest
   // first, inside its own 15-min / 24-h budget), AFTER the athlete call so the two never overlap;
   // it never throws either
-  const hr = createHrBackfill({ pool, getAccessToken, fetchImpl, log })
+  const hr = createHrBackfill({ pool, userId, getAccessToken, fetchImpl, log })
   /** @type {Promise<import('./hr-zones.js').BackfillResult | null>} */
   let hrRun = Promise.resolve(null)
   const refreshAthleteThenBackfillHr = () => {
@@ -115,7 +118,7 @@ export function createStravaSync (pool, env, { status = null, fetchImpl = fetch,
   }
 
   async function runOnce () {
-    const newest = await lastSyncedStart(pool)
+    const newest = await lastSyncedStart(pool, userId)
 
     // First run walks the whole history from the beginning (after=0); later runs re-read a short overlap
     // window. Either way every page is upserted as it arrives, so a first pull cut short by a rate limit
@@ -124,7 +127,7 @@ export function createStravaSync (pool, env, { status = null, fetchImpl = fetch,
       ? Math.floor((new Date(newest).getTime() - OVERLAP_DAYS * 86_400_000) / 1000)
       : 0
 
-    const count = await pullActivitiesSince(getAccessToken, since, (batch) => upsertActivities(pool, batch), fetchImpl)
+    const count = await pullActivitiesSince(getAccessToken, since, (batch) => upsertActivities(pool, userId, batch), fetchImpl)
     return { count, since }
   }
 

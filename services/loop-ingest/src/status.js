@@ -18,6 +18,7 @@
 import { saveSyncStatus, loadSyncStatus } from './sync-status-db.js'
 import { loadGarminState, saveGarminStatus } from './garmin-db.js'
 import { lastRawPayloadAt } from './raw-payload-db.js'
+import { assertUserId } from './tenancy.js'
 
 export const STRAVA_STALE_MS = 6 * 3_600_000
 export const SNAPSHOT_TTL_MS = 5000
@@ -66,11 +67,13 @@ function garminCode (value) {
 }
 
 /**
- * @param {{ pool: import('./db.js').Queryable, stravaConfigured?: unknown, garminConfigured?: unknown,
+ * `userId`: whose freshness this tracks (the composition layer passes it; there is no default).
+ * @param {{ pool: import('./db.js').Queryable, userId: number, stravaConfigured?: unknown, garminConfigured?: unknown,
  *   garminKeyExpires?: string | null, now?: () => number,
  *   readTriggerSeq?: (() => Promise<number>) | null, log?: (line: string) => void }} options
  */
-export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = false, garminKeyExpires = null, now = Date.now, readTriggerSeq = null, log = console.log }) {
+export function createSyncStatus ({ pool, userId, stravaConfigured, garminConfigured = false, garminKeyExpires = null, now = Date.now, readTriggerSeq = null, log = console.log }) {
+  assertUserId(userId)
   /** The Garmin freshness (its own row; only touched when configured). @type {import('./garmin-db.js').GarminStatusState} */
   const garmin = { okAt: null, error: null, errorAt: null }
   let garminLoaded = !garminConfigured
@@ -93,7 +96,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
 
   async function persist () {
     try {
-      await saveSyncStatus(pool, state)
+      await saveSyncStatus(pool, userId, state)
     } catch (err) {
       // Freshness bookkeeping must never fail a sync or a request.
       log(JSON.stringify({ event: 'sync_status_persist_failed', message: /** @type {Error} */ (err).message }))
@@ -102,7 +105,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
 
   async function persistGarmin () {
     try {
-      await saveGarminStatus(pool, garmin)
+      await saveGarminStatus(pool, userId, garmin)
     } catch (err) {
       log(JSON.stringify({ event: 'garmin_status_persist_failed', message: /** @type {Error} */ (err).message }))
     }
@@ -111,7 +114,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
   // its own read, apart from the main row: a missing Garmin table (its optional migration failed) never hides the rest
   async function loadGarmin () {
     try {
-      const row = await loadGarminState(pool)
+      const row = await loadGarminState(pool, userId)
       garminLoaded = true
       changed()
       garmin.okAt = garmin.okAt ?? row.okAt
@@ -129,7 +132,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
     const fileSeq = readTriggerSeq ? toSeq(await readTriggerSeq().catch(() => 0)) : 0
     state.triggerSeq = Math.max(state.triggerSeq, fileSeq)
     try {
-      const row = await loadSyncStatus(pool)
+      const row = await loadSyncStatus(pool, userId)
       loaded = true
       changed()
       if (!row) return
@@ -250,7 +253,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
       else if (!garminLoaded) await loadGarmin()
       let lastShortcutAt = null
       try {
-        lastShortcutAt = toIso(await lastRawPayloadAt(pool))
+        lastShortcutAt = toIso(await lastRawPayloadAt(pool, userId))
       } catch (err) {
         log(JSON.stringify({ event: 'sync_status_read_failed', message: /** @type {Error} */ (err).message }))
       }
