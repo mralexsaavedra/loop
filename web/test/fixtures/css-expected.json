@@ -4403,7 +4403,7 @@
   "|||.signin-form .food-in|||min-height": "52px",
   "|||.signin-form .food-in|||padding": "var(--sp-5) var(--sp-7)",
   "|||.signin-form .food-in|||border-color": "transparent",
-  "|||.signin-form .food-in|||border-radius": "var(--r-md)",
+  "|||.signin-form .food-in|||border-radius": "var(--card-radius)",
   "|||.signin-form .food-in|||background": "var(--surface)",
   "|||.signin-form .food-in|||font-size": "var(--fs-input)",
   "|||.signin-form .food-in:focus-visible|||border-color": "var(--accent)",
