@@ -192,14 +192,35 @@ dentro. Detalles: [`docs/lan-services.md` → The page and its data routes](../l
 - Tras su paso de Strava o Garmin, pulsa **Sincronizar** en su página: consulta la
   [resolución de problemas](troubleshooting.es.md) si una fuente sigue vacía.
 
+## Cambiar el nombre de una persona o quitarla
+
+```sh
+docker compose exec loop-server node services/loop-ingest/scripts/user.js rename maria maria2
+docker compose exec loop-db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > backups/before-delete.dump
+docker compose exec loop-server node services/loop-ingest/scripts/user.js delete maria --dry-run
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js delete maria
+```
+
+- `rename` cambia solo el nombre de usuario. Sus sesiones, tokens, conexiones de Strava y Garmin y datos se quedan como
+  están, así que una persona con la sesión iniciada simplemente aparece con el nombre nuevo. Si el nombre ya está
+  cogido, se rechaza.
+- `delete` quita a la persona y **todo** lo suyo: cada fila de la base de datos y después sus carpetas `users/<id>/`
+  dentro de la carpeta de datos, la del sitio y la de archivos. **Un borrado no se puede deshacer.** Haz antes una copia
+  de la base de datos (el segundo comando de arriba) y guárdala hasta que estés seguro.
+- `delete --dry-run` imprime cuántas filas tiene cada tabla de esa persona y qué carpetas quitaría, y no borra nada.
+  Míralo primero.
+- En un terminal, `delete` te pide que escribas otra vez el nombre de usuario. Sin terminal, añade `--confirm maria` (el
+  nombre exacto); sin eso, o con otro nombre, no se borra nada.
+- La carpeta de archivos es de solo lectura en la instalación por defecto, así que puede que su carpeta `users/<id>/`
+  no se pueda quitar: la herramienta imprime su ruta, la quitas a mano y el código de salida sigue siendo 0.
+- El primer usuario (el dueño de la instalación) nunca se borra, y un nombre de usuario desconocido se rechaza.
+- Si falla la parte de la base de datos, no se borra nada: las filas vuelven y no se toca ninguna carpeta.
+
 ## Lo que no existe
 
 - **No hay registro propio**, ni restablecimiento de contraseña desde la página: lo hace el operador con la
   herramienta.
 - **No hay botón "conectar Strava"** en la página: el operador lo conecta con `strava` y `garmin`, como arriba.
-- **No hay ningún comando para borrar un usuario** en esta herramienta (solo tiene `add`, `set-password`, `list`,
-  `token` y los comandos de proveedores). Para impedir que alguien inicie sesión, restablece su contraseña a una que
-  nadie conozca y revoca sus tokens.
 - Una instalación en modo host (los servicios se ejecutan desde un clon) no admite contraseñas ni varias personas: usa
   las imágenes.
 

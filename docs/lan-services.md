@@ -328,7 +328,12 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
     input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
     never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
-    never a hash), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
+    never a hash), `rename <old> <new>` (only the name changes: sessions, tokens and data keep working; a taken name is
+    refused), `delete <username>` (the user and **every** row and folder of theirs, **never undoable**: dump the database
+    first; one transaction over every table of `IMPORT_TABLES`, then the folders `users/<id>/` under the data root, the site
+    folder and the files folder, whose path is printed to remove by hand when it is read-only; the owner, user 1, is never
+    deleted; the username typed again on a terminal or `--confirm <username>` is required, else exit 2 and nothing changes;
+    `--dry-run` lists the rows per table and the folders and deletes nothing), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,

@@ -5,6 +5,8 @@
  *   node scripts/user.js add <username>           creates a user with NO password (it cannot sign in yet)
  *   node scripts/user.js set-password <username>  sets the user's password (and ends every session of that user)
  *   node scripts/user.js list                     usernames, whether a password is set, created date
+ *   node scripts/user.js rename <old> <new>       renames a user (only the name: sessions, tokens and data stay theirs)
+ *   node scripts/user.js delete <username> [--confirm <username>] [--dry-run]   deletes a user and EVERYTHING of theirs (see below)
  *   node scripts/user.js token add <username> [label]  issues a machine token for that user (shown ONCE, on stdout)
  *   node scripts/user.js token list <username>    id, label, created, last used, revoked (never a token or a hash)
  *   node scripts/user.js token revoke <id>        revokes a token at once (the next request with it is a 401)
@@ -31,6 +33,14 @@
  * printed or logged; piped, `strava` takes two lines (the client secret, then the code or redirected address) and `garmin` the
  * key (trailing blank lines are ignored). The refresh token and the credential row are stored in ONE transaction: both or neither. A running server picks the change up at that user's next Sync or its next scheduled pull. The env values
  * (STRAVA_CLIENT_ID / _CLIENT_SECRET / _REFRESH_TOKEN, GARMIN_API_KEY) stay the OWNER's (user 1) and are used only by them.
+ * `rename` changes only `app_user.username` (sessions, tokens, provider credentials and data are keyed by the user's id, so they
+ * keep working; a signed-in person is simply shown under the new name). `delete` removes the user and every row of theirs in ONE
+ * transaction (a failure rolls it all back), then their folders `users/<id>/` under the data root and the site folder, and under
+ * the files folder when it is writable (it is read-only in the default install: its path is printed to remove by hand, the exit
+ * code stays 0). It can NOT be undone: dump the database first. The owner (user 1) is never deleted. It must be confirmed: on a
+ * terminal the username typed again at a prompt, otherwise `--confirm <username>` (the exact name); a missing or wrong
+ * confirmation is exit 2 and changes nothing. `--dry-run` lists the rows per table and the folders and deletes nothing. The
+ * tables are the list the import uses (`IMPORT_TABLES`, src/import-install.js), so a later per-user table is never left behind.
  * Setting the first password ends the open single-user mode: from then on the page needs a login (the running
  * server notices within a couple of seconds). Exit 0 = done, 1 = failed, 2 = bad usage.
  */
@@ -46,12 +56,19 @@ import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
 import { createAuthService } from '../src/sessions.js'
 import { OPEN_MARKER } from '../src/site-routes.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
+import { createUserEraser, removeUserFolders } from '../src/user-delete.js'
+import { userRoots, OWNER_USER_ID } from '../../../lib/user-paths.mjs'
 
 export const USAGE = `Usage: node scripts/user.js <command>
 
   add <username>            create a user without a password
   set-password <username>   set the password (asked twice on a terminal, or the piped stdin); ends that user's sessions
   list                      usernames, whether a password is set, created date
+  rename <old> <new>        rename a user: only the name changes, their sessions, tokens and data keep working
+  delete <username> [--confirm <username>] [--dry-run]
+                            delete a user and EVERY row and folder of theirs: it cannot be undone (dump the database first).
+                            Asks for the username again on a terminal; piped or scripted, --confirm <username> (the exact name).
+                            --dry-run lists the rows per table and the folders and deletes nothing. The owner (user 1) is never deleted
   token add <username> [label]   issue a machine token for that user: printed once, alone, on stdout (label: up to 64 characters)
   token list <username>          the user's tokens: id, label, created, last used, revoked (never a token or a hash)
   token revoke <id>              revoke a token at once
@@ -120,6 +137,34 @@ function hiddenPrompter (stdin, stderr) {
   })
 }
 
+/**
+ * A visible one-line prompt (the terminal echoes what is typed: a username is not a secret): the text up to the first line ending.
+ * The prompt goes to stderr so stdout stays clean. @param {import('node:tty').ReadStream} stdin @param {NodeJS.WritableStream} stderr
+ * @returns {(prompt: string) => Promise<string>}
+ */
+function linePrompter (stdin, stderr) {
+  return (prompt) => new Promise((resolve) => {
+    stderr.write(prompt)
+    stdin.setEncoding('utf8')
+    stdin.resume()
+    let text = ''
+    const finish = (/** @type {string} */ answer) => {
+      stdin.removeListener('data', onData)
+      stdin.removeListener('end', onEnd)
+      stdin.pause()
+      resolve(answer)
+    }
+    const onData = (/** @type {string} */ chunk) => {
+      text += chunk
+      const at = text.search(/[\r\n]/)
+      if (at >= 0) finish(text.slice(0, at))
+    }
+    const onEnd = () => finish(text)
+    stdin.on('data', onData)
+    stdin.on('end', onEnd)
+  })
+}
+
 /** The whole of a piped stdin, minus one trailing line ending. @param {NodeJS.ReadableStream} stdin @returns {Promise<string>} */
 async function readPiped (stdin) {
   /** @type {Buffer[]} */
@@ -173,6 +218,130 @@ async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
   stderr.write(`token ${id} for ${username}${label ? ` (${label})` : ''}: shown once below, store it now (it cannot be shown again; revoke it with token revoke ${id})\n`)
   out(token)
   return 0
+}
+
+const USERNAME_RULE = 'a username is lowercase letters, digits, dot, underscore or dash, 1 to 64 characters'
+
+/**
+ * `rename <old> <new>`: both names are folded like every username; only `app_user.username` changes.
+ * @param {string[]} args after `rename` @param {import('../src/auth-db.js').AuthStore} store @param {{ out: (line: string) => void, stderr: NodeJS.WritableStream }} io
+ * @returns {Promise<number>}
+ */
+async function renameCommand (args, store, { out, stderr }) {
+  if (args.length !== 2) throw new UsageError('rename takes two arguments: the current username and the new one')
+  const from = normalizeUsername(args[0])
+  const to = normalizeUsername(args[1])
+  if (from == null || to == null) throw new UsageError(USERNAME_RULE)
+  const user = await store.findUserByUsername(from)
+  if (!user) {
+    stderr.write(`no user ${from}\n`)
+    return 1
+  }
+  if (from === to) {
+    stderr.write(`user ${from} already has that name; nothing changed\n`)
+    return 1
+  }
+  const result = await store.renameUser(user.id, to)
+  if (result === 'taken') {
+    stderr.write(`user ${to} already exists; nothing changed\n`)
+    return 1
+  }
+  if (result === 'missing') {
+    stderr.write(`no user ${from}\n`)
+    return 1
+  }
+  out(`renamed ${from} to ${to} (id ${user.id})`)
+  return 0
+}
+
+/** @typedef {{ dataDir: string, filesDir?: string | null, siteDir: string }} Roots */
+
+/**
+ * `delete <username> [--confirm <username>] [--dry-run]` (see the header). The order is fixed: the user and the owner are checked
+ * first (nothing is asked for a stranger), then the dry run (needs no confirmation), then the confirmation, then ONE transaction
+ * for the rows, and only after it committed the folders. Output holds counts and paths, never a value of a row.
+ * @param {string[]} args after `delete` @param {import('../src/auth-db.js').AuthStore} store
+ * @param {{ eraser: ReturnType<typeof createUserEraser>, roots: Roots | null, rm: typeof fs.promises.rm | undefined,
+ *   stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stderr: NodeJS.WritableStream, out: (line: string) => void }} io
+ * @returns {Promise<number>}
+ */
+async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, out }) {
+  let dryRun = false
+  /** @type {string | null} */
+  let confirm = null
+  /** @type {string[]} */
+  const positional = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--dry-run') dryRun = true
+    else if (a === '--confirm') {
+      const v = args[++i]
+      if (v === undefined) throw new UsageError('--confirm needs the username')
+      confirm = v
+    } else if (a.startsWith('--confirm=')) confirm = a.slice('--confirm='.length)
+    else if (a.startsWith('-')) throw new UsageError('delete: unknown option')
+    else positional.push(a)
+  }
+  if (positional.length !== 1) throw new UsageError('delete takes one argument: the username')
+  const username = normalizeUsername(positional[0])
+  if (username == null) throw new UsageError(USERNAME_RULE)
+  const user = await store.findUserByUsername(username)
+  if (!user) {
+    stderr.write(`no user ${username}\n`)
+    return 1
+  }
+  if (user.id === OWNER_USER_ID) {
+    stderr.write(`user ${username} is the owner of the install (user 1): it is never deleted\n`)
+    return 1
+  }
+  const folders = roots
+    ? Object.values(userRoots(roots, user.id)).filter((p) => typeof p === 'string')
+    : []
+
+  if (dryRun) {
+    out(`user ${username} (id ${user.id}): rows that would be deleted, per table`)
+    for (const { table, rows } of await eraser.count(user.id)) out(`${table}\t${rows}`)
+    out('folders that would be removed:')
+    if (folders.length === 0) out('(no data, files or site folder is configured here)')
+    for (const folder of folders) out(`${folder}${await fs.promises.lstat(folder).then(() => '', () => ' (not there)')}`)
+    out('dry run: nothing deleted')
+    return 0
+  }
+
+  if (confirm === null) {
+    if (!stdin.isTTY) {
+      stderr.write(`delete needs a confirmation: add --confirm ${username} (the exact username), or run it on a terminal; nothing changed\n`)
+      return 2
+    }
+    const tty = /** @type {import('node:tty').ReadStream} */ (/** @type {unknown} */ (stdin))
+    confirm = await linePrompter(tty, stderr)(`Type the username again to delete ${username} and ALL their data (this cannot be undone): `)
+  }
+  if (confirm !== user.username) {
+    stderr.write('the confirmation does not match the username; nothing changed\n')
+    return 2
+  }
+
+  const removed = await eraser.erase(user.id)
+  if (removed === null) {
+    stderr.write(`no user ${username}\n`)
+    return 1
+  }
+  const withRows = removed.filter((r) => r.rows > 0)
+  out(`deleted user ${username} (id ${user.id}): ${withRows.reduce((n, r) => n + r.rows, 0)} rows in ${withRows.length} tables, and the user`)
+  if (!roots) {
+    out('no data, files or site folder is configured here: no folder was removed')
+    return 0
+  }
+  let code = 0
+  for (const f of await removeUserFolders(roots, user.id, rm ? { rm } : {})) {
+    if (f.status === 'removed') out(`removed ${f.path}`)
+    else if (f.status !== 'absent') {
+      stderr.write(`could not remove the ${f.kind} folder (${f.status === 'refused' ? 'refused' : f.error}): remove it by hand: ${f.path}\n`)
+      // the files folder is read-only in the default install: the rows are gone and the operator removes it; any other failure is not "done"
+      if (f.kind !== 'files' || f.status === 'refused') code = 1
+    }
+  }
+  return code
 }
 
 const SECRET_MAX = 4096
@@ -305,11 +474,12 @@ async function providerCommand (provider, args, store, { credentials, fetchImpl,
  * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, tokenStore?: import('../src/machine-token-db.js').MachineTokenStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
  *   params?: import('../src/password.js').ScryptParams, siteDir?: string | null,
  *   credentialStore?: Pick<ReturnType<typeof createProviderCredentialStore>, 'connectStrava' | 'setGarmin' | 'remove'>,
- *   fetchImpl?: typeof fetch }} io
+ *   fetchImpl?: typeof fetch, eraser?: ReturnType<typeof createUserEraser>, roots?: Roots | null, rm?: typeof fs.promises.rm }} io
+ * `roots`: the data root, files folder and site folder (`delete` removes the user's folders in them); `eraser`: the rows of `delete`.
  * `siteDir`: the site folder (container mode); `set-password` removes its open-mode marker (src/site-routes.js).
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null, credentialStore, fetchImpl = fetch }) {
+export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null, credentialStore, fetchImpl = fetch, eraser, roots = null, rm }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -325,6 +495,11 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
       out('username\tpassword\tcreated')
       for (const u of users) out(`${u.username}\t${u.hasPassword ? 'set' : 'not set'}\t${u.createdAt.toISOString().slice(0, 10)}`)
       return 0
+    }
+    if (command === 'rename') return await renameCommand(rest, store, { out, stderr })
+    if (command === 'delete') {
+      if (!eraser && !pool) throw new Error('run needs a pool or an eraser')
+      return await deleteCommand(rest, store, { eraser: eraser ?? createUserEraser(/** @type {import('../src/db.js').Pool} */ (pool)), roots, rm, stdin, stderr, out })
     }
     if (command === 'token') return await tokenCommand(rest, store, injectedTokens ?? (pool ? createMachineTokenStore(pool) : null), { out, stderr })
     if (command === 'strava' || command === 'garmin') {
@@ -407,7 +582,7 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
 }
 
 async function main () {
-  const { databaseConfig } = await import('../src/server.js')
+  const { databaseConfig, buildConfig } = await import('../src/server.js')
   const database = databaseConfig(process.env)
   if (!database) {
     process.stderr.write('database settings missing: set DATABASE_URL, or DB_HOST + POSTGRES_USER + POSTGRES_PASSWORD + POSTGRES_DB (the loop-server container has them)\n')
@@ -418,7 +593,8 @@ async function main () {
   try {
     // the server's own default (src/builder.js DEFAULT_SITE_DIR); outside the container the folder has no marker and nothing happens
     const siteDir = String(process.env.HC_SITE_DIR ?? '').trim() || '/site'
-    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir })
+    const { dataDir, filesDir } = buildConfig(process.env)
+    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir, roots: { dataDir, filesDir, siteDir } })
   } finally {
     await pool.end()
   }
