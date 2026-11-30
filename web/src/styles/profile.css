@@ -590,8 +590,9 @@
   background: var(--surface);
   font-size: var(--fs-input);
 }
+/* one ring, not a border and an outline: the shared focus outline sits on the field's own edge */
 .signin-form .food-in:focus-visible {
-  border-color: var(--accent);
+  outline-offset: -2px;
 }
 .signin-form .food-in[aria-invalid="true"] {
   border-color: var(--low);

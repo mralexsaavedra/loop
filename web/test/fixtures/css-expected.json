@@ -4406,7 +4406,6 @@
   "|||.signin-form .food-in|||border-radius": "var(--card-radius)",
   "|||.signin-form .food-in|||background": "var(--surface)",
   "|||.signin-form .food-in|||font-size": "var(--fs-input)",
-  "|||.signin-form .food-in:focus-visible|||border-color": "var(--accent)",
   "|||.signin-form .food-in[aria-invalid=true]|||border-color": "var(--low)",
   "|||.signin-err|||margin-bottom": "var(--sp-5)",
   "|||.signin-err|||font-size": "var(--fs-sm)",
@@ -4417,5 +4416,6 @@
   "|||.signin-foot|||color": "var(--faint)",
   "|||.signin-foot|||font-size": "var(--fs-xs)",
   "|||.signin-foot|||line-height": "1.5",
-  "|||.signin-foot|||text-align": "center"
+  "|||.signin-foot|||text-align": "center",
+  "|||.signin-form .food-in:focus-visible|||outline-offset": "-2px"
 }
