@@ -206,12 +206,14 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
       const next = stopped ? undefined : queued.entries().next().value
       if (!next) { queued.clear(); return }
       queued.delete(next[0])
-      if (await isGone(next[0])) {
+      const gone = await isGone(next[0])
+      // a shutdown that began during the lookup: nothing starts and nothing is removed
+      if (stopped) { queued.clear(); return }
+      if (gone) {
         log(JSON.stringify({ event: 'build_skipped_user_gone', seq: next[1], user: next[0] }))
         await cleanGone(/** @type {number} */ (next[0]))
         continue
       }
-      if (stopped) { queued.clear(); return }
       start(next[1], next[0])
       return
     }
@@ -236,7 +238,7 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
         try { await onFailure(seq, userId) } catch (err) { log(JSON.stringify({ event: 'build_status_failed', message: /** @type {Error} */ (err).message })) }
       }
       // deleted while their build ran: what it wrote must not stay (still "running", so nothing else starts meanwhile)
-      if (await isGone(userId)) {
+      if (!stopped && await isGone(userId) && !stopped) {
         log(JSON.stringify({ event: 'build_user_gone', seq, user: userId }))
         await cleanGone(/** @type {number} */ (userId))
       }

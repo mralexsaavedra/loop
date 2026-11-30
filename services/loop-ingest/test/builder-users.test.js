@@ -641,3 +641,20 @@ test('while the builder is asking whether a queued user still exists, a new requ
   answers[3](true)
   await builder.idle()
 })
+
+test('stop() during the "does this user still exist?" lookup: no build starts and no folder is removed afterwards', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {((v: boolean) => void)[]} */ const answers = []
+  /** @type {number[]} */ const cleaned = []
+  const builder = createBuilder({ spawnRefresh, ownerId: 1, log: () => {}, userExists: () => new Promise((resolve) => { answers.push(resolve) }), onUserGone: async (id) => { cleaned.push(id) } })
+  builder.request(10, 1)
+  builder.request(5, 2)
+  runs[0].finish(0)
+  await flush()
+  assert.equal(answers.length, 1, 'the lookup for user 2 is pending')
+  builder.stop()
+  answers[0](false) // the user is gone, but the server is shutting down
+  await flush()
+  assert.equal(runs.length, 1)
+  assert.deepEqual(cleaned, [], 'nothing is deleted during a shutdown')
+})
