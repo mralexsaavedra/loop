@@ -7,6 +7,7 @@ export const en = {
   username: 'Username',
   password: 'Password',
   submit: 'Sign in',
+  help: 'Accounts are created by whoever runs this server. Ask them for a new password if you forget yours.',
   busy: 'Signing in…',
   errors: {
     invalid_credentials: 'Wrong username or password.',
@@ -22,6 +23,7 @@ export const es = {
   username: 'Usuario',
   password: 'Contraseña',
   submit: 'Entrar',
+  help: 'Las cuentas las crea quien administra este servidor. Pídele una contraseña nueva si olvidas la tuya.',
   busy: 'Entrando…',
   errors: {
     invalid_credentials: 'Usuario o contraseña incorrectos.',

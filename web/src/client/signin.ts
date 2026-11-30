@@ -56,16 +56,24 @@ type AuthState = { status: Status; username: string | null };
   }
 
   function markup(): string {
-    return '<div class="dt-panel"><div class="dt-head sh-head"><span class="sh-pad" aria-hidden="true"></span>' +
-      '<h2 class="sh-title" id="signin-title">' + esc(T.title) + '</h2><span class="sh-pad" aria-hidden="true"></span></div>' +
+    // the brand mark is the favicon's three arcs (sleep, recovery, strain), coloured by the tokens in profile.css
+    var arc = function (cls: string, turn: string) {
+      return '<circle class="' + cls + '" cx="50" cy="50" r="43" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="73.059 197.118" transform="rotate(' + turn + ' 50 50)"/>';
+    };
+    return '<div class="dt-panel signin-panel">' +
       '<form id="signin-form" class="signin-form" method="post" autocomplete="on" novalidate>' +
-      '<p class="pf-note">' + esc(T.intro) + '</p>' +
+      '<div class="signin-brand" aria-hidden="true"><svg class="signin-ring" viewBox="0 0 100 100" focusable="false">' +
+      arc('signin-arc-sleep', '-78.674') + arc('signin-arc-recovery', '41.326') + arc('signin-arc-strain', '161.326') +
+      '</svg><span class="signin-word">LOOP</span></div>' +
+      '<h2 class="sh-title signin-title" id="signin-title">' + esc(T.title) + '</h2>' +
+      '<p class="signin-intro">' + esc(T.intro) + '</p>' +
       '<div class="food-field"><label class="food-lbl" for="signin-user">' + esc(T.username) + '</label>' +
       '<input class="food-in" id="signin-user" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></div>' +
       '<div class="food-field"><label class="food-lbl" for="signin-pass">' + esc(T.password) + '</label>' +
       '<input class="food-in" id="signin-pass" name="password" type="password" autocomplete="current-password" required></div>' +
-      '<small class="food-err" id="signin-err" role="alert"></small>' +
-      '<button type="submit" class="food-btn" id="signin-go">' + esc(T.submit) + '</button></form></div>';
+      '<small class="food-err signin-err" id="signin-err" role="alert"></small>' +
+      '<div class="signin-go"><button type="submit" class="save-btn" id="signin-go">' + esc(T.submit) + '</button></div>' +
+      '<p class="signin-foot">' + esc(T.help) + '</p></form></div>';
   }
   // the page behind (and an open detail sheet) cannot be reached while the sheet is up
   function lockPage() {
@@ -85,7 +93,7 @@ type AuthState = { status: Status; username: string | null };
     if (!sheet) {
       var el = document.createElement('div');
       el.id = 'signin';
-      el.className = 'dt-sheet';
+      el.className = 'dt-sheet signin-sheet';
       el.setAttribute('role', 'dialog');
       el.setAttribute('aria-modal', 'true');
       el.setAttribute('aria-labelledby', 'signin-title');
