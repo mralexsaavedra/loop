@@ -503,14 +503,20 @@ function fakeRegistry (/** @type {(n: number) => any} */ build, /** @type {Recor
 
 test('a run behind a previous object\'s run that never settles waits only up to the bound, logs one line without a secret, and proceeds', async () => {
   const f = fakeRegistry((n) => ({ runOnce: () => (n === 1 ? new Promise(() => {}) : Promise.resolve({ count: n })) }), { previousRunWaitMs: 25 })
-  const old = await f.registry.get(2)
-  old?.runOnce()
-  f.rebuild()
-  const neu = await f.registry.get(2)
-  assert.notEqual(neu, old)
-  assert.deepEqual(await neu?.runOnce(), { count: 2 })
-  const lines = f.lines.map((l) => JSON.parse(l))
-  assert.deepEqual(lines, [{ event: 'provider_previous_run_timeout', provider: 'strava', user: 2 }])
+  // the bound's timer is unref'd (it must never keep the server alive), so the test holds the event loop open itself
+  const keepAlive = setInterval(() => {}, 1000)
+  try {
+    const old = await f.registry.get(2)
+    old?.runOnce()
+    f.rebuild()
+    const neu = await f.registry.get(2)
+    assert.notEqual(neu, old)
+    assert.deepEqual(await neu?.runOnce(), { count: 2 })
+    const lines = f.lines.map((l) => JSON.parse(l))
+    assert.deepEqual(lines, [{ event: 'provider_previous_run_timeout', provider: 'strava', user: 2 }])
+  } finally {
+    clearInterval(keepAlive)
+  }
 })
 
 test('the bound timer is unref\'d and cleared when the previous run settles in time (and nothing rejects unhandled)', async () => {

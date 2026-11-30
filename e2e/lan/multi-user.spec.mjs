@@ -54,7 +54,9 @@ async function signIn(page, user, pw) {
   await reloaded;
 }
 
-test('a signed-out visitor gets the sign-in page and no data of anybody', async ({ page }) => {
+test('a signed-out visitor gets the sign-in page and no data of anybody', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   await page.goto(`${base}/`);
   await expect(page.locator('#signin')).toBeVisible();
   await expect(page.locator('#signin').getByRole('heading', { name: siEn.title })).toBeVisible();
@@ -73,7 +75,10 @@ test('a signed-out visitor gets the sign-in page and no data of anybody', async 
   expect((await page.request.get(`${base}/manuales/ficha.pdf`)).status()).toBe(401);
 });
 
-test('/users/2/ and the internal locations are a 404, signed out and signed in', async ({ page }) => {
+test('/users/2/ and the internal locations are a 404, signed out and signed in', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
+  pageErrors.allow(/status of 404/);
   const forbidden = ['/users/2/', '/users/2/index.html', '/users/2/status.json', '/users/1/index.html', '/signin.html', '/_user/users/2/index.html', '/_open/index.html', '/.hc-open-mode', '/users'];
   for (const p of forbidden) expect((await page.request.get(`${base}${p}`)).status(), `signed out ${p}`).toBe(404);
   await page.goto(`${base}/`);
@@ -81,7 +86,9 @@ test('/users/2/ and the internal locations are a 404, signed out and signed in',
   for (const p of forbidden) expect((await page.request.get(`${base}${p}`)).status(), `andrea ${p}`).toBe(404);
 });
 
-test('signing in shows the person\'s OWN page; a different person in the same browser never gets the first one from the cache', async ({ page }) => {
+test('signing in shows the person\'s OWN page; a different person in the same browser never gets the first one from the cache', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   await page.goto(`${base}/`);
   await signIn(page, 'andrea', ANDREA_PW);
   // her page is built on demand: until then the data-free "being prepared" page reloads itself

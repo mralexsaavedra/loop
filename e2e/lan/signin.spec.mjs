@@ -44,7 +44,9 @@ async function copies(page) {
   return { si: es ? siEs : siEn, pf: es ? pfEs : pfEn };
 }
 
-test('a signed-out page asks for the sign-in, a wrong password says so, the right one loads the page signed in', async ({ page }) => {
+test('a signed-out page asks for the sign-in, a wrong password says so, the right one loads the page signed in', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   const auth = await mockAuth(page, { session: SIGNED_OUT, password: 'right horse' });
   await openLan(page);
   const { si } = await copies(page);
@@ -74,7 +76,11 @@ test('a signed-out page asks for the sign-in, a wrong password says so, the righ
   expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain('right horse');
 });
 
-test('too many attempts and a server failure are readable messages', async ({ page }) => {
+test('too many attempts and a server failure are readable messages', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
+  pageErrors.allow(/status of 429/);
+  pageErrors.allow(/status of 500/);
   const auth = await mockAuth(page, { session: SIGNED_OUT, password: 'x', loginStatus: 429 });
   await openLan(page);
   const { si } = await copies(page);
@@ -88,19 +94,24 @@ test('too many attempts and a server failure are readable messages', async ({ pa
   await expect(page.locator('#signin-err')).toHaveText(si.errors.generic);
 });
 
-test('the sign-in sheet cannot be dismissed while signed out', async ({ page }) => {
+test('the sign-in sheet cannot be dismissed while signed out', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   await mockAuth(page, { session: SIGNED_OUT, password: 'x' });
   await openLan(page);
   await expect(page.locator('#signin')).toBeVisible();
   await page.keyboard.press('Escape');
   await page.mouse.click(2, 2);
-  await page.goBack().catch(() => {});
+  // the back button (a popstate) must not close it either; a real goBack() would leave the page itself
+  await page.evaluate(() => window.dispatchEvent(new PopStateEvent('popstate')));
   await expect(page.locator('#signin')).toBeVisible();
   // the page behind is not reachable
   await expect(page.locator('.wrap')).toHaveAttribute('inert', '');
 });
 
-test('the profile sheet shows who is signed in and signs out; the sign-in sheet then opens', async ({ page }) => {
+test('the profile sheet shows who is signed in and signs out; the sign-in sheet then opens', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   const auth = await mockAuth(page, { session: SIGNED_IN, password: 'x' });
   await openProfile(page);
   const { pf } = await copies(page);
@@ -111,7 +122,9 @@ test('the profile sheet shows who is signed in and signs out; the sign-in sheet 
   expect(auth.logouts).toBe(1);
 });
 
-test('a session that expires while the page is open opens the sign-in sheet on the next 401', async ({ page }) => {
+test('a session that expires while the page is open opens the sign-in sheet on the next 401', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 401/);
   await mockAuth(page, { session: SIGNED_IN, password: 'x' });
   await openLan(page);
   await expect(page.locator('#signin')).toHaveCount(0);
@@ -121,7 +134,9 @@ test('a session that expires while the page is open opens the sign-in sheet on t
   await expect(page.locator('#signin')).toBeVisible();
 });
 
-test('open mode and a server without /auth: no sign-in sheet and no Sign out', async ({ page }) => {
+test('open mode and a server without /auth: no sign-in sheet and no Sign out', async ({ page, pageErrors }) => {
+  // the browser logs every expected error answer as a console error: named here, anything else still fails the test
+  pageErrors.allow(/status of 404/);
   await mockAuth(page, { session: { status: 200, body: { open: true } } });
   await openProfile(page);
   await expect(page.locator('#signin')).toHaveCount(0);
