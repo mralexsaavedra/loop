@@ -350,3 +350,34 @@ test('onChange: listeners hear every state change (the profile sheet draws the s
   await s.win.HCAuth.check();
   assert.deepEqual(seen, ['signedin']);
 });
+
+test('the password can be shown while typing: a real button inside the field, labelled, that keeps the text and the focus, and the field is hidden again on submit', async () => {
+  const s = setup({ server: (url) => (url === '/api/auth/login' ? res(401, { error: 'invalid_credentials' }) : res(401, { error: 'unauthenticated' })) });
+  await tick();
+  const sheet = s.appended[0];
+  assert.match(sheet.innerHTML, /<button[^>]*type="button"[^>]*id="signin-eye"[^>]*aria-pressed="false"[^>]*aria-controls="signin-pass"[^>]*>Show</);
+  const eye = sheet.querySelector('#signin-eye');
+  const { user, pass, form } = parts(sheet);
+  pass.value = 'a typed password';
+  eye.fire('click');
+  assert.deepEqual([pass.attrs.type, eye.attrs['aria-pressed'], eye.textContent], ['text', 'true', 'Hide']);
+  assert.equal(pass.value, 'a typed password', 'what was typed stays');
+  assert.ok(pass.focused, 'the focus goes back to the field');
+  eye.fire('click');
+  assert.deepEqual([pass.attrs.type, eye.attrs['aria-pressed'], eye.textContent], ['password', 'false', 'Show']);
+  // shown, then submitted: the field is a password field again before anything is sent
+  eye.fire('click');
+  user.value = 'ana';
+  form.fire('submit');
+  assert.deepEqual([pass.attrs.type, eye.attrs['aria-pressed'], eye.textContent], ['password', 'false', 'Show']);
+  await tick();
+});
+
+test('es: the show / hide control is in Spanish', async () => {
+  const s = setup({ server: session(401, { error: 'unauthenticated' }), locale: 'es' });
+  await tick();
+  const eye = s.appended[0].querySelector('#signin-eye');
+  assert.match(s.appended[0].innerHTML, /id="signin-eye"[^>]*>Mostrar</);
+  eye.fire('click');
+  assert.equal(eye.textContent, 'Ocultar');
+});
