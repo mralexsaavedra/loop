@@ -4,6 +4,26 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.10.0] - 2026-11-30
+
+- **Several people on one server.** One LOOP install can now serve a household: each person has their own sign-in,
+  their own data and page, their own tokens for the Shortcut and the coach clone, and their own Strava and Garmin
+  connection. Nobody sees anybody else's data. How to add a person:
+  [`docs/guides/several-people.md`](docs/guides/several-people.md).
+- **Nothing changes until you set a first password.** After the update an install keeps working exactly as before,
+  with no sign-in. The page asks for a sign-in from the moment any user has a password
+  (`docker compose exec -it loop-server node services/loop-ingest/scripts/user.js set-password owner`, with the server
+  running). Passwords, tokens and provider keys are managed with that one server-side tool; there is no self sign-up.
+- **Moving a second install in.** A separate install for another person can be moved into this one as a user, with
+  its history: `import-install.js`, with a dry run first
+  ([guide](docs/guides/several-people.md#moving-another-install-in-as-a-person)). Back up both installs before.
+- **Update `loop-web` and `loop-server` together** (`docker compose pull && docker compose up -d` does): the page,
+  `status.json` and the manuals are now handed out by the server, per person, instead of being read from disk by the
+  web container. While the server is down a signed-in install answers "unavailable" instead of showing a page.
+- **Strava and Garmin per person.** The values in `.env` stay the first user's. Any other person's connection is
+  stored with `user.js strava <username>` (their own Strava API application) and `user.js garmin <username>`.
+- A database error while signing in no longer counts against the sign-in attempt limit.
+
 ## [1.9.1] - 2026-11-25
 
 - **Easier-to-read Garmin plans.** In the day detail, a warm-up or cool-down made of several short steps now reads
