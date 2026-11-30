@@ -540,3 +540,104 @@ test('a log that throws while the timer reports a failed lookup is never an unha
     process.off('unhandledRejection', onUnhandled)
   }
 })
+
+// ---- a user deleted while their build waits or runs (user.js delete is another process) ----
+
+/** @param {Set<number>} existing */
+function goneHarness (existing) {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {string[]} */ const lines = []
+  /** @type {number[]} */ const cleaned = []
+  /** @type {number[]} */ const asked = []
+  const builder = createBuilder({
+    spawnRefresh, ownerId: 1, log: (l) => lines.push(l),
+    userExists: async (id) => { asked.push(id); return existing.has(id) },
+    onUserGone: async (id) => { cleaned.push(id) }
+  })
+  return { runs, builder, lines, cleaned, asked }
+}
+
+test('a queued build of a user who was deleted meanwhile is never started, their leftovers are cleaned, and the queue goes on', async () => {
+  const existing = new Set([1, 2, 3])
+  const h = goneHarness(existing)
+  h.builder.request(10, 1)
+  h.builder.request(5, 2)
+  h.builder.request(7, 3)
+  existing.delete(2) // user.js delete ran while the owner's build was running
+  h.runs[0].finish(0)
+  await flush()
+  assert.deepEqual(h.runs.map((r) => [r.userId, r.seq]), [[1, 10], [3, 7]], 'user 2 is skipped, user 3 runs')
+  assert.deepEqual(h.cleaned, [2])
+  assert.ok(h.lines.some((l) => l.includes('build_skipped_user_gone') && l.includes('"user":2')))
+  h.runs[1].finish(0)
+  await h.builder.idle()
+})
+
+test('a build that finishes for a user deleted while it ran leaves nothing behind: the cleanup runs before the next build starts', async () => {
+  const existing = new Set([1, 2, 3])
+  const h = goneHarness(existing)
+  h.builder.request(5, 2)
+  h.builder.request(7, 3)
+  existing.delete(2)
+  h.runs[0].finish(0)
+  await flush()
+  assert.deepEqual(h.cleaned, [2])
+  assert.deepEqual(h.runs.map((r) => r.userId), [2, 3])
+  assert.ok(h.lines.some((l) => l.includes('build_user_gone') && l.includes('"user":2')))
+  h.runs[1].finish(0)
+  await h.builder.idle()
+  assert.deepEqual(h.cleaned, [2], 'user 3 exists: nothing of theirs is touched')
+})
+
+test('the owner is never looked up or cleaned, and a lookup that fails changes nothing: the build runs and nothing is removed', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {number[]} */ const cleaned = []
+  /** @type {(number | undefined)[]} */ const asked = []
+  /** @type {string[]} */ const lines = []
+  const builder = createBuilder({
+    spawnRefresh, ownerId: 1, log: (l) => lines.push(l),
+    userExists: async (id) => { asked.push(id); throw new Error('db down') },
+    onUserGone: async (id) => { cleaned.push(id) }
+  })
+  builder.request(10) // the owner, no id named
+  builder.request(11, 1)
+  builder.request(5, 2)
+  runs[0].finish(0)
+  await flush()
+  runs[1].finish(0)
+  await flush()
+  assert.deepEqual(runs.map((r) => [r.userId, r.seq]), [[1, 10], [1, 11], [2, 5]])
+  runs[2].finish(0)
+  await builder.idle()
+  assert.deepEqual(cleaned, [])
+  assert.ok(asked.every((id) => id === 2), 'only the other user is ever asked about')
+  assert.ok(lines.some((l) => l.includes('build_user_lookup_failed')))
+})
+
+test('while the builder is asking whether a queued user still exists, a new request waits its turn: never two children', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {((v: boolean) => void)[]} */ const answers = []
+  const builder = createBuilder({ spawnRefresh, ownerId: 1, log: () => {}, userExists: () => new Promise((resolve) => { answers.push(resolve) }), onUserGone: async () => {} })
+  builder.request(10, 1)
+  builder.request(5, 2)
+  runs[0].finish(0)
+  await flush()
+  assert.equal(runs.length, 1, 'user 2 is not started before the answer')
+  builder.request(7, 3) // arrives during the lookup
+  await flush()
+  assert.equal(runs.length, 1, 'and neither is anybody else')
+  answers[0](true)
+  await flush()
+  assert.deepEqual(runs.map((r) => r.userId), [1, 2])
+  runs[1].finish(0)
+  await flush()
+  answers[1](true) // user 2's own "still there?" after its build
+  await flush()
+  answers[2](true) // user 3 before it starts
+  await flush()
+  assert.deepEqual(runs.map((r) => r.userId), [1, 2, 3])
+  runs[2].finish(0)
+  await flush()
+  answers[3](true)
+  await builder.idle()
+})

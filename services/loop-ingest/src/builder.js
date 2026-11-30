@@ -151,17 +151,23 @@ export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = p
  * is awaited for a non-zero exit. Returns { request, writeTrigger, writeTriggerFor, startTimer, idle, stop }.
  * `ownerId`: the install's first user, whose log lines carry no `user` field (a single-user install logs exactly what it
  * always did); every other user's lines name theirs.
+ * `userExists(userId)` / `onUserGone(userId)`: a user other than the owner can be deleted by another process (scripts/user.js
+ * delete) while their build waits or runs. A queued build of a user who no longer exists is not started, and after a build
+ * (or instead of a skipped one) `onUserGone` removes what it left; a failing lookup means "still there".
  * @param {{ spawnRefresh: (seq: number, userId?: number) => Spawned, onFailure?: (seq: number, userId?: number) => Promise<void>, ownerId?: number, log?: (line: string) => void,
+ *   userExists?: (userId: number) => Promise<boolean>, onUserGone?: (userId: number) => Promise<void>,
  *   setTimer?: (fn: () => void, ms: number) => NodeJS.Timeout, clearTimer?: (t: NodeJS.Timeout) => void,
  *   setRepeat?: (fn: () => void, ms: number) => NodeJS.Timeout, clearRepeat?: (t: NodeJS.Timeout) => void }} options
  */
-export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {number} */ _seq, /** @type {number | undefined} */ _userId) => {}, ownerId = undefined, log = console.log, setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval }) {
+export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {number} */ _seq, /** @type {number | undefined} */ _userId) => {}, ownerId = undefined, userExists = undefined, onUserGone = undefined, log = console.log, setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval }) {
   /** @type {{ userId: number | undefined, seq: number, child: Spawned['child'], done: Promise<void> } | null} */
   let running = null // { userId, seq, child, done }: ONE child at a time, whoever it is for
   /** The waiting users, first come first served: each user's highest requested seq (a Map keeps insertion order, and
    * setting an existing key keeps its place). @type {Map<number | undefined, number>} */
   const queued = new Map()
   let stopped = false
+  /** True while the builder asks whether the next queued user still exists: nothing else may start meanwhile. */
+  let draining = false
   /** @type {(() => void)[]} */
   let timers = []
   /** @type {(() => void)[]} */
@@ -171,8 +177,44 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
   const who = (userId) => (userId !== undefined && userId !== ownerId ? { user: userId } : {})
 
   function settleIdle () {
-    if (running || queued.size > 0) return
+    if (running || draining || queued.size > 0) return
     while (waiters.length) /** @type {() => void} */ (waiters.shift())()
+  }
+
+  /**
+   * Whether a user OTHER than the owner was deleted (scripts/user.js delete, another process) while their build waited or
+   * ran. Without `userExists`, for the owner, and when the lookup fails, the answer is "still there": a build is never
+   * skipped and nothing is ever removed on a doubt.
+   * @param {number | undefined} userId @returns {Promise<boolean>} */
+  async function isGone (userId) {
+    if (!userExists || userId === undefined || userId === ownerId) return false
+    try {
+      return !(await userExists(userId))
+    } catch (err) {
+      log(JSON.stringify({ event: 'build_user_lookup_failed', user: userId, message: /** @type {Error} */ (err).message }))
+      return false
+    }
+  }
+  /** Removes what a build left for a user who no longer exists (`onUserGone`); logged, never thrown. @param {number} userId */
+  async function cleanGone (userId) {
+    if (!onUserGone) return
+    try { await onUserGone(userId) } catch (err) { log(JSON.stringify({ event: 'build_user_cleanup_failed', user: userId, message: /** @type {Error} */ (err).message })) }
+  }
+  /** The next queued build whose user still exists; a deleted user's is dropped (and their leftovers cleaned). */
+  async function advance () {
+    for (;;) {
+      const next = stopped ? undefined : queued.entries().next().value
+      if (!next) { queued.clear(); return }
+      queued.delete(next[0])
+      if (await isGone(next[0])) {
+        log(JSON.stringify({ event: 'build_skipped_user_gone', seq: next[1], user: next[0] }))
+        await cleanGone(/** @type {number} */ (next[0]))
+        continue
+      }
+      if (stopped) { queued.clear(); return }
+      start(next[1], next[0])
+      return
+    }
   }
 
   /** @param {number} seq @param {number | undefined} userId */
@@ -193,8 +235,18 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
         log(JSON.stringify({ event: 'build_failed', seq, ...who(userId), exitCode: code, signal: signal ?? null }))
         try { await onFailure(seq, userId) } catch (err) { log(JSON.stringify({ event: 'build_status_failed', message: /** @type {Error} */ (err).message })) }
       }
+      // deleted while their build ran: what it wrote must not stay (still "running", so nothing else starts meanwhile)
+      if (await isGone(userId)) {
+        log(JSON.stringify({ event: 'build_user_gone', seq, user: userId }))
+        await cleanGone(/** @type {number} */ (userId))
+      }
     }).finally(() => {
       running = null
+      if (userExists) {
+        draining = true
+        void advance().catch((err) => { log(JSON.stringify({ event: 'build_queue_failed', message: /** @type {Error} */ (err)?.message })) }).finally(() => { draining = false; settleIdle() })
+        return
+      }
       const next = stopped ? undefined : queued.entries().next().value
       if (next) {
         queued.delete(next[0])
@@ -212,10 +264,10 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
     if (stopped) return
     // ONE key for the owner: a click (no user named) and the timer (the owner's id) are the same queue entry, so they coalesce
     if (userId === undefined) userId = ownerId
-    if (running) {
+    if (running || draining) {
       const next = Math.max(queued.get(userId) ?? 0, seq)
       queued.set(userId, next)
-      log(JSON.stringify({ event: 'build_queued', seq: next, ...who(userId), running: running.seq }))
+      log(JSON.stringify({ event: 'build_queued', seq: next, ...who(userId), running: running ? running.seq : null }))
       return
     }
     start(seq, userId)
@@ -283,7 +335,7 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
 
     /** Resolves once no child runs and nothing is queued. */
     idle () {
-      if (!running && queued.size === 0) return Promise.resolve()
+      if (!running && !draining && queued.size === 0) return Promise.resolve()
       return new Promise((/** @type {(value?: void) => void} */ resolve) => waiters.push(resolve))
     },
 
