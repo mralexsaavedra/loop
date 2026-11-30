@@ -111,12 +111,12 @@ except by restoring this server's backup, so follow the steps in order.
 
 5. **Copy the other install's data folder** (optional: the person's extract, profile, food log and cache; the page is not
    copied, it is built when they first sign in). `loop-server-other` is the other install's container (a stopped one
-   works); the folder must land in `import-staging` inside this server's data volume (the only place inside it the tool accepts as a source; files copied with `docker cp` belong to root, so they are made readable):
+   works); the folder must land in `import-staging` inside this server's data volume (the only place inside it the tool accepts as a source; files copied with `docker cp` belong to root, so they are handed to the server's own user, `node`):
 
    ```sh
    docker cp loop-server-other:/data ./other-data
    docker cp ./other-data loop-server:/data/import-staging
-   docker compose exec -u root loop-server chmod -R a+rX /data/import-staging
+   docker compose exec -u root loop-server chown -R node:node /data/import-staging
    ```
 
 6. **Dry run**: it reads both databases, checks everything and prints the rows per table and what would be copied; it

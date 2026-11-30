@@ -115,12 +115,12 @@ que sigue los pasos en orden.
 
 5. **Copia la carpeta de datos de la otra instalación** (opcional: el extracto, el perfil, el registro de comidas y la caché
    de la persona; la página no se copia, se construye cuando entra por primera vez). `loop-server-other` es el contenedor de
-   la otra instalación (uno parado sirve); la carpeta debe quedar en `import-staging` dentro del volumen de datos de este servidor (el único sitio dentro de él que la herramienta acepta como origen; lo que copia `docker cp` pertenece a root, así que se hace legible):
+   la otra instalación (uno parado sirve); la carpeta debe quedar en `import-staging` dentro del volumen de datos de este servidor (el único sitio dentro de él que la herramienta acepta como origen; lo que copia `docker cp` pertenece a root, así que se entrega al usuario del servidor, `node`):
 
    ```sh
    docker cp loop-server-other:/data ./other-data
    docker cp ./other-data loop-server:/data/import-staging
-   docker compose exec -u root loop-server chmod -R a+rX /data/import-staging
+   docker compose exec -u root loop-server chown -R node:node /data/import-staging
    ```
 
 6. **Simulacro**: lee las dos bases de datos, lo comprueba todo e imprime las filas por tabla y lo que se copiaría; no
