@@ -206,6 +206,8 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js de
   prints its path, you remove it by hand, and the exit code is still 0.
 - The first user (the owner of the install) is never deleted, and an unknown username is refused.
 - If the database part fails, nothing is deleted at all: the rows come back and no folder is touched.
+- You can delete a person while the server is running, also while their page is being built: the server does not start a
+  build that was waiting for them, and removes what a build in progress leaves behind.
 
 ## What is not there
 

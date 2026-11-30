@@ -26,6 +26,7 @@ import { createAuthStore } from '../../src/auth-db.js'
 import { createUserEraser } from '../../src/user-delete.js'
 import { IMPORT_TABLES } from '../../src/import-install.js'
 import { run } from '../../scripts/user.js'
+import { userExistsIn } from '../../src/user-builds.js'
 
 const quiet = () => {}
 /** @typedef {import('../../src/db.js').Pool} Pool */
@@ -282,4 +283,13 @@ test('delete: the owner (user 1, under any name) and an unknown user are refused
   assert.equal(await createUserEraser(pool).erase(99), null)
   assert.deepEqual(await snapshot(pool, null), rows)
   assert.deepEqual(tree(base), folders)
+})
+
+test('userExistsIn (what the builder asks before and after a build): true for a user, false once user.js delete removed them, false for an id nobody has', { skip }, async (t) => {
+  const pool = await database(t)
+  await fillInstall(pool)
+  const exists = userExistsIn(pool)
+  assert.deepEqual([await exists(1), await exists(2), await exists(999)], [true, true, false])
+  assert.notEqual(await createUserEraser(pool).erase(2), null)
+  assert.deepEqual([await exists(1), await exists(2)], [true, false])
 })

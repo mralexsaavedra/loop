@@ -112,7 +112,10 @@ async function setup () {
   const runCredentials = createRunCredentials()
   /** @type {string[]} */
   const logs = []
+  /** the users that exist: a test removes one to play scripts/user.js delete (another process) */
+  const existing = new Set([1, 2, 3])
   const builds = createUserBuilds({
+    userExists: async (id) => existing.has(id),
     pool: /** @type {any} */ (pool),
     defaultUserId: 1,
     defaultStatus,
@@ -157,7 +160,7 @@ async function setup () {
   const cookies = { owner: await login('owner'), andrea: await login('andrea'), dad: await login('dad') }
   const events = () => fs.existsSync(path.join(evidence, 'events.log')) ? fs.readFileSync(path.join(evidence, 'events.log'), 'utf8').trim().split('\n').filter(Boolean) : []
   return {
-    dir, base, url, cookies, builds, pool, logs, ingested, events, evidence, runCredentials,
+    dir, base, url, cookies, builds, pool, logs, ingested, events, evidence, runCredentials, existing,
     /** @param {string} who @param {string} p @param {string} [method] */
     call: (who, p, method = 'GET') => fetch(`${url}${p}`, { method, headers: { cookie: /** @type {any} */ (cookies)[who] } }),
     close: async () => { builds.builder?.stop(); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }) }
@@ -344,5 +347,25 @@ test('requestBuild: a builder.request that throws is logged as build_request_fai
     // and when the log itself throws as well
     t.logs.push = () => { throw new Error('log sink closed') }
     await assert.doesNotReject(t.builds.requestBuild(2))
+  } finally { await t.close() }
+})
+
+test('a user deleted while their build waits or runs: the server leaves none of their folders behind, and everybody else\'s stay', async () => {
+  const t = await setup()
+  try {
+    const two = userRoots(t.base, 2)
+    const answers = await Promise.all([t.call('owner', '/sync', 'POST'), t.call('andrea', '/sync', 'POST')])
+    assert.deepEqual(answers.map((a) => a.status), [202, 202])
+    t.existing.delete(2) // scripts/user.js delete, from another process, while the builds are queued or running
+    await t.builds.builder?.idle()
+    // whichever way it went (skipped before it started, or cleaned after it ran), nothing of user 2 is on disk
+    assert.equal(fs.existsSync(two.dataDir), false, 'the data folder')
+    assert.equal(fs.existsSync(two.siteDir), false, 'the site folder')
+    assert.ok(t.logs.some((l) => l.includes('build_skipped_user_gone') || l.includes('build_user_gone')), 'and the log says why')
+    assert.ok(t.logs.some((l) => l.includes('build_user_folders_removed') && l.includes('"user":2')))
+    // the owner's page was built as usual, and user 3's data is where it was
+    assert.equal(fs.readFileSync(path.join(t.base.siteDir, 'index.html'), 'utf8'), '<html>weight of user 1\n</html>')
+    assert.equal(fs.readFileSync(path.join(userRoots(t.base, 3).dataDir, 'extract', 'weight.csv'), 'utf8'), 'weight of user 3\n')
+    assert.equal(fs.existsSync(path.join(t.base.dataDir, 'extract', 'weight.csv')), true)
   } finally { await t.close() }
 })

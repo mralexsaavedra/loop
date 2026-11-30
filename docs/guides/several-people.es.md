@@ -215,6 +215,8 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js de
   no se pueda quitar: la herramienta imprime su ruta, la quitas a mano y el código de salida sigue siendo 0.
 - El primer usuario (el dueño de la instalación) nunca se borra, y un nombre de usuario desconocido se rechaza.
 - Si falla la parte de la base de datos, no se borra nada: las filas vuelven y no se toca ninguna carpeta.
+- Puedes borrar a una persona con el servidor en marcha, también mientras se construye su página: el servidor no arranca
+  una construcción que la estuviera esperando y elimina lo que deje una construcción en curso.
 
 ## Lo que no existe
 

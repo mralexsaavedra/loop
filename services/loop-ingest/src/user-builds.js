@@ -13,6 +13,12 @@ import { createBuilder, createRefreshSpawner, readPublishedSeq } from './builder
 import { createStatusFor } from './status.js'
 import { createTriggerFor } from './user-sync.js'
 
+/** Whether a user row still exists (the builder asks before a queued build and after one). @param {import('./db.js').Queryable} pool
+ * @returns {(userId: number) => Promise<boolean>} */
+export function userExistsIn (pool) {
+  return async (userId) => (await pool.query('SELECT 1 FROM app_user WHERE id = $1', [userId])).rows.length > 0
+}
+
 /**
  * @typedef {{ base: { dataDir: string, filesDir: string | null, siteDir: string },
  *   userRoots: (base: { dataDir: string, filesDir?: string | null, siteDir: string }, userId: number) => { dataDir: string, filesDir: string | null, siteDir: string },
@@ -22,6 +28,7 @@ import { createTriggerFor } from './user-sync.js'
  *   runCredentials: ReturnType<typeof import('./run-credentials.js').createRunCredentials>,
  *   spawnEnv?: NodeJS.ProcessEnv, port?: number, script?: string, log?: (line: string) => void,
  *   builderOptions?: Partial<Parameters<typeof createBuilder>[0]>,
+ *   userExists?: (userId: number) => Promise<boolean>,
  *   providersFor?: Parameters<typeof createStatusFor>[0]['providersFor'],
  *   triggerProvidersFor?: Parameters<typeof createTriggerFor>[0]['providersFor'],
  *   refreshProviders?: Parameters<typeof createTriggerFor>[0]['refreshProviders'] }} options
@@ -29,7 +36,7 @@ import { createTriggerFor } from './user-sync.js'
  * (their status), `triggerProvidersFor` = the pulls their POST /sync starts, `refreshProviders` = look at their credentials again
  * before their click is answered. Without them another user has no provider.
  */
-export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultTrigger, roots, runCredentials, spawnEnv = process.env, port = 8088, script, log = console.log, builderOptions = {}, providersFor = null, triggerProvidersFor = null, refreshProviders = null }) {
+export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultTrigger, roots, runCredentials, spawnEnv = process.env, port = 8088, script, log = console.log, builderOptions = {}, userExists = undefined, providersFor = null, triggerProvidersFor = null, refreshProviders = null }) {
   const statusFor = createStatusFor({
     pool,
     defaultUserId,
@@ -52,6 +59,14 @@ export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultT
       spawnRefresh: createRefreshSpawner({ env: { ...spawnEnv, HC_SITE_DIR: roots.base.siteDir }, port, userEnv, credentials: runCredentials, ownerId: defaultUserId, log, ...(script ? { script } : {}) }),
       onFailure: (seq, userId) => statusFor(userId ?? defaultUserId).recordTriggerError(seq, 'build'),
       ownerId: defaultUserId,
+      // a user deleted by scripts/user.js while their build waited or ran: not built, and nothing of theirs left behind
+      userExists: userExists ?? userExistsIn(pool),
+      onUserGone: async (userId) => {
+        // loaded here: the plain loop-ingest image has no lib/ (only the container mode, which has roots, reaches this)
+        const { removeUserFolders } = await import('./user-delete.js')
+        const results = await removeUserFolders(roots.base, userId)
+        log(JSON.stringify({ event: 'build_user_folders_removed', user: userId, folders: results.map((r) => `${r.kind}:${r.status}`) }))
+      },
       log,
       ...builderOptions
     })
