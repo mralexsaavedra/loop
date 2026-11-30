@@ -393,7 +393,8 @@ la pide y sirve a cada persona solo su página (la del propietario, o `users/<id
 iniciado sesión recibe una página de acceso sin ningún dato ([cómo se sirve una página](../lan-services.md)). Sin
 contraseñas, una instalación de un solo usuario no nota ninguna diferencia: tras esta actualización no cambia nada
 hasta que pongas una primera contraseña (para añadir personas, consulta
-[Varias personas en un servidor](several-people.es.md)). Esta versión te pide una acción:
+[Varias personas en un servidor](several-people.es.md); para traer una segunda instalación como una persona, consulta
+[Traer otra instalación como una persona](several-people.es.md#traer-otra-instalación-como-una-persona)). Esta versión te pide una acción:
 **actualiza `loop-web` y `loop-server` a la vez**. El nginx nuevo consulta una ruta del servicio que un `loop-server`
 anterior no tiene (y un nginx anterior seguiría sirviendo toda la carpeta), así que con versiones mezcladas la
 página responde `404`. En un servidor instalado desde las imágenes es la actualización normal (`HC_VERSION` mueve las

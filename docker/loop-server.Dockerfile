@@ -45,6 +45,8 @@ COPY services/loop-ingest/sql ./services/loop-ingest/sql
 COPY services/loop-ingest/scripts/strava-auth.js ./services/loop-ingest/scripts/strava-auth.js
 # the user helper (add a user, set a password, list): `docker compose exec loop-server node services/loop-ingest/scripts/user.js list`
 COPY services/loop-ingest/scripts/user.js ./services/loop-ingest/scripts/user.js
+# moving another install in as a user: `docker compose exec loop-server node services/loop-ingest/scripts/import-install.js --help`
+COPY services/loop-ingest/scripts/import-install.js ./services/loop-ingest/scripts/import-install.js
 
 # The code stays root-owned and read-only for the `node` user; it writes only the volumes and Astro's caches
 # (.astro, web/.astro, web/node_modules/.astro + .vite: tmpfs under a read-only root filesystem,

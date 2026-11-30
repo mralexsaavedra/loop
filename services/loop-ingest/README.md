@@ -120,6 +120,25 @@ run the token user's own Strava / Garmin (their own credentials, [below](#provid
 | `token list <username>` | id, label, created, last used, revoked (never a token or a hash) |
 | `token revoke <id>` | revokes a token at once; the id is a positive safe integer (anything else is a usage error, exit 2) |
 
+**The import script** (`scripts/import-install.js`, `src/import-install.js`; guide: [Moving another install in as a person](../../docs/guides/several-people.md#moving-another-install-in-as-a-person)).
+It moves another LOOP install into this one as an existing, empty user (`--as <username>`):
+`SOURCE_DATABASE_URL=<url> node services/loop-ingest/scripts/import-install.js --as andrea [--source-data <dir>] [--with-providers] [--dry-run]`.
+The source is the other install's dump restored into a scratch database (opened **read-only**; the URL is an environment
+variable, never an argument). Rules: both `schema_migrations` ledgers must be identical (files and hashes) and the listed tables
+must have the same columns; only the source's user 1 is imported (rows of any other user refuse it); the target user must have no
+row in any copied table (the first one that has is named); everything is ONE transaction (a failure writes nothing; the files are
+staged and renamed into place after the commit); the schema and the ledger are never touched; other users' rows and folders are
+never written. `IMPORT_TABLES` (in `src/import-install.js`) lists EVERY table with a `user_id` column, in copy order, as `natural`
+(key kept under the new user id), `remap` (generated id replaced from the target's own sequence: `raw_payload`, `food_product`,
+`food_recipe`, `food_log`; the references are rewritten with the same map: `food_recipe.ingredients[].productId`, `food_log.ref_id`
+by `ref_type`; one that points at a row the source lacks refuses), `providers` (`strava_token`, `provider_credential`: only with
+`--with-providers`) or `skip` (`sync_status`, `app_session`, `machine_token`: never). A test fails when a table with `user_id` is
+not in the list. `--source-data` copies the other install's data folder into the user's data root and its `files/` folder into
+the user's files folder (`lib/user-paths.mjs`): it never overwrites a non-empty folder, never follows a symlink, lists what it
+skips (links, `server.json`, a `users/` folder) and counts what it copies; `--dry-run` reads and checks everything and writes
+nothing. Exit 0 = done, 1 = refused or failed (nothing written), 2 = bad usage. It cannot be undone except by restoring this
+install's backup.
+
 ## On-demand refresh: `POST /sync` and `GET /sync/status`
 
 The plan page's **Sync** button (through loop-web's nginx, `/api/sync`) and the

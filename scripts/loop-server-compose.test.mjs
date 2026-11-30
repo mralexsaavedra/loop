@@ -57,6 +57,10 @@ test('Dockerfile: the user helper ships (docker compose exec loop-server node se
   assert.match(dockerfile, /^COPY services\/loop-ingest\/scripts\/user\.js \.\/services\/loop-ingest\/scripts\/user\.js$/m);
 });
 
+test('Dockerfile: the import helper ships (docker compose exec loop-server node services/loop-ingest/scripts/import-install.js --help)', () => {
+  assert.match(dockerfile, /^COPY services\/loop-ingest\/scripts\/import-install\.js \.\/services\/loop-ingest\/scripts\/import-install\.js$/m);
+});
+
 test('compose: the image + a build from the repo root, the volumes, the owner files bind mount, required port, HC_INSTANCE naming', () => {
   const b = serviceBlock(compose, 'loop-server');
   assert.match(b, /^\s+image: mralexandersaavedra\/loop-server:\$\{HC_VERSION:-[\d.]+\}$/m);

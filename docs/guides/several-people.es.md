@@ -89,6 +89,78 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js ga
 - Para desconectar: el mismo comando con `--remove` (`strava maria --remove`, `garmin maria --remove`).
 - El servidor recoge el cambio en la siguiente **Sincronización** de esa persona o en su descarga programada.
 
+## Traer otra instalación como una persona
+
+Si alguien ya usa su propia instalación de LOOP (por ejemplo una segunda instalación hecha con `HC_INSTANCE`), puedes
+traerla a este servidor como una persona nueva: sus filas de la base de datos, sus archivos y, si quieres, su conexión con
+Strava y Garmin. La herramienta es `services/loop-ingest/scripts/import-install.js`. Lee la **copia de la base de datos**
+de la otra instalación (restaurada en una base de datos temporal del Postgres de este servidor, que no se modifica) y,
+opcionalmente, su carpeta de datos. **No se puede deshacer** salvo restaurando la copia de seguridad de este servidor, así
+que sigue los pasos en orden.
+
+1. **Haz copia de seguridad de las dos instalaciones primero** ([`upgrading.es.md`](upgrading.es.md#antes-de-empezar-copia-de-seguridad-de-la-base-de-datos)):
+   una copia en formato personalizado (`-Fc`) de cada base de datos, que conservarás hasta estar seguro. Las dos
+   instalaciones deben tener la **misma versión** (la herramienta se niega si no): actualiza antes la más antigua.
+2. **Para la otra instalación** (`docker compose stop` en su carpeta), para que no se escriba nada mientras la copias y,
+   si también traes la conexión con Strava, para que dos instalaciones nunca renueven el mismo token de refresco.
+3. **Crea aquí a la persona** si aún no existe: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add andrea`.
+   No debe tener datos propios.
+4. **Restaura la copia de la otra instalación en una base de datos temporal** del Postgres de este servidor (`other.dump`
+   es la copia del paso 1, en el `backups/` de esta carpeta):
+
+   ```sh
+   docker compose exec loop-db sh -c 'createdb -U "$POSTGRES_USER" import_scratch'
+   docker compose exec -T loop-db sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d import_scratch' < backups/other.dump
+   ```
+
+5. **Copia la carpeta de datos de la otra instalación** (opcional: el extracto, el perfil, el registro de comidas y la caché
+   de la persona; la página no se copia, se construye cuando entra por primera vez). `loop-server-other` es el contenedor de
+   la otra instalación (uno parado sirve); la carpeta queda dentro del volumen de datos de este servidor:
+
+   ```sh
+   docker cp loop-server-other:/data ./other-data
+   docker cp ./other-data loop-server:/data/other-install
+   ```
+
+6. **Simulacro**: lee las dos bases de datos, lo comprueba todo e imprime las filas por tabla y lo que se copiaría; no
+   escribe nada. Una contraseña con caracteres como `@` o `/` debe ir codificada como URL en la dirección.
+
+   ```sh
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install --dry-run'
+   ```
+
+7. **Hazlo**: el mismo comando sin `--dry-run` (añade `--with-providers` para traer también su app de Strava, su clave de
+   Garmin y el token de refresco de Strava). Termina con `imported … rows in … tables into andrea`.
+
+   ```sh
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install'
+   ```
+
+8. **Pon su contraseña y comprueba**: `set-password andrea` como arriba, entra como esa persona y compara algunas cifras (el
+   registro de comidas de un día, el número de salidas en bici) con la otra instalación. Su página dice **being prepared**
+   hasta su primera construcción.
+9. **Limpia**: borra la base de datos temporal y la carpeta copiada.
+
+   ```sh
+   docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
+   docker compose exec loop-server rm -rf /data/other-install
+   ```
+
+Qué hace la herramienta y qué no hace nunca:
+
+- Importa **solo al primer usuario de la otra instalación**, en la persona existente `--as`, en **una sola transacción**: si
+  algo falla no se escribe nada. Los productos, recetas y entradas del registro de comidas reciben ids nuevos y conservan
+  sus vínculos; todo lo demás conserva sus claves bajo el id nuevo de la persona. No se toca ninguna fila de nadie más, ni
+  del primer usuario de aquí.
+- Nunca trae las sesiones, la contraseña, los tokens de máquina (emite otros nuevos con `token add`) ni el estado de
+  sincronización del otro servidor. La conexión con Strava y Garmin solo viaja con `--with-providers`.
+- Se niega, sin escribir nada, cuando las dos instalaciones tienen versiones distintas, cuando el origen tiene datos de una
+  segunda persona, cuando la persona ya tiene datos o cuando una carpeta donde copiaría no está vacía. Copia solo archivos
+  (nunca un enlace simbólico), lista lo que omite y por qué, y nunca sobrescribe.
+- Si la carpeta de archivos está montada en solo lectura (el `docker-compose.yml` por defecto lo hace con el `files/` del
+  propietario), la herramienta no puede crear la carpeta de archivos de la persona y se detiene antes de escribir nada:
+  deja `files/` fuera de la carpeta copiada y añade después la exportación de Salud y los manuales de la persona.
+
 ## Qué ve cada persona
 
 - Solo su propia página, después de iniciar sesión; la ficha del perfil tiene el botón de cerrar sesión. Quien no ha

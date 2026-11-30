@@ -86,6 +86,75 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js ga
 - To disconnect: the same command with `--remove` (`strava maria --remove`, `garmin maria --remove`).
 - The server picks the change up at that person's next **Sync** or scheduled pull.
 
+## Moving another install in as a person
+
+If somebody already runs their own LOOP install (for example a second install made with `HC_INSTANCE`), you can move it
+into this server as a new person: their database rows, their files and, if you want, their Strava and Garmin connection.
+The tool is `services/loop-ingest/scripts/import-install.js`. It reads the other install's **database dump** (restored into
+a scratch database of this server's Postgres, never touched) and, optionally, its data folder. It **cannot be undone**
+except by restoring this server's backup, so follow the steps in order.
+
+1. **Back up both installs first** ([`upgrading.md`](upgrading.md#before-you-start-back-up-the-database)): a custom-format
+   dump (`-Fc`) of each database, kept until you are sure. Both installs must run the **same version** (the tool refuses
+   otherwise): update the older one first.
+2. **Stop the other install** (`docker compose stop` in its folder), so nothing is written while you copy it and, if you
+   move the Strava connection too, two installs never rotate the same refresh token.
+3. **Create the person here** if they do not exist yet: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add andrea`.
+   They must have no data of their own.
+4. **Restore the other install's dump into a scratch database** of this server's Postgres (`other.dump` is the dump from
+   step 1, in this folder's `backups/`):
+
+   ```sh
+   docker compose exec loop-db sh -c 'createdb -U "$POSTGRES_USER" import_scratch'
+   docker compose exec -T loop-db sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d import_scratch' < backups/other.dump
+   ```
+
+5. **Copy the other install's data folder** (optional: the person's extract, profile, food log and cache; the page is not
+   copied, it is built when they first sign in). `loop-server-other` is the other install's container (a stopped one
+   works); the folder lands inside this server's data volume:
+
+   ```sh
+   docker cp loop-server-other:/data ./other-data
+   docker cp ./other-data loop-server:/data/other-install
+   ```
+
+6. **Dry run**: it reads both databases, checks everything and prints the rows per table and what would be copied; it
+   writes nothing. A password with characters such as `@` or `/` must be URL-encoded in the address.
+
+   ```sh
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install --dry-run'
+   ```
+
+7. **Do it**: the same command without `--dry-run` (add `--with-providers` to move their Strava app, Garmin key and
+   Strava refresh token too). It ends with `imported … rows in … tables into andrea`.
+
+   ```sh
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install'
+   ```
+
+8. **Set their password and check**: `set-password andrea` as above, sign in as them, and compare a few numbers (the food
+   log of a day, the number of rides) with the other install. Their page says **being prepared** until its first build.
+9. **Clean up**: drop the scratch database and remove the copied folder.
+
+   ```sh
+   docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
+   docker compose exec loop-server rm -rf /data/other-install
+   ```
+
+What the tool does, and what it never does:
+
+- It imports **only the other install's first user**, into the existing person `--as`, in **one transaction**: if
+  anything fails nothing is written. Food products, recipes and log entries get new ids and keep their links; everything
+  else keeps its keys under the person's new id. Nobody else's rows, and none of the first user's here, are touched.
+- It never moves sessions, the password, machine tokens (issue new ones with `token add`) or the other server's sync
+  state. The Strava and Garmin connection moves only with `--with-providers`.
+- It refuses, and writes nothing, when the two installs are on different versions, when the source has data of a second
+  person, when the person already has data, or when a folder it would copy into is not empty. It copies files only
+  (never a symbolic link), lists what it skipped and why, and never overwrites.
+- If the files folder is mounted read-only (the default `docker-compose.yml` does that for the owner's `files/`), the
+  tool cannot create the person's files folder and stops before writing anything: leave `files/` out of the copied folder
+  and add the person's Health export and manuals afterwards.
+
 ## What each person sees
 
 - Only their own page, after signing in; the profile sheet has the sign-out button. A visitor who is not signed in
