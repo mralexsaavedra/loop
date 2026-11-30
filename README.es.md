@@ -179,7 +179,7 @@ Para actualizar: [`docs/guides/upgrading.es.md`](docs/guides/upgrading.es.md) (`
 si algo no funciona: [`docs/guides/troubleshooting.es.md`](docs/guides/troubleshooting.es.md); cómo funciona el
 servidor y su modelo de seguridad: [`docs/lan-services.md`](docs/lan-services.md) (en inglés). Una segunda
 instalación para otra persona en el mismo equipo: una segunda carpeta con su propio `HC_INSTANCE` y sus puertos en
-`.env`.
+`.env`. Varias personas en un servidor, cada una con su propio acceso, datos y página: [`docs/guides/several-people.es.md`](docs/guides/several-people.es.md).
 
 ### Coach — análisis con IA en Claude Code (un clon)
 

@@ -171,8 +171,9 @@ and the endpoint the iOS Shortcut sends your Apple Health data to. Three contain
 
 Updating: [`docs/guides/upgrading.md`](docs/guides/upgrading.md) (`docker compose pull && docker compose up -d`);
 something not working: [`docs/guides/troubleshooting.md`](docs/guides/troubleshooting.md); how the server works
-and its security model: [`docs/lan-services.md`](docs/lan-services.md). A second install for another person on the
-same host: a second folder with its own `HC_INSTANCE` and ports in `.env`.
+and its security model: [`docs/lan-services.md`](docs/lan-services.md). Several people on one server, each with their
+own login, data and page: [`docs/guides/several-people.md`](docs/guides/several-people.md). A second install for another
+person on the same host: a second folder with its own `HC_INSTANCE` and ports in `.env`.
 
 ### Coach — AI analyses in Claude Code (a clone)
 

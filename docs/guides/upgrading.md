@@ -377,7 +377,8 @@ A second install does the same in its own clone; its containers carry the `HC_IN
 The page is no longer served from disk by its own URL: loop-web's nginx asks the data service who is asking and serves each
 person only their own page (the owner's, or `users/<id>/` for another user), and a visitor without a login gets a sign-in
 page with no data in it ([how a page is served](../lan-services.md)). With no password set, a single-user install shows no
-difference. This release needs one action from you: **update `loop-web` and `loop-server` together**. The new nginx asks a
+difference: after this upgrade nothing changes until you set a first password (to add people, see
+[Several people on one server](several-people.md)). This release needs one action from you: **update `loop-web` and `loop-server` together**. The new nginx asks a
 service route that an older `loop-server` does not have (and an older nginx would keep serving the whole folder), so mixed
 versions answer `404` for the page. On a server installed from the images that is the normal update (`HC_VERSION` moves both
 images, [Update the server](#update-the-server)); on a host-mode install recreate both stacks, the page service

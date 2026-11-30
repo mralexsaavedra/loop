@@ -391,7 +391,9 @@ que cada `docker exec` de arriba nombra `loop-db-<instance>` (p. ej. `loop-db-se
 La página ya no se sirve desde el disco con su propia URL: el nginx de loop-web pregunta al servicio de datos quién
 la pide y sirve a cada persona solo su página (la del propietario, o `users/<id>/` para otro usuario), y quien no ha
 iniciado sesión recibe una página de acceso sin ningún dato ([cómo se sirve una página](../lan-services.md)). Sin
-contraseñas, una instalación de un solo usuario no nota ninguna diferencia. Esta versión te pide una acción:
+contraseñas, una instalación de un solo usuario no nota ninguna diferencia: tras esta actualización no cambia nada
+hasta que pongas una primera contraseña (para añadir personas, consulta
+[Varias personas en un servidor](several-people.es.md)). Esta versión te pide una acción:
 **actualiza `loop-web` y `loop-server` a la vez**. El nginx nuevo consulta una ruta del servicio que un `loop-server`
 anterior no tiene (y un nginx anterior seguiría sirviendo toda la carpeta), así que con versiones mezcladas la
 página responde `404`. En un servidor instalado desde las imágenes es la actualización normal (`HC_VERSION` mueve las

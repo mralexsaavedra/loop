@@ -117,8 +117,10 @@ modo host (los servicios se ejecutan desde un clon en `/path/to/loop`) es distin
 
 **Solución**
 
-- `stravaConfigured: false`: rellena `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET` y `STRAVA_REFRESH_TOKEN` en `.env`
-  y después `docker compose up -d` (modo host: `services/loop-ingest/.env`, `docker compose up -d` en esa carpeta).
+- `stravaConfigured: false`: para el primer usuario (el propietario), rellena `STRAVA_CLIENT_ID`,
+  `STRAVA_CLIENT_SECRET` y `STRAVA_REFRESH_TOKEN` en `.env` y después `docker compose up -d` (modo host:
+  `services/loop-ingest/.env`, `docker compose up -d` en esa carpeta). Esos valores son solo del primer usuario: para
+  cualquier otra persona, consulta "Strava o Garmin no está configurado para una segunda persona".
 - `strava_auth`, o `401` / `invalid_grant` al canjear el código: el código ya se usó o caducó. Vuelve a autorizar
   con `scope=read,activity:read_all,activity:write,profile:read_all` y canjea el código nuevo enseguida:
   `docker compose exec loop-server node services/loop-ingest/scripts/strava-auth.js --print`, después pon la línea
@@ -250,12 +252,69 @@ modo host (los servicios se ejecutan desde un clon en `/path/to/loop`) es distin
   - En un equipo con dirección pública: `INGEST_BIND=127.0.0.1` en `services/loop-ingest/.env` (loop-web no usa
     ese puerto) y `PLAN_WEB_BIND` en `services/loop-web/.env`, y después `docker compose up -d` en cada carpeta.
 
+## Una persona no puede iniciar sesión, o recibe "Demasiados intentos"
+
+**Comprobar**
+
+- `docker compose exec loop-server node services/loop-ingest/scripts/user.js list`: el nombre de usuario aparece y
+  su columna de contraseña dice `set`. Un usuario creado con `add` no tiene contraseña hasta que se ejecuta `set-password`.
+- La respuesta de la petición de acceso: `401` es siempre el mismo mensaje para un usuario desconocido, un usuario sin
+  contraseña y una contraseña errónea (a propósito); `429` significa demasiados intentos.
+
+**Solución**
+
+- Contraseña errónea o sin poner: `docker compose exec -it loop-server node services/loop-ingest/scripts/user.js set-password <username>`
+  (además cierra las sesiones abiertas de esa persona).
+- `429`: el límite es por dirección de cliente (30 intentos cada 15 minutos) y por nombre de usuario (8 contraseñas
+  erróneas cada 15 minutos). Espera hasta 15 minutos; reiniciar `loop-server` también reinicia los contadores. Detrás
+  de un túnel todos comparten el mismo presupuesto de dirección
+  ([`docs/lan-services.md` → The page and its data routes](../lan-services.md#the-page-and-its-data-routes), en inglés).
+- Nadie puede iniciar sesión tras restaurar una copia de seguridad antigua: una base de datos sin ninguna contraseña
+  arranca otra vez en modo abierto; pon una contraseña ([varias personas](several-people.es.md)).
+
+## La página dice "being prepared", o responde 503
+
+**Comprobar**
+
+- "Tu página se está preparando": la página de una persona todavía no está construida (un usuario nuevo, o la primera
+  visita). Se recarga sola cada 10 segundos.
+- `503` en la página: el servicio de datos está caído o no llega a la base de datos. Una instalación que exige iniciar
+  sesión nunca sirve una página sin preguntar al servicio quién la pide, a propósito. `docker compose ps`, y después
+  `docker compose logs loop-server`.
+
+**Solución**
+
+- "Preparando" durante más de unos minutos: `docker compose logs loop-server` por si hay un error de construcción
+  (consulta "El botón Sincronizar no hace nada" más arriba); la primera construcción se solicita cuando la persona
+  abre la página, como mucho una vez por minuto.
+- `503`: reinicia lo que esté caído (`docker compose up -d`) y lee el porqué en los registros. Una instalación de un
+  solo usuario que nunca puso contraseña sigue sirviendo la página del propietario mientras el servicio se reinicia
+  (modo abierto); en cuanto hay alguna contraseña, el `503` es lo esperado hasta que el servicio vuelva.
+
+## Strava o Garmin no está configurado para una segunda persona
+
+**Comprobar**
+
+- `STRAVA_*` y `GARMIN_API_KEY` del `.env` son solo del primer usuario: ninguna otra persona los usa nunca, así que
+  no tiene Strava ni Garmin hasta que el operador los conecta; las rutas responden `409` ("not configured") y su estado
+  lo muestra como no configurado.
+
+**Solución**
+
+- Conecta a esa persona con su propia app de la API de Strava y su clave de Garmin:
+  `docker compose exec -it loop-server node services/loop-ingest/scripts/user.js strava <username> --client-id <id>`
+  y `docker compose exec -it loop-server node services/loop-ingest/scripts/user.js garmin <username>`
+  ([varias personas](several-people.es.md#conectar-su-strava-y-su-garmin)).
+- Un código rechazado por Strava: es de un solo uso y caduca pronto; ejecuta el comando otra vez con uno nuevo. La app
+  de Strava debe tener `localhost` como dominio de retorno de la autorización.
+
 ## ¿Sigues atascado?
 
 - [Referencia del servidor LOOP](../lan-services.md) (en inglés): las imágenes, el protocolo de sincronización, los
   códigos de error y la seguridad.
 - [Atajo de iOS](../ios-shortcut.es.md): cada clave de los datos enviados, Problemas frecuentes, Solución de
   problemas y Comprobación.
+- [Varias personas en un servidor](several-people.es.md): usuarios, contraseñas, tokens de máquina, Strava y Garmin por persona.
 - [README de loop-ingest](../../services/loop-ingest/README.md) (en inglés): endpoints, Strava, configuración.
 - [README de loop-web](../../services/loop-web/README.md) (en inglés): modo host: pasos de instalación, prueba
   rápida, segunda instalación.
