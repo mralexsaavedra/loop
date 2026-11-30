@@ -4,6 +4,13 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.10.2] - 2026-11-30
+
+- **A sign-in screen that looks like the rest of LOOP.** Full screen on the app's own background, the LOOP mark over a
+  centred form, larger fields, the same white button as "Save" everywhere else, the error message right above it, and a
+  line saying who creates accounts and resets passwords. The same screen opens when a session ends while the page is
+  open.
+
 ## [1.10.1] - 2026-11-30
 
 - **The coach can log food again on an install with a sign-in.** Once a password exists, the food log and journal
