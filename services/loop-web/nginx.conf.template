@@ -19,6 +19,34 @@ map $host $hc_host_ok {
     include /etc/nginx/conf.d/hc-extra-hosts.map;
 }
 
+# The scheme the browser used, for ingest's session cookie (its Secure flag). Behind a TLS-terminating tunnel nginx
+# itself sees plain http, so a tunnel's own X-Forwarded-Proto: https is kept; anything else is the scheme nginx saw.
+# A client reaching this port directly can claim https too; that only adds Secure to that client's own cookie.
+map $http_x_forwarded_proto $hc_forwarded_proto {
+    default $scheme;
+    https   https;
+}
+
+# The files the service chose for a request (X-Accel-Redirect to /_open/<file> or /_user/<file>, see the internal locations
+# below): $hc_scope and $hc_file are captured by those locations. The open-mode set (no user has a password) keeps the cache
+# headers every install had before logins (the page and the manuals `no-cache`, status.json `no-cache, no-store`, no Vary);
+# anything a signed-in person or the sign-in page is served with is `private, no-store` + `Vary: Cookie`, so no shared cache
+# and no browser cache can show one person's page to the next one who signs in (docs/lan-services.md -> How a page is served).
+map "$hc_scope:$hc_file" $hc_cache {
+    default "private, no-store";
+    "open:status.json" "no-cache, no-store";
+    "~^open:" "no-cache";
+}
+map $hc_scope $hc_vary {
+    default "Cookie";
+    open "";
+}
+# The fallback while the service is down (@hc_open_fallback): the path the browser asked for, as an open-mode file.
+map $hc_site_path $hc_fallback_uri {
+    default /_open$hc_site_path;
+    / /_open/index.html;
+}
+
 # Rate limits for the proxied ingest routes ONLY (never the page or status.json), per client address: the
 # page polls /api/sync/status after a Sync and loads a few food / journal calls at once; the Shortcut uploads
 # a handful of payloads in a row. Generous on purpose: they stop a runaway client or a flood, never a person.
@@ -26,6 +54,10 @@ map $host $hc_host_ok {
 # so it is one shared budget, still far above one user's use. scripts/loop-web-config.test.mjs pins it.
 limit_req_zone $binary_remote_addr zone=hc_api:1m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=hc_ingest:1m rate=60r/m;
+# The page, status.json and the manuals ask the service who they are for (one session lookup each): a separate, much higher
+# budget than /api/*, so a page load and the freshness polling never compete with the food log, and a flood still cannot
+# turn into a flood of database lookups.
+limit_req_zone $binary_remote_addr zone=hc_site:1m rate=30r/s;
 
 # The data service, reached over the ingest stack's Docker network (loop-net, docker-compose.yml) by its
 # service name, never through a port published on the host: so INGEST_BIND=127.0.0.1 on the ingest side never
@@ -41,7 +73,6 @@ upstream loop-ingest {
 server {
     listen 80;
     root /usr/share/nginx/html;
-    index index.html;
     charset utf-8;
 
     if ($hc_host_ok = 0) { return 421; }
@@ -95,10 +126,89 @@ server {
         return 200 "ok\n";
     }
 
-    # Written by refresh.sh after every publish; the page polls it after a Sync.
+    # ---- The page, status.json and the device manuals: the SERVICE decides who gets which file ----------------------
+    # Nothing personal is served straight from disk any more. /, /index.html, /status.json and /manuales/<file>.pdf (the ONLY
+    # paths of the site folder a browser can ask for) are proxied to the data service's GET /site (the internal block
+    # for /_hc/site below) with the browser's cookie and the path asked for; the service identifies the session and answers with an
+    # X-Accel-Redirect that nginx follows into one of the two internal locations further down:
+    #   /_open/<file>  open mode (no user has a password): the owner's file for everybody, as before logins existed
+    #   /_user/<file>  a session: the owner's file (user 1) or users/<id>/<file> (another user), or the data-free sign-in page
+    #                  (signin.html) for a visitor without a session; status.json and the manuals answer 401 to that visitor
+    # The file the service names never comes from the client: it is the service's own allowlist (src/site-routes.js), and the
+    # internal locations repeat a strict file-name pattern. Everything else (/users/..., /signin.html, a temp file, any other
+    # name) is the 404 of the catch-all block at the end: another user's tree is not reachable by URL, session or not.
+    # `set` + `rewrite ... last` keep ONE proxy block for all four path shapes (its gzip off, limits, timeouts and headers).
+    location = / {
+        set $hc_site_path $uri;
+        rewrite ^ /_hc/site last;
+    }
+
+    location = /index.html {
+        set $hc_site_path $uri;
+        rewrite ^ /_hc/site last;
+    }
+
     location = /status.json {
-        default_type application/json;
-        add_header Cache-Control "no-cache, no-store";
+        set $hc_site_path $uri;
+        rewrite ^ /_hc/site last;
+    }
+
+    # Device manuals (profile.json devices[].manual), copied from data/gear/ by refresh.sh (scripts/publish-manuals.mjs) into
+    # ./site/manuales/ of each user's site folder. Only a bare file name with the publisher's own pattern (lib/profile/profile.mjs
+    # MANUAL_FILE_RE) is routed; no listing, nothing else under /manuales/. Behind an SSO tunnel this stays behind SSO.
+    location ~ "^/manuales/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf$" {
+        set $hc_site_path $uri;
+        rewrite ^ /_hc/site last;
+    }
+
+    location /manuales/ {
+        return 404;
+    }
+
+    # Reached only by the rewrites above (internal: a direct request is a 404). Cookies pass through untouched (nginx's default),
+    # the browser's Authorization is dropped (it is no identity here), the service sees the Host it allows and the constant
+    # X-HC-Site header, and the body is never forwarded. The response is the service's redirect header, or its small refusal
+    # (401, 404, 202 "being prepared", 503) which goes to the browser as it is.
+    #
+    # The service is DOWN (502 / 504) or says it cannot decide (503): @hc_open_fallback. proxy_intercept_errors on makes error_page
+    # see the service's own 503; the other statuses it answers (401, 404, 202) are not listed, so they pass through.
+    location = /_hc/site {
+        internal;
+        gzip off;
+        limit_req zone=hc_site burst=100 nodelay;
+        limit_except GET { deny all; }
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host loop-ingest;
+        proxy_set_header X-HC-Site 1;
+        proxy_set_header X-HC-Site-Path $hc_site_path;
+        proxy_set_header Authorization "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_intercept_errors on;
+        error_page 502 503 504 = @hc_open_fallback;
+        proxy_pass http://loop-ingest/site;
+    }
+
+    # FAIL CLOSED. With the service down nginx cannot tell who is asking, so it serves the owner's static files only while the
+    # marker file <site>/.hc-open-mode exists: the service keeps it exactly while no user has a password (open mode, the single-user
+    # install), removes it the moment one does (and at start-up when it finds a stale one), and a login-required install never
+    # has it. No marker: 503 and nothing else. (A service that is down at the instant a password is first set can leave the
+    # marker for a moment: docs/lan-services.md -> When the service is down.)
+    location @hc_open_fallback {
+        if (!-f $document_root/.hc-open-mode) { return 503; }
+        rewrite ^ $hc_fallback_uri last;
+    }
+
+    # The internal locations the service's redirect lands in: static files from the site folder, by a strict name pattern (the
+    # page, status.json, the sign-in page, a manual; the owner's at the root or another user's under users/<id>/). They set the
+    # headers every served file gets: nginx drops ALL inherited add_header lines in a block that sets its own, so each repeats
+    # the seven security headers (scripts/loop-web-config.test.mjs checks it); Cache-Control and Vary come from the maps above.
+    location ~ "^/_(?<hc_scope>open|user)/(?<hc_file>(?:users/[0-9]+/)?(?:index\.html|status\.json|signin\.html))$" {
+        internal;
+        alias /usr/share/nginx/html/$hc_file;
+        add_header Cache-Control $hc_cache;
+        add_header Vary $hc_vary;
         add_header Cross-Origin-Opener-Policy same-origin always;
         add_header Cross-Origin-Resource-Policy same-origin always;
         add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
@@ -106,6 +216,27 @@ server {
         add_header X-Frame-Options DENY always;
         add_header Referrer-Policy no-referrer always;
         add_header Content-Security-Policy "frame-ancestors 'none'" always;
+    }
+
+    location ~ "^/_(?<hc_scope>open|user)/(?<hc_file>(?:users/[0-9]+/)?manuales/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf)$" {
+        internal;
+        alias /usr/share/nginx/html/$hc_file;
+        autoindex off;
+        types { }
+        default_type application/pdf;
+        add_header Cache-Control $hc_cache always;
+        add_header Vary $hc_vary always;
+        add_header Cross-Origin-Opener-Policy same-origin always;
+        add_header Cross-Origin-Resource-Policy same-origin always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        # Not `sandbox`: a CSP-sandboxed document may not load plugins, and browsers' built-in PDF
+        # viewers run as one (Chromium shows a blocked page). This keeps a crafted PDF from running
+        # anything but the same-origin PDF viewer embed.
+        add_header Content-Security-Policy "default-src 'none'; object-src 'self'; frame-ancestors 'none'" always;
+        add_header Content-Disposition inline always;
     }
 
     # Ingest routes reachable from here, all unauthenticated by design (the
@@ -122,6 +253,12 @@ server {
     #     talks to it directly can: LAN only, never publish this server.
     #   - the behaviour journal, /api/journal/* -> ingest /journal/* (day,
     #     summary, settings), the same layers with its own X-HC-Journal header.
+    #   - LOOP's own login, /api/auth/* -> ingest /auth/* (login, logout,
+    #     session), the same layers with its own X-HC-Auth header; ingest sets
+    #     the session cookie (HttpOnly, SameSite=Lax) and rate limits attempts
+    #     per client address (X-HC-Client-Address, set below) and per username. Cookies and Set-Cookie pass
+    #     through this proxy untouched (nginx's default), so /api/food/,
+    #     /api/journal/ and /api/sync* carry the session too.
     # Plus ONE bearer-protected route, for the iOS Shortcut when this server is
     # the public entry (an SSO tunnel that bypasses exactly /ingest/* and
     # /api/sync): POST /ingest/health-auto-export, exact match. ingest checks
@@ -180,6 +317,26 @@ server {
         proxy_pass http://loop-ingest/journal/;
     }
 
+    location /api/auth/ {
+        gzip off;
+        limit_req zone=hc_api burst=60 nodelay;
+        limit_except GET POST { deny all; }
+        client_max_body_size 16k;
+        proxy_set_header X-HC-Auth $http_x_hc_auth;
+        # the hop's Host: a name the ingest Host check accepts (the browser's Origin is passed on)
+        proxy_set_header Host loop-ingest;
+        # the Host the browser asked for (port included): ingest refuses a write whose Origin is not exactly it
+        proxy_set_header X-Forwarded-Host $http_host;
+        # https when the browser used it: ingest adds Secure to the session cookie
+        proxy_set_header X-Forwarded-Proto $hc_forwarded_proto;
+        # the address nginx saw the browser at, for the login's per-address budget: set here on every request, so a
+        # value the browser sends is replaced (behind a tunnel it is the tunnel's address: one shared budget)
+        proxy_set_header X-HC-Client-Address $remote_addr;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 15s;
+        proxy_pass http://loop-ingest/auth/;
+    }
+
     location = /ingest/health-auto-export {
         gzip off;
         limit_req zone=hc_ingest burst=20 nodelay;
@@ -204,32 +361,9 @@ server {
         return 404;
     }
 
-    # Device manuals (profile.json devices[].manual), copied from data/gear/ by refresh.sh
-    # (scripts/publish-manuals.mjs) into ./site/manuales/. Only a bare file name with the publisher's
-    # own pattern (lib/profile/profile.mjs MANUAL_FILE_RE) is served, always as an inline PDF that the
-    # browser must not sniff into anything else; no listing, nothing else under /manuales/. Static
-    # files: the Host and raw-path guards above apply; behind an SSO tunnel this stays behind SSO.
-    location ~ "^/manuales/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf$" {
-        limit_except GET { deny all; }
-        autoindex off;
-        types { }
-        default_type application/pdf;
-        add_header Cross-Origin-Opener-Policy same-origin always;
-        add_header Cross-Origin-Resource-Policy same-origin always;
-        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
-        add_header X-Content-Type-Options nosniff always;
-        add_header X-Frame-Options DENY always;
-        add_header Referrer-Policy no-referrer always;
-        # Not `sandbox`: a CSP-sandboxed document may not load plugins, and browsers' built-in PDF
-        # viewers run as one (Chromium shows a blocked page). This keeps a crafted PDF from running
-        # anything but the same-origin PDF viewer embed.
-        add_header Content-Security-Policy "default-src 'none'; object-src 'self'; frame-ancestors 'none'" always;
-        add_header Content-Disposition inline always;
-        add_header Cache-Control "no-cache" always;
-        try_files $uri =404;
-    }
-
-    location /manuales/ {
+    # Everything else: a 404. The site folder is no longer served as a tree, so /users/..., /signin.html, the marker, a half-written
+    # temp file and any other name are unreachable by URL (the files above are the only ones, and only through the service).
+    location / {
         return 404;
     }
 }

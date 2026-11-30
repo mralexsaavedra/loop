@@ -499,3 +499,49 @@ test('only util.ts writes window.HCViews: every other client script registers th
     .filter(({ code }) => /\bHCViews\s*(\[[^\]]*\]|\.[\w$]+)?\s*=(?!=)|\bvar\s+\w+\s*=\s*window\.HCViews\b/.test(code)).map(({ f }) => f);
   assert.deepEqual(writers, []);
 });
+
+/* HC.onUnauthenticated: the sign-in sheet's trigger (client/signin.ts). A 401 `unauthenticated` from any /api/*
+ * call (the session ended) is reported once per answer; nothing else is. */
+test('fetchTimeout / jsonApi: a 401 unauthenticated from an /api/ call notifies the listeners (and still rejects as before)', async () => {
+  let calls = 0;
+  const HC = apiCtx({ fetch: () => Promise.resolve(res(401, { error: 'unauthenticated' })) });
+  HC.onUnauthenticated(() => { calls++; });
+  await assert.rejects(HC.jsonApi('/api/food', 'X-HC-Food', 1000)('GET', '/log'), (/** @type {ApiError} */ e) => e.code === 'unauthenticated' && e.status === 401);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(calls, 1);
+  const r = await HC.fetchTimeout('/api/sync/status', {}, 1000);
+  assert.equal(r.status, 401, 'the caller still gets the answer');
+  await new Promise((r2) => setTimeout(r2, 5));
+  assert.equal(calls, 2);
+});
+
+test('fetchTimeout: nothing but an /api/ 401 unauthenticated notifies (open mode and every other answer are untouched)', async () => {
+  let calls = 0;
+  /** @param {string} url @param {number} status @param {unknown} [body] */
+  const run = async (url, status, body) => {
+    // a real Response can be cloned: the answer is peeked at on the clone, the caller reads the original
+    const answer = { ...res(status, body), clone: () => res(status, body) };
+    const HC = apiCtx({ fetch: () => Promise.resolve(answer) });
+    HC.onUnauthenticated(() => { calls++; });
+    await HC.fetchTimeout(url, {}, 1000);
+    await new Promise((r) => setTimeout(r, 5));
+  };
+  await run('/api/food/log', 200, { ok: true });
+  await run('/api/food/log', 500, { error: 'generic' });
+  await run('/api/food/log', 401, { error: 'something_else' });
+  await run('/api/auth/login', 401, { error: 'invalid_credentials' });
+  await run('/api/auth/session', 401, { error: 'unauthenticated' });
+  await run('/status.json', 401, { error: 'unauthenticated' });
+  await run('/manuales/x.pdf', 401, undefined);
+  assert.equal(calls, 0);
+});
+
+test('onUnauthenticated: a throwing listener never breaks the others or the request', async () => {
+  let calls = 0;
+  const HC = apiCtx({ fetch: () => Promise.resolve(res(401, { error: 'unauthenticated' })) });
+  HC.onUnauthenticated(() => { throw new Error('boom'); });
+  HC.onUnauthenticated(() => { calls++; });
+  await HC.fetchTimeout('/api/journal/x', {}, 1000);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(calls, 1);
+});

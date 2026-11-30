@@ -166,6 +166,33 @@ mode: pull `main`, `npm ci`, `npm run migrate:data-root` when the dry run finds 
 Sync), rebuild the data service (it applies new database migrations on start), restart the page service, refresh,
 verify. A second install is updated the same way in its own folder or clone.
 
+## Adding another person to an existing install
+
+Several people can share ONE server, each with their own login, data, page, machine tokens, Strava and Garmin:
+`docs/guides/several-people.md`, step by step. Every command runs on the server, in its folder, as
+`docker compose exec loop-server node services/loop-ingest/scripts/user.js ...` (the `-it` form when it asks for a
+secret). Ask the person's username first (lowercase letters, digits, dot, underscore, dash). Never ask for or print a
+password, a client secret, a Strava code, a Garmin key or a token in chat: the user types them at the prompts.
+
+1. **State** (read-only): `... user.js list` shows who exists and whether each has a password. No password anywhere =
+   open mode: the first `set-password` ends it and everybody must then sign in. Warn the user, and set the
+   existing owner's password (username `owner`) first when none is set, with the server running.
+2. **Create**: `... user.js add <username>`, then (`docker compose exec -it ...`) `... user.js set-password <username>`
+   (the user types it twice). Check with `list`.
+3. **Machine token** (Shortcut, coach clone): `... user.js token add <username> [label]` prints it once, on stdout; the
+   user stores it. The Shortcut sends it as `Authorization: Bearer <token>`; the coach clone runs
+   `npm run connect -- http://<server-ip>:<INGEST_PORT>` and pastes it. `token list <username>` / `token revoke <id>`.
+4. **Strava / Garmin** (optional): the person needs their OWN Strava API app (callback domain `localhost`).
+   `... user.js strava <username> --client-id <id>` (it prints the authorize URL; the user types the client secret and
+   the code at the prompts), `... user.js garmin <username> [--expires YYYY-MM-DD]`; `--remove` undoes either. The
+   `.env` Strava / Garmin values are the first user's only.
+5. **Verify**: the person signs in at `http://<server-ip>:<PLAN_WEB_PORT>` (a new page says "being prepared" until its
+   first build); `docker compose exec loop-server ls -a /site` does not list `.hc-open-mode` after the first password;
+   `curl -s -o /dev/null -w '%{http_code}\n' http://<server-ip>:<PLAN_WEB_PORT>/users/2/index.html` prints `404`.
+6. **Not available**: self sign-up, an in-page "connect Strava" button, and deleting a user (the tool has no such
+   command). A host-mode install does not support several people. Problems:
+   `docs/guides/troubleshooting.md` (sign-in `429`, "being prepared", `503`, Strava / Garmin "not configured").
+
 ## A second install (another person, same host)
 
 `docs/lan-services.md` → A second install: a second folder with its own `.env`, its own name (`HC_INSTANCE`) and

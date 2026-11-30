@@ -36,7 +36,7 @@ function fakePool () {
 
 /** @param {{ now?: () => number, runStrava?: () => Promise<unknown>, writeTrigger?: (seq: number) => Promise<void> }} [options] */
 async function setup ({ now = () => Date.parse('2030-01-02T10:00:00Z'), runStrava = async () => ({ count: 1 }), writeTrigger } = {}) {
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: true, now, log: () => {} })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: true, now, log: () => {} })
   await status.load()
   /** @type {number[]} */
   const written = []

@@ -9,8 +9,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  refresh, imageVersion, readPublished, pageIsSane, tryLock, acquireLock, runNode, main, ERROR_CODES, secondsEnv, realSteps, DEFAULTS,
+  refresh, imageVersion, readPublished, pageIsSane, tryLock, acquireLock, runNode, main, ERROR_CODES, secondsEnv, realSteps, DEFAULTS, defaultLockFile,
+  publishSignin,
 } from './refresh.mjs';
+import { userRoots, userBuildDir } from '../lib/user-paths.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'refresh.mjs');
 const GOOD = '<!doctype html><html><body>fresh</body></html>\n';
@@ -30,8 +32,8 @@ function setup() {
 
 /** Stub steps: `page` is what generate writes (null = nothing), each step's result is configurable, calls are logged.
  * @param {{ buildDir: string }} env
- * @param {{ importOk?: boolean, sync?: boolean, generate?: boolean, manuals?: boolean, page?: string | null, onManuals?: () => void, onImport?: () => Promise<void> }} [opts] */
-function stubSteps(env, { importOk = true, sync = true, generate = true, manuals = true, page = GOOD, onManuals = () => {}, onImport = async () => {} } = {}) {
+ * @param {{ importOk?: boolean, sync?: boolean, generate?: boolean, manuals?: boolean, page?: string | null, signin?: string | null, onManuals?: () => void, onImport?: () => Promise<void> }} [opts] */
+function stubSteps(env, { importOk = true, sync = true, generate = true, manuals = true, page = GOOD, signin = null, onManuals = () => {}, onImport = async () => {} } = {}) {
   /** @type {string[]} */
   const calls = [];
   return {
@@ -42,6 +44,8 @@ function stubSteps(env, { importOk = true, sync = true, generate = true, manuals
       generate: async () => {
         calls.push('generate');
         if (page != null) { fs.mkdirSync(env.buildDir, { recursive: true }); fs.writeFileSync(path.join(env.buildDir, 'index.html'), page); }
+        // the page build's second output (web/pages/signin.astro): <build>/signin/index.html
+        if (signin != null) { fs.mkdirSync(path.join(env.buildDir, 'signin'), { recursive: true }); fs.writeFileSync(path.join(env.buildDir, 'signin', 'index.html'), signin); }
         return generate;
       },
       manuals: async () => { calls.push('manuals'); onManuals(); return manuals; },
@@ -314,4 +318,144 @@ test('realSteps: the import step runs scripts/import-health.mjs (no import folde
     assert.equal(await /** @type {() => Promise<boolean>} */ (steps.import)(), true);
     assert.equal(fs.existsSync(data), false);
   } finally { env.cleanup(); }
+});
+
+// ---- per user (lib/user-paths.mjs): the same script, pointed at a user's own folders by its environment ----
+
+test('per user: a pass with user 2\'s environment publishes only into users/2 of the site, under its own lock, and never touches the owner\'s page, status or lock', async () => {
+  const env = setup();
+  try {
+    const base = { dataDir: path.join(env.root, 'data'), filesDir: null, siteDir: env.siteDir };
+    const one = userRoots(base, 1);
+    const two = userRoots(base, 2);
+    // a distinct lock per site dir: two users never wait on each other's lock (the builder serialises them), and one user's own passes still exclude each other
+    assert.notEqual(defaultLockFile(one.siteDir), defaultLockFile(two.siteDir));
+    assert.equal(defaultLockFile(two.siteDir), defaultLockFile(userRoots(base, 2).siteDir));
+    // the owner publishes first
+    const ownerEnv = { siteDir: one.siteDir, buildDir: env.buildDir };
+    assert.deepEqual(await refresh({ seq: 42, siteDir: one.siteDir, buildDir: env.buildDir, lockFile: defaultLockFile(one.siteDir), steps: stubSteps(ownerEnv, { page: '<html>owner</html>\n' }).steps, version: '1', now: () => AT, log: () => {} }), { ok: true, processedSeq: 42 });
+    // user 2's CLI run: HC_SITE_DIR, HC_DATA_DIR, HC_FILES_DIR and HC_BUILD_DIR as the server gives that child
+    let got = /** @type {StepsOpts | null} */ (null);
+    const cliEnv = { HC_SITE_DIR: two.siteDir, HC_DATA_DIR: two.dataDir, HC_FILES_DIR: String(two.filesDir), HC_BUILD_DIR: userBuildDir(env.buildDir, 2), HC_VERSION: '3.0.0' };
+    const stepsFor = (/** @type {StepsOpts} */ o) => { got = o; return stubSteps({ buildDir: o.buildDir }, { page: '<html>andrea</html>\n' }).steps; };
+    assert.equal(await main({ seq: '8', 'wait-lock': true }, { env: cliEnv, stepsFor }), 0);
+    const g = /** @type {StepsOpts} */ (got);
+    assert.equal(g.siteDir, two.siteDir);
+    assert.equal(g.buildDir, userBuildDir(env.buildDir, 2));
+    assert.deepEqual([g.env?.HC_DATA_DIR, g.env?.HC_FILES_DIR], [two.dataDir, String(two.filesDir)], 'the steps (import, syncs, build, manuals) read the user\'s own folders from this environment');
+    assert.equal(fs.readFileSync(path.join(two.siteDir, 'index.html'), 'utf8'), '<html>andrea</html>\n');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(two.siteDir, 'status.json'), 'utf8')).processedSeq, 8);
+    // the owner's page and status are exactly as they were
+    assert.equal(fs.readFileSync(path.join(one.siteDir, 'index.html'), 'utf8'), '<html>owner</html>\n');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(one.siteDir, 'status.json'), 'utf8')).processedSeq, 42);
+    // user 2's failing pass keeps THEIR last good page and writes the error into THEIR status.json only
+    assert.equal(await main({ seq: '9' }, { env: cliEnv, stepsFor: (o) => stubSteps({ buildDir: o.buildDir }, { generate: false }).steps, error: () => {} }), 1);
+    const failed = JSON.parse(fs.readFileSync(path.join(two.siteDir, 'status.json'), 'utf8'));
+    assert.deepEqual([failed.error, failed.errorSeq, failed.processedSeq], ['build', 9, 8]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(one.siteDir, 'status.json'), 'utf8')).error, undefined);
+  } finally { env.cleanup(); }
+});
+
+test('an OWNER pass (page, status.json and the manuals mirror, the real manuals step) after another user\'s page exists leaves users/<id>/ of the site dir untouched', async () => {
+  const env = setup();
+  try {
+    const base = { dataDir: path.join(env.root, 'data'), filesDir: null, siteDir: env.siteDir };
+    const two = userRoots(base, 2);
+    // user 2 published earlier: page, status and their own manuals folder, inside the owner's site dir
+    fs.mkdirSync(path.join(two.siteDir, 'manuales'), { recursive: true });
+    fs.writeFileSync(path.join(two.siteDir, 'index.html'), '<html>andrea</html>\n');
+    fs.writeFileSync(path.join(two.siteDir, 'status.json'), JSON.stringify({ publishedAt: '2026-10-16T09:00:00Z', commit: '1', processedSeq: 8 }));
+    fs.writeFileSync(path.join(two.siteDir, 'manuales', 'guide.pdf'), 'andrea manual');
+    const snapshot = () => fs.readdirSync(two.siteDir, { recursive: true, withFileTypes: true })
+      .filter((d) => d.isFile()).map((d) => { const f = path.join(d.parentPath, d.name); return [path.relative(two.siteDir, f), fs.readFileSync(f, 'utf8'), fs.statSync(f).mtimeMs]; }).sort();
+    const before = snapshot();
+    assert.equal(before.length, 3);
+    // the owner's data: a profile naming one manual, the manual itself, and a stale file in the owner's published manuales
+    fs.mkdirSync(path.join(base.dataDir, 'cache'), { recursive: true });
+    fs.writeFileSync(path.join(base.dataDir, 'cache', 'profile.json'), JSON.stringify({ devices: [{ name: 'Edge', manual: 'edge.pdf' }] }));
+    fs.mkdirSync(path.join(base.dataDir, 'files', 'manuals'), { recursive: true });
+    fs.writeFileSync(path.join(base.dataDir, 'files', 'manuals', 'edge.pdf'), '%PDF-1.4 owner manual');
+    fs.mkdirSync(path.join(env.siteDir, 'manuales'), { recursive: true });
+    fs.writeFileSync(path.join(env.siteDir, 'manuales', 'stale.pdf'), 'stale');
+    /** @type {NodeJS.ProcessEnv} */
+    const e = { ...process.env, HC_DATA_DIR: base.dataDir };
+    delete e.HC_FILES_DIR;
+    const real = realSteps({ buildDir: env.buildDir, siteDir: env.siteDir, stepTimeoutMs: 5000, manualsTimeoutMs: 20_000, env: e });
+    const { steps } = stubSteps(env, { page: '<html>owner</html>\n' });
+    const r = await run(env, { ...steps, manuals: real.manuals }, { seq: 43 });
+    assert.deepEqual(r, { ok: true, processedSeq: 43 });
+    // the owner's own publish happened (page, status, manuals mirror with its stale file removed)
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'index.html'), 'utf8'), '<html>owner</html>\n');
+    assert.equal(status(env).processedSeq, 43);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'manuales', 'edge.pdf'), 'utf8'), '%PDF-1.4 owner manual');
+    assert.equal(fs.existsSync(path.join(env.siteDir, 'manuales', 'stale.pdf')), false);
+    assert.ok(fs.existsSync(path.join(env.siteDir, 'users')), 'users/ still there');
+    // and user 2's tree is byte- and mtime-identical
+    assert.deepEqual(snapshot(), before);
+  } finally { env.cleanup(); }
+});
+
+// ---- the sign-in page (T4b): the page build's second output, published as <site>/signin.html in every pass ----
+const SIGNIN = '<!doctype html><html><body>sign in</body></html>\n';
+
+test('every pass publishes the sign-in page next to the page as signin.html (atomically, no temp file left) and does not change status.json', async () => {
+  const env = setup();
+  try {
+    const { steps } = stubSteps(env, { signin: SIGNIN });
+    const r = await run(env, steps, { seq: 7 });
+    assert.deepEqual(r, { ok: true, processedSeq: 7 });
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'index.html'), 'utf8'), GOOD);
+    assert.deepEqual(status(env), { publishedAt: '2026-10-16T10:00:00Z', commit: '1.2.3', processedSeq: 7 });
+    assert.deepEqual(fs.readdirSync(env.siteDir).sort(), ['index.html', 'signin.html', 'status.json']);
+    // a second pass replaces it
+    await run(env, stubSteps(env, { signin: SIGNIN.replace('sign in', 'sign in again') }).steps, { seq: 8 });
+    assert.match(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), /sign in again/);
+  } finally { env.cleanup(); }
+});
+
+test('a missing or broken sign-in page never fails the pass and never replaces the last good one', async () => {
+  const env = setup();
+  try {
+    await run(env, stubSteps(env, { signin: SIGNIN }).steps, { seq: 1 });
+    /** @type {string[]} */
+    const logs = []
+    for (const signin of [null, '', '<html>half']) {
+      const r = await run(env, stubSteps(env, { signin }).steps, { seq: 2, log: (m) => logs.push(m) });
+      assert.equal(r.ok, true, JSON.stringify(signin));
+      assert.equal(status(env).error, undefined);
+      assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN, 'the last good sign-in page stays');
+    }
+    assert.ok(logs.some((m) => /sign-in page/.test(m)), 'said in the log');
+  } finally { env.cleanup(); }
+});
+
+test('a failed pass (build error) leaves the sign-in page and the page as they were', async () => {
+  const env = setup();
+  try {
+    await run(env, stubSteps(env, { signin: SIGNIN }).steps, { seq: 1 });
+    const r = await run(env, stubSteps(env, { generate: false, signin: '<html>new' }).steps, { seq: 2 });
+    assert.equal(r.ok, false);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN);
+  } finally { env.cleanup(); }
+});
+
+test('publishSignin: a copy that cannot be put in place leaves no temp file in the site folder and keeps what was there', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-signin-'));
+  try {
+    const buildDir = path.join(dir, 'build');
+    const siteDir = path.join(dir, 'site');
+    fs.mkdirSync(path.join(buildDir, 'signin'), { recursive: true });
+    fs.writeFileSync(path.join(buildDir, 'signin', 'index.html'), '<html>sign in</html>');
+    // the destination is a folder: the rename onto it fails after the copy succeeded
+    fs.mkdirSync(path.join(siteDir, 'signin.html', 'kept'), { recursive: true });
+    /** @type {string[]} */
+    const lines = [];
+    assert.equal(publishSignin(buildDir, siteDir, (m) => lines.push(m)), false);
+    assert.deepEqual(fs.readdirSync(siteDir), ['signin.html']);
+    assert.equal(fs.existsSync(path.join(siteDir, 'signin.html', 'kept')), true);
+    assert.match(lines.join('\n'), /keeping the previous one/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

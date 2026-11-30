@@ -26,6 +26,7 @@ export type PageGlobals = {
   TRAINING: Record<string, import('../../../lib/training/program.mjs').ProgramSession>;
   I18N_SCORE: Copy<typeof import('../i18n/score-templates.mjs')>;
   I18N_SYNC: Copy<typeof import('../i18n/sync-templates.mjs')>;
+  I18N_SIGNIN: Copy<typeof import('../i18n/signin-templates.mjs')>;
   HC_BAND: ClientOf<typeof import('../../../lib/score/recovery.mjs')['CLIENT']>;
   DASH: ReturnType<typeof import('../bakes.mjs').computeBakes>['dash'];
   I18N_DASH: Copy<typeof import('../i18n/dash-templates.mjs')>;
@@ -104,6 +105,7 @@ declare global {
     HCProfile?: unknown;
     HCProgress?: any;
     HCSettings?: any;
+    HCAuth?: { state: () => { status: 'unknown' | 'open' | 'signedin' | 'signedout'; username: string | null }; check: () => Promise<unknown>; signOut: () => Promise<void>; onChange: (fn: (s: { status: string; username: string | null }) => void) => void };
     HCActivity?: unknown;
     HCDash?: unknown;
     HCDay?: any;

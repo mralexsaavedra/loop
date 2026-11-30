@@ -7,6 +7,7 @@ import { createJournalRoutes } from '../src/journal.js'
 import { createDocumentRoutes } from '../src/documents.js'
 import { createFilesExportRoutes } from '../src/files-export.js'
 import { createBearerCheck } from '../src/auth.js'
+import { openIdentify } from './auth-helper.js'
 
 const TOKEN = 'x'.repeat(40)
 
@@ -35,8 +36,9 @@ function setup ({ stravaSync = null, foodRoutes, journalRoutes, documentRoutes, 
     maxBodyBytes: 64,
     pool: /** @type {import('../src/db.js').Queryable} */ ({}), // never queried: ping and insertRawPayload are stubbed
     ping: async () => { calls.push('ping') },
-    insertRawPayload: async (_pool, row) => { calls.push(['insert', row.source, row.byteSize]); return { id: 7, received_at: '2030-01-01T00:00:00Z' } },
+    insertRawPayload: async (_pool, userId, row) => { calls.push(['insert', userId, row.source, row.byteSize]); return { id: 7, received_at: '2030-01-01T00:00:00Z' } },
     syncStatus: { health: () => ({ degraded: false }) },
+    identify: openIdentify,
     stravaEnabled: stravaSync !== null,
     stravaSync,
     foodRoutes: foodRoutes ?? {
@@ -122,6 +124,7 @@ test('an unknown /food/* subpath is 404 through the real food routes, never anot
     off: /** @type {Parameters<typeof createFoodRoutes>[0]['off']} */ ({}),
     available: () => false,
     settingsAvailable: () => false,
+    identify: openIdentify,
     allowedHosts: [],
     log: () => {}
   })
@@ -138,7 +141,7 @@ test('an unknown /food/* subpath is 404 through the real food routes, never anot
 })
 
 test('/journal/* reaches the real journal routes (503 while its migration is missing, 404 unknown)', async (t) => {
-  const journalRoutes = createJournalRoutes({ store: /** @type {Parameters<typeof createJournalRoutes>[0]['store']} */ ({}), available: () => false, allowedHosts: [], log: () => {} })
+  const journalRoutes = createJournalRoutes({ store: /** @type {Parameters<typeof createJournalRoutes>[0]['store']} */ ({}), available: () => false, identify: openIdentify, allowedHosts: [], log: () => {} })
   const s = await setup({ journalRoutes })
   t.after(s.close)
   const h = { 'x-hc-journal': '1' }
@@ -200,7 +203,7 @@ test('POST /ingest/health-auto-export: bearer, empty / bad / oversized body, the
   const ok = await s.call('POST', '/ingest/health-auto-export', { headers: auth, body: '{"data":1}' })
   assert.equal(ok.status, 202)
   assert.deepEqual(ok.body, { ok: true, id: '7', received_at: '2030-01-01T00:00:00Z' })
-  assert.deepEqual(s.calls, [['insert', 'health-auto-export', 10]])
+  assert.deepEqual(s.calls, [['insert', 1, 'health-auto-export', 10]])
 })
 
 test('POST /ingest/health-auto-export: a \\u0000 anywhere in the JSON (value or key) is a 400 with a code, never stored or a 500', async (t) => {
@@ -342,6 +345,12 @@ test('POST /sync/garmin: 401 without the bearer, 409 when Garmin is off, 503 whi
   ready = true
   assert.deepEqual(await on.call('POST', '/sync/garmin', { headers: auth }), { status: 200, body: { ok: true, activities: 2 } })
   assert.equal(runs, 1)
+})
+
+test('garminConfig: without the env key a valid interval still applies (users\' own keys use it) and an invalid one never stops the service', () => {
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: '15' }).syncMinutes, 15)
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: '0' }).syncMinutes, 60)
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: 'abc' }).enabled, false)
 })
 
 test('garminConfig: off without a key (an invalid interval is then ignored); with a key the interval is checked (1-10080, default 60)', () => {

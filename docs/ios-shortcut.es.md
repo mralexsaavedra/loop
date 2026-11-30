@@ -121,7 +121,7 @@ Atajo.
 |----------|---------------------|
 | El servidor LOOP en marcha | [`README.es.md` → Instalación → Servidor](../README.es.md#servidor--la-página-el-registro-de-comidas-y-la-sincronización-del-iphone-docker-sin-clonar) (modo host: [`services/loop-web/README.md` → Install](../services/loop-web/README.md#install-host), en inglés) |
 | La dirección | *Adónde envía el móvil los datos*, arriba |
-| El token bearer | `INGEST_TOKEN` en el `.env` del servidor (lo genera la instalación; modo host: `services/loop-ingest/.env`) |
+| El token bearer | `INGEST_TOKEN` en el `.env` del servidor (lo genera la instalación; modo host: `services/loop-ingest/.env`) es el del propietario. Otra persona en el mismo servidor usa su propio token, que emite el operador con `user.js token add <username>` ([`lan-services.md` → Machine tokens](lan-services.md#the-page-and-its-data-routes)); sus envíos se guardan como suyos |
 | Un nombre de automatización | Cualquier etiqueta. La sincronización lee los envíos de `SHORTCUT_AUTOMATION` (por defecto `atajo-salud`), así que usa ese valor o pon tu nombre en esa variable de entorno |
 
 No dejes que el token aparezca en capturas de pantalla ni en Atajos compartidos. Cualquiera que lo tenga puede

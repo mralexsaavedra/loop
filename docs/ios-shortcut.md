@@ -110,7 +110,7 @@ the Shortcut.
 |----------|---------------------|
 | The LOOP server running | [`README.md` → Setup → Server](../README.md#server--the-page-the-food-log-and-the-iphone-sync-docker-no-clone) (host mode: [`services/loop-web/README.md` → Install](../services/loop-web/README.md#install-host)) |
 | The address | *Where the phone sends the data* above |
-| The bearer token | `INGEST_TOKEN` in the server's `.env` (the install generates it; host mode: `services/loop-ingest/.env`) |
+| The bearer token | `INGEST_TOKEN` in the server's `.env` (the install generates it; host mode: `services/loop-ingest/.env`) is the owner's. Another person on the same server uses their own token, issued by the operator with `user.js token add <username>` ([`lan-services.md` → Machine tokens](lan-services.md#the-page-and-its-data-routes)); their uploads are stored as theirs |
 | An automation name | Any label. The sync reads payloads for `SHORTCUT_AUTOMATION` (default `atajo-salud`), so use that value or set the env var to yours |
 
 Keep the token out of screenshots and shared Shortcuts. Anyone holding it can write to your

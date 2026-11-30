@@ -26,6 +26,7 @@ parses it into the extract CSVs. A parsing fix later is a re-sync, not a re-impo
 | GET    | `/healthz`                    | none   | `200` `{ok, strava, garmin?, degraded}` when the database answers (`strava`: `enabled` or `disabled`; `garmin: enabled` only when Garmin is configured); `degraded: true, reason: "strava_stale"` when Strava is configured and its last PERSISTED success is older than 6 h (or it never succeeded); Garmin never degrades it |
 | POST   | `/sync`                       | none   | `202` `{ok, seq, coalesced, deferred?, strava?, garmin?}` (`garmin` only when Garmin is configured); never refuses (repeated clicks coalesce or defer) |
 | GET    | `/sync/status`                | none   | `200` `{lastShortcutAt, lastStravaOkAt, lastStravaError, lastTriggerAt, lastTriggerError, lastTriggerErrorSeq, triggerSeq, stravaConfigured, garminConfigured, lastGarminOkAt, lastGarminError, garminKeyExpires}` (coarse codes only, cached 5 s) |
+| GET    | `/site`                       | session | loop-web's page decision, internal: with `X-HC-Site: 1` and the matched path in `X-HC-Site-Path` it answers `200` with only an `X-Accel-Redirect` (`/_open/<file>` in open mode, `/_user/<file>` or `/_user/users/<id>/<file>` for a session, `/_user/signin.html` for a visitor without one), `401` for `status.json` / a manual without a session, `202` + a data-free "being prepared" page (and one build request for that user) while a user's page is not built, `404` for a path outside the allowlist, `503` when the database cannot say; never a page of anybody's (see "Who is served which file" below) |
 | POST   | `/ingest/health-auto-export`  | bearer | `202` with the stored row id; `400` on an empty body, invalid JSON or a `\u0000` anywhere in it (`code: "nul_character"`: Postgres cannot store it, so it is refused rather than a `500` the client retries forever); `413` over `MAX_BODY_BYTES` |
 | POST   | `/sync/strava`                | bearer | `200` with the activity count; `409` when unconfigured |
 | POST   | `/sync/garmin`                | bearer | `200` `{ok, activities}`; `409` when Garmin is not configured; `503 garmin_unavailable` while its migration group is unavailable |
@@ -44,7 +45,7 @@ parses it into the extract CSVs. A parsing fix later is a re-sync, not a re-impo
 | GET / PUT | `/food/settings`           | header | `200` `{settings: {goal, targetWeightKg, locale, updatedAt}}`; PUT = partial update `{goal?, targetWeightKg?, locale?}` (`null` clears the target or the language; `locale` = the page language, `es` or `en`); `503 settings_unavailable` when its migration failed |
 | GET / PUT | `/food/profile`            | header | the in-page onboarding document: `200` `{profile: {name?, sex, birthdate, heightCm, weightKg, activity, goals, targets, updatedAt} \| null}`; PUT saves it: its own fields replace the stored ones, the identity fields are merged (a save without `name` keeps the stored name) (adult birthdate, height 120–230, weight 30–250, `activity` sedentary / light / active, `goals` = the goals the safety screen allowed, all twelve `targets` cells `{kcal, p, f}` as integers); name / sex / birthdate / height are stored in the profile document (`/documents/profile`, merged at its next revision) and the rest in `app_profile` (`src/profile-db.js`); GET composes them; needs both `sql/011_profile.sql` and `sql/012_documents.sql`: either failing, or the start-time move of an older onboarding's identity failing, only answers `503 profile_unavailable` here |
 | GET    | `/export/athlete`             | bearer | `200` with the latest athlete snapshot: `{fetchedAt, firstname, lastname, city, state, country, profile, profileMedium, measurementPreference, athleteType, bikes, shoes, gearScopeMissing, devices}` (nulls / empty lists when nothing is stored) |
-| GET / PUT | `/documents/:kind`         | bearer | the owner's documents, `kind` = `plan` / `training` / `profile` (see "Documents" below): GET `200` `{kind, document, revision, updatedAt}` (`document: null, revision: 0` before the first save); PUT `{revision, document}` `200` `{kind, revision, updatedAt}`, `409 revision_conflict` with the current `revision`, `400 invalid` + `field`, `413` over 256 KB; `503 documents_unavailable` when its migration failed |
+| GET / PUT | `/documents/:kind`         | bearer | the token user's documents, `kind` = `plan` / `training` / `profile` (see "Documents" below): GET `200` `{kind, document, revision, updatedAt}` (`document: null, revision: 0` before the first save); PUT `{revision, document}` `200` `{kind, revision, updatedAt}`, `409 revision_conflict` with the current `revision`, `400 invalid` + `field`, `413` over 256 KB; `503 documents_unavailable` when its migration failed |
 | GET    | `/export/files`               | bearer | container mode only (else the plain `404`): `200` `{files: [{path, size, sha256, mtimeMs}], site: {processedSeq, error, errorSeq}}`, the allowlisted part of the data root a coach clone mirrors (see "Files export" below) |
 | GET    | `/export/file?path=`          | bearer | container mode only: `200` the bytes of one manifest path (`application/octet-stream`, `content-length`); `400 invalid_path` (`..`, `.`, an empty segment, a backslash, NUL, absolute, over 1024 characters), `404 not_found` for anything not in the manifest at request time |
 | GET    | `/journal/day?date=YYYY-MM-DD` | journal | `200` `{day: {date, answers, notes, updatedAt}}` (empty when never journaled) |
@@ -52,8 +53,11 @@ parses it into the extract CSVs. A parsing fix later is a re-sync, not a re-impo
 | GET    | `/journal/summary?from=&to=`  | journal | `200` `{from, to, days: [{date, answers, notes}]}` (≤ 366 days) |
 | GET / PUT | `/journal/settings`        | journal | `200` `{behaviors: {key: on}}`; PUT takes a partial `{behaviors: {key: bool}}` |
 
-Bearer token is compared in constant time; it is the entire security boundary
-for the endpoint, because Health Auto Export can only send a static header.
+`bearer` = `Authorization: Bearer <token>`, and the token decides **whose data the request acts for** (see "Users, login and
+machine tokens" below): the env `INGEST_TOKEN` is user 1's, a per-user machine token (`hct_…`) belongs to the user it was
+issued to, and the server's own refresh child holds a run credential (`hcr_…`, read-only, one run, one user). The env token is
+compared in constant time; Health Auto Export can only send a static header, so the token is the whole security boundary
+of the machine routes.
 `header` = no token, but the request must carry `X-HC-Food: 1` (see "Food log" below); `journal` = the
 same with `X-HC-Journal: 1` (the behaviour journal, [`docs/journal.md`](../../docs/journal.md); same Host,
 Origin, JSON and size checks as the food routes, `src/journal.js`).
@@ -62,6 +66,78 @@ Every failed bearer check is logged as `{"event":"unauthorized","path","reason",
 (`reason`: `missing`, `malformed` or `invalid`; `count`: failures since the service started), never with
 the presented token: a rising count in `docker compose logs loop-ingest` is a misconfigured client or
 someone guessing.
+
+## Users, login and machine tokens
+
+One install serves several people; every stored row has an owner (`user_id`, `sql/016`..`022`) and every store function takes
+that user's id ([`docs/lan-services.md` → Data ownership](../../docs/lan-services.md#tenancy)). Who a request acts for:
+
+- **A person at the page** (`/food/*`, `/journal/*`, `POST /sync`, `GET /sync/status`): the user of the session cookie
+  `hc_session` (`HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS), made by `POST /auth/login` `{username, password}`
+  (needs the header `X-HC-Auth: 1`; `GET /auth/session` says who is signed in, `POST /auth/logout` ends it; passwords are
+  scrypt-hashed, sessions are server-side rows). While **no user has a password** the install stays in **open single-user
+  mode**: these routes act for user 1 without a login, exactly as before login existed (the start-up log says
+  `"mode":"open"`). As soon as one user has a password a session is required and these routes answer `401` without one. Login is
+  rate-limited (30 attempts per client address and 8 per username per 15 minutes, `429`); the details and residual risks are in
+  [`docs/lan-services.md` → Login](../../docs/lan-services.md#login-loops-own-accounts). Users are created, and passwords set,
+  with the user script (no self sign-up).
+- **Who is served which file** (`GET /site`, `src/site-routes.js`): loop-web's nginx proxies `/`, `/index.html`, `/status.json` and
+  `/manuales/<file>.pdf` here, with the browser's cookie, and obeys the `X-Accel-Redirect` in the answer (the owner's file in open
+  mode, a session's own tree, the data-free sign-in page `signin.html` without a session; `users/…` and every other path is a
+  `404`). In container mode the service also keeps the **open-mode marker** `<HC_SITE_DIR>/.hc-open-mode` (it exists exactly while no
+  user has a password; rewritten at start-up and every 2 s) that lets nginx fall back to the owner's static files while this service
+  is down, and only then. It asks the session's identity only (a refresh child's run credential is no way to a page). The
+  full table, the caching and the fail-closed rule: [`docs/lan-services.md` → How a page is
+  served](../../docs/lan-services.md#how-a-page-is-served).
+- **A machine** (`bearer` routes): the user of its token. The env `INGEST_TOKEN` is user 1's token: it is not stored, never needs
+  the database and works across the upgrade unchanged. A **machine token** is `hct_` plus 43 characters (32 random bytes),
+  issued per user with the user script, stored only as its SHA-256 (`machine_token`, `sql/024`), shown once, revocable at
+  once (one indexed lookup per request, no cache; `last_used_at` is written at most every 5 minutes). An unknown, malformed or
+  revoked token is the same `401 {"error":"unauthorized"}` as a wrong env token; a database that cannot answer the lookup is a
+  `500` with the route's generic body (never a pass), while the env token still works. There is deliberately **no
+  failure budget for unknown tokens** (it cannot be keyed per client behind nginx without letting one client lock the others
+  out; see [`docs/lan-services.md` → Machine tokens](../../docs/lan-services.md#machine-tokens)).
+- **The server's own refresh child**: a **run credential** (`hcr_` plus 43 characters) minted per child run and put in its
+  environment as `INGEST_TOKEN`, for every user including user 1. It lives in memory (only its SHA-256), is read-only (a `GET`
+  or `HEAD` is accepted, anything else is `401`), is the identity of its user on the person routes the syncs read (`/food/*`,
+  `/journal/*`) and is revoked when the child exits (6 h backstop). This is why the owner's food, journal, settings and
+  onboarding syncs keep working once a password exists, while the env token is no identity on those routes.
+
+What a token reaches: ingest, `/export/raw|strava|garmin|athlete`, `/documents/:kind`, `/export/files` and `/export/file` act
+for the token's user only, and so do `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`: they
+run the token user's own Strava / Garmin (their own credentials, [below](#providers-per-user)) and answer the existing
+`409 {"error":"strava not configured"}` / `"garmin not configured"` to a user who has none.
+
+**The user script** (`scripts/user.js`; in the loop-server image, which carries the database settings:
+`docker compose exec loop-server node services/loop-ingest/scripts/user.js …`):
+
+| Command | What it does |
+| --- | --- |
+| `add <username>` | creates a user (lowercase `[a-z0-9._-]`, 1 to 64 characters) with no password: it cannot sign in yet |
+| `set-password <username>` | sets the password (12 to 256 characters; asked twice without echo on a terminal, or the whole piped stdin minus one trailing newline); ends every session of that user |
+| `list` | usernames, whether a password is set, created date (never a hash) |
+| `token add <username> [label]` | issues a machine token and prints it once, alone, on stdout (the confirmation goes to stderr) |
+| `token list <username>` | id, label, created, last used, revoked (never a token or a hash) |
+| `token revoke <id>` | revokes a token at once; the id is a positive safe integer (anything else is a usage error, exit 2) |
+
+**The import script** (`scripts/import-install.js`, `src/import-install.js`; guide: [Moving another install in as a person](../../docs/guides/several-people.md#moving-another-install-in-as-a-person)).
+It moves another LOOP install into this one as an existing, empty user (`--as <username>`):
+`SOURCE_DATABASE_URL=<url> node services/loop-ingest/scripts/import-install.js --as andrea [--source-data <dir>] [--with-providers] [--dry-run]`.
+The source is the other install's dump restored into a scratch database (opened **read-only**; the URL is an environment
+variable, never an argument of any command: in the container it is built inside `sh -c '...'` from the container's own variables, never passed as `docker compose exec -e`). Rules: both `schema_migrations` ledgers must be identical (files and hashes) and the listed tables
+must have the same columns; only the source's user 1 is imported (rows of any other user refuse it); the target user must have no
+row in any copied table (the first one that has is named); everything is ONE transaction (a failure writes nothing; the files are
+staged and renamed into place after the commit); the schema and the ledger are never touched; other users' rows and folders are
+never written. `IMPORT_TABLES` (in `src/import-install.js`) lists EVERY table with a `user_id` column, in copy order, as `natural`
+(key kept under the new user id), `remap` (generated id replaced from the target's own sequence: `raw_payload`, `food_product`,
+`food_recipe`, `food_log`; the references are rewritten with the same map: `food_recipe.ingredients[].productId`, `food_log.ref_id`
+by `ref_type`; one that points at a row the source lacks refuses), `providers` (`strava_token`, `provider_credential`: only with
+`--with-providers`) or `skip` (`sync_status`, `app_session`, `machine_token`: never). A test fails when a table with `user_id` is
+not in the list. `--source-data` copies the other install's data folder into the user's data root and its `files/` folder into
+the user's files folder (`lib/user-paths.mjs`): it never overwrites a non-empty folder, never follows a symlink, lists what it
+skips (links, `server.json`, a `users/` folder) and counts what it copies; the folder must be OUTSIDE this install's data and files folders (anywhere inside them is refused) and readable by the server's user (an unreadable path is named, dry run included); rows are inserted in batches bounded by rows (500) and by about 32 MiB of text; `--dry-run` reads and checks everything and writes
+nothing. Exit 0 = done, 1 = refused or failed (nothing written), 2 = bad usage. It cannot be undone except by restoring this
+install's backup.
 
 ## On-demand refresh: `POST /sync` and `GET /sync/status`
 
@@ -123,7 +199,7 @@ so a restart keeps it; a failed DB read at startup is retried on the next
 status request.
 
 **Why these two routes have no token.** The page is a static file and cannot
-hold a secret. `POST /sync` only schedules work the service already does on a
+hold a secret (the session cookie of the login, once a password exists, tells them whose build and status it is). `POST /sync` only schedules work the service already does on a
 timer, reads no body and returns only a sequence number. `GET /sync/status`
 returns timestamps, sequence numbers and codes, never health data, raw errors
 or the payload itself (tests pin the exact key set and that no error text
@@ -167,7 +243,16 @@ folder's image and compose file) keeps the trigger file above, unchanged.
 - The child gets an **allowlisted environment** (`src/builder.js` `childEnvOf`): `PATH`, `HOME`, `USER`, `TZ`,
   `LANG`, `LANGUAGE`, `TMPDIR`, `INGEST_URL`, `INGEST_TOKEN`, `ASTRO_TELEMETRY_DISABLED`, `LOCALE`, `DATA_MODE`,
   `SHORTCUT_AUTOMATION` and every `HC_*`, `NODE_*` and `LC_*` variable: what `refresh.mjs`, the syncs and the page
-  build read. This service's own secrets (`POSTGRES_PASSWORD`, the `STRAVA_*` credentials, `DB_*`) never reach it.
+  build read. This service's own secrets (`POSTGRES_PASSWORD`, the `STRAVA_*` credentials, `DB_*`) never reach it, and
+  neither does the env `INGEST_TOKEN`: its `INGEST_TOKEN` is the **run credential** of the user it builds for (see "Users,
+  login and machine tokens"), read-only and dead when the child exits.
+- **Per user.** Every user has their own build: a data root, files folder, site dir and build dir (user 1's are the
+  configured `HC_DATA_DIR`, `HC_FILES_DIR` and `HC_SITE_DIR`, unchanged; every other user's are under `users/<id>/` in each of
+  them, `lib/user-paths.mjs`), their own sequence (`trigger_seq` row), coalescing, `status.json` and child. Builds are
+  serialised across users, first come first served, so one child runs at a time whoever it is for. The timer builds the owner
+  and every user in use (a live session or a token used within 30 days). In the host's trigger-file mode there is one rebuild
+  for the whole install and another user's `POST /sync` answers `409 per_user_build_unsupported`
+  ([`docs/lan-services.md` → Per-user data roots](../../docs/lan-services.md#per-user-data)).
 - One child at a time: a request during a build is queued, and every request meanwhile coalesces onto ONE follow-up
   run for the highest seq. The writer counts as "written" once the run is started or queued, so the
   coalescing, deferral and 60 s window above apply unchanged, and `POST /sync` / `GET /sync/status` answer
@@ -176,7 +261,7 @@ folder's image and compose file) keeps the trigger file above, unchanged.
   `lastTriggerError: build` with its seq; the page shows the precise reason from `status.json`.
 - An in-process timer replaces the host's hourly cron line: one build 5 s after the service listens (an empty site
   volume gets its page, and a seq handed out before a crash is published, so there is no boot recovery), then one
-  every `HC_REFRESH_MINUTES` (default 60), each for the current seq. At startup the sequence resumes from the
+  every `HC_REFRESH_MINUTES` (default 60), each for the current seq. The owner's build is requested first on every tick and never waits on the lookup of the other users (bounded to 30 s, logged as `build_users_timeout`); a click and a tick during a running owner build coalesce into one follow-up. At startup the sequence resumes from the
   max of the DB value and the last publish's `processedSeq`. `SIGTERM` stops the timer and the running child
   (the publish is atomic: the last good page stays).
 
@@ -302,12 +387,13 @@ then restart loop-web so its nginx picks up the `/api/food/` proxy
 
 ## Documents: `/documents/:kind`
 
-The owner's nutrition plan (`plan`, the file `loop-data/cache/plan.json` in a clone), training program (`training`,
+The nutrition plan (`plan`, the file `loop-data/cache/plan.json` in a clone), training program (`training`,
 `loop-data/cache/training.json`) and profile (`profile`, `loop-data/cache/profile.json`) live in
-the table `app_document` (`sql/012_documents.sql`, its own optional group `documents`), one row per kind.
+the table `app_document` (`sql/012_documents.sql`, its own optional group `documents`), one row per user and kind
+(each user's `revision` counts that user's saves; a token only ever reaches its own user's documents).
 
 - **Clients.** The coach and the server's own page build, never the browser: the routes take the bearer token
-  (`INGEST_TOKEN`, checked first, so a client without it learns nothing, not even whether a kind exists; its 401
+  (the env `INGEST_TOKEN` or a machine token, checked first, so a client without it learns nothing, not even whether a kind exists; its 401
   closes the connection, so an unauthenticated upload is never read), and
   loop-web's nginx never proxies them (`scripts/loop-web-config.test.mjs` pins that).
 - **Revisions.** Each save increments `revision`. A PUT names the revision it read (`0` before the first
@@ -332,6 +418,12 @@ In container mode (`HC_BUILD=container`, the `loop-server` image) the server own
 ([`docs/data-pipeline.md` → Coach as a client](../../docs/data-pipeline.md#coach-as-a-client-of-a-loop-server)).
 `src/files-export.js`:
 
+- **Per user.** The routes serve the **token's own user's** tree: the env token is user 1, a machine token its user, a
+  refresh child's run credential its run's user. User 1's tree is the configured `HC_DATA_DIR` / `HC_FILES_DIR` /
+  `HC_SITE_DIR` exactly as before; another user's is `users/<id>/` under each of them (`lib/user-paths.mjs`). The folder
+  `users` is reserved at those roots: user 1's listing never includes it, and no part of a request picks a root (`..`,
+  `users/<id>/…`, another user's `files/users/…` and a symlink into another user's tree are refused). The manifest's `site`
+  is that user's `status.json`. Everything below applies inside each user's roots.
 - **Allowlist.** `extract/`, `profile/`, `foodlog/`, `files/documents/` and `files/manuals/` (`files/` is
   `HC_FILES_DIR` when set), recursively, regular files only. Never `cache/` (the document copies: the clone pulls
   those through `/documents/:kind`, with its local-edit protection), `files/import/` (the Health zips), `import-work/`,
@@ -353,14 +445,15 @@ In container mode (`HC_BUILD=container`, the `loop-server` image) the server own
 - **The base may be a mount.** The data root and the files folder itself (`HC_FILES_DIR`, `/data/files`) may be a
   bind mount or a symlink, by design (the owner's mounts): their real path is the reference, and the rules above
   apply to everything below them.
-- **Security.** The bearer token (`INGEST_TOKEN`), checked first: no token is `401` even for a bad path. Outside
+- **Security.** The bearer token (the env `INGEST_TOKEN`, a machine token or a run credential), checked first: no token is
+  `401` even for a bad path. Outside
   container mode the routes are not mounted, so a host-mode server answers the plain `404` of an unknown path, which
   is how a clone tells the two apart. loop-web's nginx never proxies them (`scripts/loop-web-config.test.mjs`).
 - **Logs.** `{"event":"export_files","count","bytes"}` and `{"event":"export_file","bytes"}`: never a path (document
   names are personal) nor any content; a failure logs only its error code. A listed file the manifest could not open
   (unreadable, swapped for a symlink, outside its folder) is left out of the manifest with one
   `{"event":"export_file_skipped","code","count"}` line per reason (`EACCES`, `ELOOP`, `ENOENT`, `not_file`,
-  `outside`): the code and a count, no path.
+  `outside`): the code and a count, no path. Every line also carries `"user":<id>` for a user other than the owner (the owner's lines are unchanged).
 
 ## iOS Shortcut ingestion
 
@@ -588,10 +681,12 @@ payloads already in the local cache are re-parsed; send `waist` in centimetres (
 
 ## Strava
 
-Optional. Without `STRAVA_*` credentials the service runs Apple Health ingestion
+Optional. Without Strava credentials (the `STRAVA_*` values, which are **user 1's**, or a user's own, see
+[Providers per user](#providers-per-user)) the service runs Apple Health ingestion
 alone and `/sync/strava` answers `409`.
 
-When configured, activities are pulled every `STRAVA_SYNC_MINUTES` and upserted
+When configured, activities are pulled every `STRAVA_SYNC_MINUTES` (one scheduler walks every user that has Strava, one after
+the other) and upserted
 into `strava_activity` by id, read from Strava's `id_str` (ids can pass 2^53 from 2027-06-01, beyond what a
 JavaScript number holds exactly). Each run re-reads a seven-day overlap window, so an
 activity edited after upload — renamed, or given a description by the coach — is
@@ -611,10 +706,11 @@ still answers with its own error.
 Access tokens are refreshed in memory with a 60-second slack; callers that need one while a refresh is
 running (the activity pull, the athlete refresh, the HR backfill) wait for that same refresh. The refresh token
 is the durable credential, and Strava may **rotate** it on any refresh: the
-service stores the rotated value in the single-row `strava_token` table and
-prefers it over `STRAVA_REFRESH_TOKEN`, which stays the bootstrap for a fresh
+service stores the rotated value in the user's row of the `strava_token` table and
+prefers it over `STRAVA_REFRESH_TOKEN`, which stays the owner's bootstrap for a fresh
 database. If the stored token is rejected (for example after you re-authorized
-and put a new token in `.env`), the env token is tried once. A failing store
+and put a new token in `.env`), the env token is tried once (the owner's only: a user without
+the env bootstrap has none to fall back to). A failing store
 never blocks a refresh. The token is never returned by any endpoint or logged.
 A failed or rate-limited sync is logged and never takes the ingest endpoint
 down with it. Every Strava request times out after 15 s and one run stops after 200 pages (20,000 activities;
@@ -667,16 +763,54 @@ statement after 30 s.
 A `401` / `invalid_grant` in step 3 means the code was used or expired: repeat step 2. Revoke access any
 time at <https://www.strava.com/settings/apps>.
 
+### Providers per user
+
+One install serves several people, each with their OWN Strava and Garmin. A user's credentials are resolved in one place
+(`src/provider-sync.js`):
+
+1. **The user's own row** in `provider_credential` (`sql/025_provider_credential.sql`) wins. A Strava row holds that user's OWN
+   Strava API app (client id + secret: an app may be limited to one athlete, so nothing assumes a shared app); their rotating refresh
+   token keeps living in `strava_token`. A Garmin row holds their API key and, optionally, the expiry date.
+2. **The env values** (`STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REFRESH_TOKEN`, `GARMIN_API_KEY`,
+   `GARMIN_API_KEY_EXPIRES`) are the **owner's (user 1) only**: an install with just env values behaves exactly as before, and a
+   user other than 1 NEVER uses them. When a row wins for the owner, the env refresh token is not used either (it belongs to the env's
+   app).
+3. No row and not the owner: that user has no provider (`409 … not configured`, `stravaConfigured: false` in their status).
+
+There is no in-page OAuth callback (no new public route): the operator connects a user with the user script, which prints the
+authorize URL of the user's Strava app, reads the client secret and the pasted code **without echo** (or from a piped stdin), exchanges
+it and stores the app and the refresh token for THAT user:
+
+```bash
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js strava andrea --client-id 123456
+printf '%s\n%s\n' "$CLIENT_SECRET" "$CODE_OR_REDIRECT_URL" | docker compose exec -T loop-server node services/loop-ingest/scripts/user.js strava andrea --client-id 123456
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js garmin andrea --expires 2031-06-30
+docker compose exec loop-server node services/loop-ingest/scripts/user.js strava andrea --remove    # also garmin andrea --remove
+```
+
+The Strava app must list `localhost` as its authorization callback domain, as for the owner. Secrets are never an argument and never
+printed or logged. `strava <user> --remove` also deletes that user's stored refresh token (for the owner it returns them to the env
+values; re-run `strava-auth.js` if the env refresh token is stale). The server notices a changed row at that user's next Sync or its
+next scheduled pull (the sync object of a user is built lazily and rebuilt when their row changes). The secrets sit in the database
+in clear (like the rotated refresh token always did): protect backups like the rest of the database. They are never sent to the page
+build, a log, an error or `/sync/status` (which carries only `stravaConfigured`, `garminConfigured` and the Garmin expiry date, per user).
+
+Schedulers: ONE per provider (Strava every `STRAVA_SYNC_MINUTES`, Garmin every `GARMIN_SYNC_MINUTES`) walks the users that have
+credentials, one after the other (never two pulls of one provider at once); one user's failure is logged (`strava_sync_failed` /
+`garmin_sync_failed`, with the user id and a coarse code or message, never a credential) and the next user still runs. `POST /sync`
+pulls the **session user's** providers (each user's own 5-minute cooldown); the HR-stream backfill budget and the athlete refresh are
+per user.
+
 ## Garmin
 
-Optional. Without `GARMIN_API_KEY` nothing changes: no Garmin loop, `/sync/status` says `garminConfigured: false`,
+Optional. Without a Garmin key (`GARMIN_API_KEY`, the owner's, or a user's own, [Providers per user](#providers-per-user)) nothing changes: no Garmin loop, `/sync/status` says `garminConfigured: false`,
 `GET /export/garmin` answers `200 []` and `POST /sync/garmin` `409`. It feeds the plan page's **planned workout vs
 what was done** per session (Garmin Connect Personal API; the client side is `docs/data-pipeline.md`).
 
 - **The key.** Create a personal API key at <https://connect.garmin.com/app/settings/personalApiToken> and put it in
-  `GARMIN_API_KEY` (`docker/.env` on a loop-server install, then `docker compose up -d`). It lives in the server's
-  environment only: never logged, never stored in the database, never in an error (it is scrubbed), never passed
-  to the page build (not in `builder.js`'s child allowlist). The service exchanges it for a short-lived access token
+  `GARMIN_API_KEY` (`docker/.env` on a loop-server install, then `docker compose up -d`; the owner's) or, for any user, store it with
+  `scripts/user.js garmin <username>` ([Providers per user](#providers-per-user)). It is never logged, never in an error (it is
+  scrubbed), never passed to the page build (not in `builder.js`'s child allowlist), never in `/sync/status`. The service exchanges it for a short-lived access token
   (`POST /personalapitoken-service/personal-api/personal-api-key/token`, `Authorization: ApiKey <key>`), kept in
   memory and re-obtained 60 s before it runs out (23 h when Garmin does not say); a data call answered `401` gets
   one fresh token and one retry.
@@ -686,7 +820,8 @@ what was done** per session (Garmin Connect Personal API; the client side is `do
   data call still refused with a fresh token) is recorded as `lastGarminError: "garmin_auth"` and the page shows
   the Garmin item as failing: create a new key, replace both values, `docker compose up -d`. Other failures are
   `garmin_network` (Garmin unreachable, a 15 s timeout) or `garmin_other`.
-- **The loop.** Every `GARMIN_SYNC_MINUTES` (default 60, 1-10080; checked only when the key is set), plus `POST /sync`
+- **The loop.** Every `GARMIN_SYNC_MINUTES` (default 60, 1-10080; checked only when the env key is set; one scheduler walks every user
+  with a key), plus `POST /sync`
   (under the same 5 min cooldown as Strava, its own last success) and `POST /sync/garmin`, all sharing ONE in-flight
   run. A run walks the activity list newest first (pages of 100, at most 100 pages) and upserts every page into
   `garmin_activity` as it arrives. Until one full walk of the history has finished, every run walks it all (so a

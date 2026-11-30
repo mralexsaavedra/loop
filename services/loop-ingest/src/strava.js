@@ -108,8 +108,12 @@ export function createTokenProvider ({
 
   async function refresh () {
     let used = await loadCurrent()
+    // a user without the env bootstrap (every user but the owner, or an owner on a stored client) who has no stored token yet
+    // has nothing to refresh with: say so, never send an empty refresh request
+    if (!used) throw new Error('strava token refresh failed: no refresh token (connect the account with scripts/user.js strava <username>)')
     let res = await requestToken(used)
-    if (!res.ok && (res.status === 400 || res.status === 401) && used !== refreshToken) {
+    // the env token is the fallback only where there is one
+    if (!res.ok && (res.status === 400 || res.status === 401) && refreshToken && used !== refreshToken) {
       log(JSON.stringify({ event: 'strava_stored_token_rejected', status: res.status }))
       used = refreshToken
       res = await requestToken(used)
@@ -160,7 +164,7 @@ const NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTF
 export function classifyStravaError (err) {
   if (!err) return 'strava_other'
   const message = String(err.message ?? '')
-  if (/token refresh failed: (400|401|403)\b/.test(message) || /activities failed: (401|403)\b/.test(message)) return 'strava_auth'
+  if (/token refresh failed: ((400|401|403)\b|no refresh token)/.test(message) || /activities failed: (401|403)\b/.test(message)) return 'strava_auth'
   const code = err.code ?? err.cause?.code
   if (err.name === 'AbortError' || err.name === 'TimeoutError' || NETWORK_CODES.has(code) || (err.name === 'TypeError' && /fetch failed/.test(message))) {
     return 'strava_network'

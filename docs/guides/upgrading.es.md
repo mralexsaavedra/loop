@@ -386,6 +386,38 @@ seguridad (arriba) y después sigue los pasos de **Actualizar**; en detalle:
 Una segunda instalación hace lo mismo en su propio clon; sus contenedores llevan el sufijo de `HC_INSTANCE`, así
 que cada `docker exec` de arriba nombra `loop-db-<instance>` (p. ej. `loop-db-second`) en lugar de `loop-db`.
 
+### Cada persona recibe solo su propia página
+
+La página ya no se sirve desde el disco con su propia URL: el nginx de loop-web pregunta al servicio de datos quién
+la pide y sirve a cada persona solo su página (la del propietario, o `users/<id>/` para otro usuario), y quien no ha
+iniciado sesión recibe una página de acceso sin ningún dato ([cómo se sirve una página](../lan-services.md)). Sin
+contraseñas, una instalación de un solo usuario no nota ninguna diferencia: tras esta actualización no cambia nada
+hasta que pongas una primera contraseña (para añadir personas, consulta
+[Varias personas en un servidor](several-people.es.md); para traer una segunda instalación como una persona, consulta
+[Traer otra instalación como una persona](several-people.es.md#traer-otra-instalación-como-una-persona)). Esta versión te pide una acción:
+**actualiza `loop-web` y `loop-server` a la vez**. El nginx nuevo consulta una ruta del servicio que un `loop-server`
+anterior no tiene (y un nginx anterior seguiría sirviendo toda la carpeta), así que con versiones mezcladas la
+página responde `404`. En un servidor instalado desde las imágenes es la actualización normal (`HC_VERSION` mueve las
+dos imágenes, [Actualizar el servidor](#actualizar-el-servidor)); en una instalación en modo host vuelve a crear los dos
+stacks, el servicio de la página (`(cd services/loop-web && docker compose up -d --force-recreate)`) y el servicio
+de datos (`(cd services/loop-ingest && docker compose up -d --build)`).
+
+Comprobación, desde cualquier equipo de la red (usa tu `PLAN_WEB_PORT` si lo cambiaste):
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://<server-ip>:8090/
+curl -s -o /dev/null -w '%{http_code}\n' http://<server-ip>:8090/users/2/index.html
+```
+
+El primero imprime `200` (la página, o la página de acceso cuando ya existe una contraseña) y el segundo `404`: la
+carpeta de otro usuario no se alcanza por URL. Cuando pongas la primera contraseña, `docker compose exec loop-server ls -a /site`
+no debe listar `.hc-open-mode` (la marca que deja a nginx servir la página del propietario mientras el servicio está
+caído, solo en modo abierto). Dos cosas cambian, para bien o para mal: una página con sesión nunca se guarda en caché
+(`private, no-store`), y con el servicio de datos caído una instalación que exige acceso responde `503` en vez de
+servir la página; una instalación de un solo usuario sin contraseña sigue sirviéndola. Una instalación en modo host
+no tiene la marca, así que su página responde `503` mientras el servicio de datos está caído, y no admite
+contraseñas ni varios usuarios (usa las imágenes).
+
 ## Pasar desde los nombres anteriores a LOOP
 
 Las instalaciones creadas antes del 2026-10-15 usan los nombres antiguos (`services/health-ingest`,

@@ -32,6 +32,7 @@ const clientScript = (file: string) => clientModules[file];
 import Avatar from '../src/components/Avatar.astro';
 import tokensCss from '../src/styles/tokens.css?raw';
 import { es as esSync, en as enSync } from '../src/i18n/sync-templates.mjs';
+import { es as esSignin, en as enSignin } from '../src/i18n/signin-templates.mjs';
 import { es as esDate, en as enDate } from '../src/i18n/date-templates.mjs';
 // Numerals font: a ~1.5 KB subset of D-DIN Bold (SIL OFL 1.1, renamed "HC Num" as the OFL requires
 // for a modified version; licence in src/fonts/OFL.txt, rebuild with scripts/subset-num-font.py).
@@ -92,12 +93,13 @@ const JOURNAL_ICON = '<path d="M6 3h12v18H6zM9 3v18"/><path d="m12 12 2 2 3-4"/>
 // ...and util.ts reads the page-level constants (lib/stale.mjs) from HC_CONST, never client literals,
 // and the names of its one date formatter (HC.fmtDate / HC.fmtMonth) from I18N_DATE
 const syncT = locale === 'es' ? esSync : enSync;
+const signinT = locale === 'es' ? esSignin : enSignin;
 const dateT = locale === 'es' ? esDate : enDate;
 // browser chrome (address / status bar) tinted like the TOP of the page background: read from the
 // --ground-top token, the one copy (web/test/mobile.test.mjs pins the built meta to it)
 const themeColor = /--ground-top:\s*(#[0-9a-fA-F]{6})\s*;/.exec(tokensCss)?.[1];
 if (!themeColor) throw new Error('tokens.css: --ground-top must be a #rrggbb colour (theme-color meta)');
-const navSource = `var NAV = ${jsonForScript({ tabs: TAB_KEYS, sectionTab: SECTION_TAB, detailTab: DETAIL_TAB, detailAlias: DETAIL_ALIAS, viewTab: VIEW_TAB, anchorTab: ANCHOR_TAB, day: DAY_HASH })};\nvar HC_CONST = ${jsonForScript(hcConst())};\nvar I18N_SYNC = ${jsonForScript(syncT)};\nvar I18N_DATE = ${jsonForScript(dateT)};`;
+const navSource = `var NAV = ${jsonForScript({ tabs: TAB_KEYS, sectionTab: SECTION_TAB, detailTab: DETAIL_TAB, detailAlias: DETAIL_ALIAS, viewTab: VIEW_TAB, anchorTab: ANCHOR_TAB, day: DAY_HASH })};\nvar HC_CONST = ${jsonForScript(hcConst())};\nvar I18N_SYNC = ${jsonForScript(syncT)};\nvar I18N_SIGNIN = ${jsonForScript(signinT)};\nvar I18N_DATE = ${jsonForScript(dateT)};`;
 // unicode-range = exactly the subset's glyphs, so letters in a --num element fall back to --sans
 const numFontFace = `@font-face{font-family:"HC Num";src:url(${numFontUrl}) format("woff2");font-weight:100 900;font-style:normal;font-display:swap;unicode-range:U+20,U+25,U+2B-2E,U+30-39,U+68,U+D7}`;
 const textFontFace = `@font-face{font-family:"HC Text";src:url(${textFontUrl}) format("woff2");font-weight:400 800;font-style:normal;font-display:swap;unicode-range:${textUnicodeRange()}}`;

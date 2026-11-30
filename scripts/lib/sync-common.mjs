@@ -135,18 +135,28 @@ function readBaseUrl(env, envFile = envFileOf(env)) {
 
 // One GET (headers + body) under a hard timeout; the HTTP status (when any) is kept on err.status so a
 // 404 can be told apart from a generic failure by the caller. `token` null = no authorization header
-// (the LAN-only /food/* and /journal/* layers, which take their own `headers` and `redirect: 'error'`).
+// (the LAN-only /food/* and /journal/* layers, which take their own `headers` and `redirect: 'error'`), EXCEPT in the
+// refresh child (every user's, the owner's included): the server gives it a run credential (`hcr_`...) as its INGEST_TOKEN, a
+// short-lived read-only credential that acts for that user, and those layers recognise it as that user's identity (a
+// child holds no cookie). The owner's env token and a machine token never go to those layers.
+/** The run credential in `env.INGEST_TOKEN` (services/loop-ingest/src/run-credentials.js), or null. @param {Env} env */
+function runCredentialOf(env) {
+  const t = env.INGEST_TOKEN;
+  return typeof t === 'string' && /^hcr_[A-Za-z0-9_-]{43}$/.test(t) ? t : null;
+}
+
 /**
  * @param {string} url
  * @param {string | null} token
- * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, headers?: Record<string, string>, redirect?: 'follow' | 'error' | 'manual', onResponse?: (res: Response) => void }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number, headers?: Record<string, string>, redirect?: 'follow' | 'error' | 'manual', onResponse?: (res: Response) => void, env?: Env }} [opts]
  */
-async function fetchJson(url, token, { fetchImpl = fetch, timeoutMs = 15000, headers = {}, redirect, onResponse } = {}) {
+async function fetchJson(url, token, { fetchImpl = fetch, timeoutMs = 15000, headers = {}, redirect, onResponse, env = process.env } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
+    const bearer = token || runCredentialOf(env);
     /** @type {RequestInit} */
-    const init = { headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers }, signal: ctrl.signal };
+    const init = { headers: { ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...headers }, signal: ctrl.signal };
     if (redirect) init.redirect = redirect;
     const res = await fetchImpl(url, init);
     if (!res.ok) throw Object.assign(new Error(`ingest service answered HTTP ${res.status}`), { status: res.status });

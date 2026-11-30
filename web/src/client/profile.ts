@@ -241,6 +241,46 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
     return section(E.heading, inner);
   }
 
+  // the account (only with a login on the server and a session open: client/signin.ts, window.HCAuth). Open mode,
+  // an older server, a file:// page and the example build have no HCAuth session, so nothing is drawn there.
+  function auth() {
+    var a = window.HCAuth;
+    return a && typeof a.state === 'function' ? a : null;
+  }
+  function accountHtml() {
+    var a = auth(), A = T.account, s = a ? a.state() : null;
+    if (!a || !A || !s || s.status !== 'signedin' || !s.username) return '';
+    return section(A.heading, '<div class="pf-row"><span class="pf-lbl">' + esc(format(A.signedInAs, { name: s.username })) + '</span>' +
+      '<button type="button" class="food-btn food-btn-ghost pf-signout" id="pf-signout" data-pf-signout="">' + esc(A.signOut) + '</button></div>' +
+      '<p class="pf-note pf-status" id="pf-signout-msg" role="status" aria-live="polite"></p>');
+  }
+  function signOut() {
+    var a = auth(), A = T.account, btn = el('pf-signout') as HTMLButtonElement | null;
+    if (!a || !A || (btn && btn.disabled)) return;
+    if (btn) btn.disabled = true;
+    setText('pf-signout-msg', A.signingOut);
+    // success: the session check answers signed out and the sign-in sheet opens (client/signin.ts)
+    a.signOut().catch(function () {
+      if (btn) btn.disabled = false;
+      setText('pf-signout-msg', A.failed);
+    });
+  }
+  if (document.addEventListener) {
+    document.addEventListener('click', function (e) {
+      var t = (e && e.target) as Element | null;
+      var hit = t && t.closest ? t.closest('[data-pf-signout]') : null;
+      if (hit) signOut();
+    });
+  }
+  // a profile sheet drawn before the session answer (a #profile link) gets its account section when it arrives
+  var AU = auth();
+  if (AU && typeof AU.onChange === 'function') {
+    AU.onChange(function () {
+      var D = window.HCDetail, open = D && typeof D.state === 'function' ? D.state() : null;
+      if (open && open.key === 'profile') D.open('profile', null, {});
+    });
+  }
+
   function stravaHtml() {
     var S = T.strava, out = [];
     if (P.focus && S.focusValues[P.focus]) out.push('<div class="pf-row"><span class="pf-lbl">' + esc(S.focus) + '</span><b class="pf-row-val">' + esc(S.focusValues[P.focus]) + '</b></div>');
@@ -413,8 +453,8 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
   }
   function render() {
     drawnWithSettings = !!settings();
-    if (!P.hasData) return { head: headHtml(), body: goalHtml() + langHtml() + note(T.onboarding, 'pf-onboard') };
-    return { head: headHtml(), body: goalHtml() + langHtml() + eventsHtml() + bodyHtml() + gearHtml() + devicesHtml() + supplementsHtml() + stravaHtml() + note(stravaOn() ? T.note : T.noteNoStrava, 'pf-foot') };
+    if (!P.hasData) return { head: headHtml(), body: goalHtml() + langHtml() + note(T.onboarding, 'pf-onboard') + accountHtml() };
+    return { head: headHtml(), body: goalHtml() + langHtml() + eventsHtml() + bodyHtml() + gearHtml() + devicesHtml() + supplementsHtml() + stravaHtml() + accountHtml() + note(stravaOn() ? T.note : T.noteNoStrava, 'pf-foot') };
   }
 
   HC.registerView('profile', { title: function () { return T.title; }, render: render });

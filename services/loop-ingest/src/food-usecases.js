@@ -80,8 +80,8 @@ function storable (snap) {
 
 /** The macros SNAPSHOT a new log entry stores, with its label, amount and unit: a quick entry as typed (its
  * macros must pass Atwater unless forced), a product or a complete recipe computed here (food-calc.js).
- * @param {FoodStore} store @param {LogInput} e @returns {Promise<Snapshot>} */
-async function computeSnapshot (store, e) {
+ * @param {FoodStore} store @param {number} userId @param {LogInput} e @returns {Promise<Snapshot>} */
+async function computeSnapshot (store, userId, e) {
   if (e.refType === 'quick') {
     // non-null: roundMacros answers null only for no macros at all
     const macros = /** @type {Macros} */ (roundMacros(e.macros))
@@ -90,40 +90,41 @@ async function computeSnapshot (store, e) {
     return { macros, label: e.label, amount: 1, unit: 'serving' }
   }
   if (e.refType === 'product') {
-    const p = await store.getProduct(e.refId)
+    const p = await store.getProduct(userId, e.refId)
     if (!p || p.archived) throw httpError(400, 'unknown_product')
     const macros = productEntry(p, e.amount, e.unit)
     if (!macros) throw httpError(400, 'unit')
     return { macros, label: p.name, amount: e.amount, unit: e.unit }
   }
-  const r = await store.getRecipe(e.refId)
+  const r = await store.getRecipe(userId, e.refId)
   if (!r || r.archived) throw httpError(400, 'unknown_recipe')
-  const byId = byIdOf(await store.getProducts(productIds(r)))
+  const byId = byIdOf(await store.getProducts(userId, productIds(r)))
   if (!recipeBasis(r, byId).complete) throw httpError(400, 'recipe_incomplete')
   const macros = recipeEntry(r, byId, e.amount, e.unit)
   if (!macros) throw httpError(400, 'unit')
   return { macros, label: r.name, amount: e.amount, unit: e.unit }
 }
 
-/** The food log's use cases over `store`. @param {FoodStore} store */
+/** The food log's use cases over `store`; every use case takes the user id first and acts on that user's rows only.
+ * @param {FoodStore} store */
 export function createFoodService (store) {
-  /** @param {readonly Recipe[]} recipes */
-  async function recipeViews (recipes) {
+  /** @param {number} userId @param {readonly Recipe[]} recipes */
+  async function recipeViews (userId, recipes) {
     const ids = [...new Set(recipes.flatMap(productIds))]
-    const byId = byIdOf(await store.getProducts(ids))
+    const byId = byIdOf(await store.getProducts(userId, ids))
     return recipes.map((r) => recipeView(r, byId))
   }
 
-  /** Recipe product ingredients must be ACTIVE products (a basic carries its own snapshot). @param {RecipeInput} r */
-  async function checkIngredients (r) {
+  /** Recipe product ingredients must be ACTIVE products (a basic carries its own snapshot). @param {number} userId @param {RecipeInput} r */
+  async function checkIngredients (userId, r) {
     const ids = [...new Set(productIds(r))]
-    const found = await store.getProducts(ids)
+    const found = await store.getProducts(userId, ids)
     if (found.filter((p) => !p.archived).length !== ids.length) throw httpError(400, 'unknown_product')
   }
 
-  /** The row this request id already stored, if any (a retry of the same add). @param {string | null} requestId */
-  async function existing (requestId) {
-    return requestId ? store.getLogByRequest(requestId) : null
+  /** The row this request id already stored for the user, if any (a retry of the same add). @param {number} userId @param {string | null} requestId */
+  async function existing (userId, requestId) {
+    return requestId ? store.getLogByRequest(userId, requestId) : null
   }
 
   /** @param {Promise<boolean>} ok */
@@ -132,70 +133,74 @@ export function createFoodService (store) {
   }
 
   return {
-    listProducts: () => store.listProducts(),
-    /** @param {ProductInput} p */
-    createProduct: (p) => store.insertProduct(p),
-    /** @param {number} id @param {ProductInput} p */
-    async updateProduct (id, p) {
-      const saved = await store.updateProduct(id, p)
+    /** @param {number} userId */
+    listProducts: (userId) => store.listProducts(userId),
+    /** @param {number} userId @param {ProductInput} p */
+    createProduct: (userId, p) => store.insertProduct(userId, p),
+    /** @param {number} userId @param {number} id @param {ProductInput} p */
+    async updateProduct (userId, id, p) {
+      const saved = await store.updateProduct(userId, id, p)
       if (!saved) throw httpError(404, 'not_found')
       return saved
     },
-    /** @param {number} id */
-    archiveProduct: (id) => archived(store.archiveProduct(id)),
+    /** @param {number} userId @param {number} id */
+    archiveProduct: (userId, id) => archived(store.archiveProduct(userId, id)),
 
-    listRecipes: async () => recipeViews(await store.listRecipes()),
-    /** @param {RecipeInput} r */
-    async createRecipe (r) {
-      await checkIngredients(r)
-      const [view] = await recipeViews([await store.insertRecipe(r)])
+    /** @param {number} userId */
+    listRecipes: async (userId) => recipeViews(userId, await store.listRecipes(userId)),
+    /** @param {number} userId @param {RecipeInput} r */
+    async createRecipe (userId, r) {
+      await checkIngredients(userId, r)
+      const [view] = await recipeViews(userId, [await store.insertRecipe(userId, r)])
       return view
     },
-    /** @param {number} id @param {RecipeInput} r */
-    async updateRecipe (id, r) {
-      await checkIngredients(r)
-      const saved = await store.updateRecipe(id, r)
+    /** @param {number} userId @param {number} id @param {RecipeInput} r */
+    async updateRecipe (userId, id, r) {
+      await checkIngredients(userId, r)
+      const saved = await store.updateRecipe(userId, id, r)
       if (!saved) throw httpError(404, 'not_found')
-      const [view] = await recipeViews([saved])
+      const [view] = await recipeViews(userId, [saved])
       return view
     },
-    /** @param {number} id */
-    archiveRecipe: (id) => archived(store.archiveRecipe(id)),
+    /** @param {number} userId @param {number} id */
+    archiveRecipe: (userId, id) => archived(store.archiveRecipe(userId, id)),
 
-    /** A day's entries and their totals. @param {string} date */
-    async dayLog (date) {
-      const entries = await store.listLog(date)
+    /** A day's entries and their totals. @param {number} userId @param {string} date */
+    async dayLog (userId, date) {
+      const entries = await store.listLog(userId, date)
       return { entries, totals: dayTotals(entries) }
     },
     /** {entry, created, totals}: a retry with a known requestId returns the stored row, never a duplicate; the
      * totals are the entry's day after the add.
-     * @param {LogInput} e */
-    async addLog (e) {
-      let entry = await existing(e.requestId)
+     * @param {number} userId @param {LogInput} e */
+    async addLog (userId, e) {
+      let entry = await existing(userId, e.requestId)
       let created = false
       if (!entry) {
-        const { macros, label, amount, unit } = storable(await computeSnapshot(store, e))
-        entry = await store.insertLog({
+        const { macros, label, amount, unit } = storable(await computeSnapshot(store, userId, e))
+        entry = await store.insertLog(userId, {
           date: e.date, meal: e.meal, refType: e.refType, refId: e.refType === 'quick' ? null : e.refId, label, amount, unit, ...macros, requestId: e.requestId
         })
         created = !!entry
         // a concurrent retry stored it first (the unique request id): answer that row
-        if (!entry) entry = await existing(e.requestId)
+        if (!entry) entry = await existing(userId, e.requestId)
         if (!entry) throw new Error('log insert returned no row')
       }
-      return { entry, created, totals: dayTotals(await store.listLog(e.date)) }
+      return { entry, created, totals: dayTotals(await store.listLog(userId, e.date)) }
     },
-    /** @param {number} id */
-    deleteLog: (id) => archived(store.deleteLog(id)),
-    /** Per-day sums of the log between two dates (the page's adherence view). @param {string} from @param {string} to */
-    summary: async (from, to) => daySummaries(await store.listLogRange(from, to)),
+    /** @param {number} userId @param {number} id */
+    deleteLog: (userId, id) => archived(store.deleteLog(userId, id)),
+    /** Per-day sums of the log between two dates (the page's adherence view). @param {number} userId @param {string} from @param {string} to */
+    summary: async (userId, from, to) => daySummaries(await store.listLogRange(userId, from, to)),
 
-    getSettings: () => store.getSettings(),
-    /** @param {SettingsPatch} s */
-    updateSettings: (s) => store.updateSettings(s),
-    getProfile: () => store.getProfile(),
-    /** @param {Parameters<FoodStore['putProfile']>[0]} p */
-    putProfile: (p) => store.putProfile(p)
+    /** @param {number} userId */
+    getSettings: (userId) => store.getSettings(userId),
+    /** @param {number} userId @param {SettingsPatch} s */
+    updateSettings: (userId, s) => store.updateSettings(userId, s),
+    /** @param {number} userId */
+    getProfile: (userId) => store.getProfile(userId),
+    /** @param {number} userId @param {Parameters<FoodStore['putProfile']>[1]} p */
+    putProfile: (userId, p) => store.putProfile(userId, p)
   }
 }
 

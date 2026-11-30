@@ -18,6 +18,8 @@ import { GOALS, DAY_TYPES } from '../../lib/nutrition/targets.mjs';
 import { MEAL_SLOTS } from '../../lib/nutrition/slots.mjs';
 import { es as esAct, en as enAct } from '../src/i18n/activity-templates.mjs';
 import { es as esSync, en as enSync } from '../src/i18n/sync-templates.mjs';
+import { es as esSignin, en as enSignin } from '../src/i18n/signin-templates.mjs';
+import { es as esProfileT, en as enProfileT } from '../src/i18n/profile-templates.mjs';
 import { es as esDate, en as enDate } from '../src/i18n/date-templates.mjs';
 import { es as esDetail, en as enDetail } from '../src/i18n/detail-templates.mjs';
 import { DETAIL_KEYS } from '../../lib/detail/detail.mjs';
@@ -407,4 +409,17 @@ test('every journal behaviour has its question and short name in both languages'
       assert.equal(typeof /** @type {Record<string, string>} */ (T.home.journal.names)[b.key], 'string', `names.${b.key}`);
     }
   }
+});
+
+test('signin-templates.mjs (sign-in sheet) and the profile account section: identical key trees, no empty leaves, the codes signin.ts maps', () => {
+  assert.deepEqual(keyTree(esSignin), keyTree(enSignin));
+  assert.deepEqual(keyTree(esProfileT.account), keyTree(enProfileT.account));
+  for (const [locale, dict] of /** @type {[string, object][]} */ ([['es', esSignin], ['en', enSignin], ['es', esProfileT.account], ['en', enProfileT.account]])) {
+    for (const [path, value] of leaves(dict)) {
+      assert.equal(typeof value, 'string', `${locale} ${path}`);
+      assert.notEqual(/** @type {string} */ (value).trim(), '', `${locale} ${path} must not be empty`);
+    }
+  }
+  for (const dict of [esSignin, enSignin]) assert.deepEqual(Object.keys(dict.errors), ['invalid_credentials', 'rate_limited', 'offline', 'generic']);
+  for (const dict of [esProfileT.account, enProfileT.account]) assert.match(dict.signedInAs, /\{name\}/);
 });

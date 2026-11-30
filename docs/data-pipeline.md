@@ -8,6 +8,14 @@ for the documents, `files/import/export.xml` for the Health export); `lib/paths.
 [`development.md`](development.md#where-the-data-files-live) have the table and the one-time
 `npm run migrate:data-root` for a clone from before it.
 
+On a LOOP server with several users, user 1 (the owner of an install from before multi-user) keeps the data root and the
+files folder exactly where they are, and every other user has the same layout under `users/<id>/` of each (their data root
+`<HC_DATA_DIR>/users/<id>/`, their files `<files folder>/users/<id>/`): the server's per-user refresh child is simply this
+same pipeline run with that user's `HC_DATA_DIR` and `HC_FILES_DIR`, so the Health import (`files/import/`), the syncs and the
+manuals follow the user's own folders ([`lan-services.md` → Per-user data roots and the page build](lan-services.md#per-user-data);
+the path rule is `lib/user-paths.mjs`). `users` is reserved at those roots, never user 1's data. A coach clone is not
+affected: it always has one flat data root, whichever user's token it holds.
+
 **The data root guard** (`scripts/lib/data-root-guard.mjs`). A data root (`HC_DATA_DIR`) or files folder
 (`HC_FILES_DIR`) inside the clone is accepted only when `git check-ignore` matches it (the default `loop-data/` is in
 `.gitignore`; so is anything under `backups/`). Otherwise the commands that write there stop before writing anything,
@@ -468,7 +476,8 @@ token, base URL and keyset paging as `/export/strava`; the server side, the key 
 [`lan-services.md`](lan-services.md)) and rebuilds `workout-plans.csv`: what was planned vs what was done, per
 session (shown in the day sheet, [`detail-views.md`](detail-views.md)).
 
-- **Optional:** with no `GARMIN_API_KEY` on the server, `/export/garmin` answers `[]` and the sync keeps the
+- **Optional:** with no Garmin key for the token's user (the env `GARMIN_API_KEY` is the owner's; another user's is stored with
+  `scripts/user.js garmin <username>`), `/export/garmin` answers `[]` and the sync keeps the
   file as it is (none is created). No ingest token, an older ingest image (`404`), a `503` or a refused
   connection is a one-line note and exit 0, never a failed `npm run sync`, and the file is left untouched:
   stored plans stay.
@@ -574,6 +583,22 @@ the terminal without echoing it (the server's `INGEST_TOKEN`; or `INGEST_TOKEN` 
 `GET <url>/export/files` with it and saves `{url, token}` in **`loop-data/server.json`** (the data root's, mode 600,
 gitignored with it). The token is never printed.
 
+The token is the one of the person the clone belongs to: the server's `INGEST_TOKEN` is the owner's (user 1), and any other
+person uses a per-user machine token the operator issues with `user.js token add <username>`
+([`lan-services.md` → Machine tokens](lan-services.md#machine-tokens)); every read and write the clone makes (the exports, the
+owner documents, the annotate call) then acts for that person only. **A non-default user's clone mirrors that user's data**:
+`/export/files` and `/export/file` serve the token user's own data root and files folder, which on the server sit under
+`users/<id>/` (`<HC_DATA_DIR>/users/<id>/`, and `<files folder>/users/<id>/` for the documents and manuals;
+[`lan-services.md` → Per-user data roots and the page build](lan-services.md#per-user-data)), so `npm run connect` with that
+token saves it and `npm run sync` mirrors that user's `extract/`, `profile/`, `foodlog/`, `files/documents/` and
+`files/manuals/` into the clone's own flat data root (the clone never sees `users/`, and never another user's file: the
+server picks the root from the token, nothing in the request does). The owner's clone (the env `INGEST_TOKEN`) is unchanged.
+**Providers are per user** ([`lan-services.md` → Strava and Garmin per user](lan-services.md#providers-per-user)): `POST /sync/strava|garmin`
+and the annotate call run that token user's own Strava / Garmin (`409 … not configured` when they have none). To set a person up, the operator
+runs `scripts/user.js strava <username> --client-id <their Strava app's id>` (it prints the authorize URL and asks for the client secret and
+the code without echo) and `scripts/user.js garmin <username> [--expires YYYY-MM-DD]` on the server; their data then syncs into their own rows
+and their own clone mirrors it.
+
 | `GET /export/files` answers | `npm run connect` |
 | --- | --- |
 | `200` | saves it: `Connected: <url> is a LOOP server; saved to loop-data/server.json (mode 600)...`; exit 0 |
@@ -597,6 +622,7 @@ in any terminal.
 | `200` (a container-mode server) | client mode, below |
 | `404` (a host-mode server, or an image from before this route) | every sync script, as before, after `Note: <url>/export/files answered HTTP 404 (no /export/files: a host-mode server); running the local syncs` |
 | `401` | stops with `ERROR: ... refused the ingest token (HTTP 401)`, naming `npm run connect` and `INGEST_TOKEN`; exit 1 |
+| `403` (another user's machine token) | the local syncs, as for any other status: `Note: <url>/export/files answered HTTP 403; running the local syncs` |
 | no answer, another status | every sync script, which warn as before, after `Note: <url>/export/files did not answer (<code>)` / `answered HTTP <n>; running the local syncs` |
 | no token | every sync script, which warn as before |
 

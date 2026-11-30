@@ -39,7 +39,7 @@ A Strava / WHOOP-style profile, honest data only.
 
 ## The profile sheet
 
-Order: header → goal → upcoming events → Body → Gear → Devices → Supplements → Strava.
+Order: header → goal → upcoming events → Body → Gear → Devices → Supplements → Strava → Account (only with a login on the server, below).
 
 ### Goal setting
 
@@ -80,6 +80,17 @@ Heading `Próximas pruebas`; sits right after the goal. Omitted without events.
 | Devices (`Dispositivos`) | Manual first; Strava-derived ones deduped by name (case-insensitive), usage merged into a manual entry of the same name (which keeps its `manual`); `hiddenDevices` dropped; a "Manual" link per device with a manual ([device manuals](#device-manuals-lan-page-only)); none → "your coach adds them to your profile" |
 | Supplements (`Suplementos`) | Name, dose, meal; omitted when there are none |
 | Strava | Focus + snapshot date |
+
+### Account and sign-out (only with a login on the server)
+
+LOOP's own login ([`lan-services.md`](lan-services.md) → Login) has a page side, `web/src/client/signin.ts`
+(`window.HCAuth`, details in [`plan-page.md`](plan-page.md) → Sign-in sheet). When the session check answers
+`{open: false, username}` the sheet ends with an **Account** section (`Cuenta`): "Signed in as <username>" and a
+**Sign out** button (`Cerrar sesión`). A tap posts `/api/auth/logout` and the sign-in sheet opens; if the server does
+not answer, the section says so and the session stays. The section is drawn ONLY for that answer: open single-user mode
+(`{open: true}`, no password exists yet), a server that predates `/auth` (404), no answer, a page opened from a file and
+the example / demo build have no session, so the sheet is exactly as before. A sheet drawn before the session answer
+(a `#profile` link) is drawn again when it arrives. Copy: `account` in `web/src/i18n/profile-templates.mjs`.
 
 ### Empty state and styles
 

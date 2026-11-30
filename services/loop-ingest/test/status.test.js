@@ -30,8 +30,8 @@ function fakePool ({ state = null, lastPayload = null, failWrites = false, failR
         if (garmin instanceof Error) throw garmin
         return { rows: garmin ? [garmin] : [] }
       }
-      if (/^\s*UPDATE garmin_sync_state/.test(sql)) return { rows: [] }
-      if (/^\s*UPDATE sync_status/.test(sql)) {
+      if (/^\s*INSERT INTO garmin_sync_state/.test(sql)) return { rows: [] }
+      if (/^\s*INSERT INTO sync_status/.test(sql)) {
         if (failWrites) throw new Error('db down')
         return { rows: [] }
       }
@@ -47,7 +47,7 @@ test('snapshot: exact key set, ISO timestamps, coarse codes, the configured flag
     state: { last_strava_ok_at: new Date(T0 - 3_600_000), last_strava_error: null, last_trigger_at: new Date(T0 - 60_000), trigger_seq: '12' },
     lastPayload: new Date(T0 - 300_000)
   })
-  const status = createSyncStatus({ pool, stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, now: () => T0 })
   await status.load()
 
   assert.deepEqual(await status.snapshot(), {
@@ -64,12 +64,14 @@ test('snapshot: exact key set, ISO timestamps, coarse codes, the configured flag
     lastGarminError: null,
     garminKeyExpires: null
   })
+  // every read is for the user the status was built for
+  assert.deepEqual(pool.calls.filter((c) => /FROM sync_status|FROM raw_payload/.test(c.sql)).map((c) => c.values), [[1], [1]])
   const payloadQuery = /** @type {Call} */ (pool.calls.find((c) => /FROM raw_payload/.test(c.sql))).sql
   assert.equal(/** @type {RegExpExecArray} */ (/SELECT\s+([\s\S]*?)\s+FROM/i.exec(payloadQuery))[1], 'MAX(received_at) AS last', 'selects one timestamp, never payload columns')
 })
 
 test('an empty database reports nulls and seq 0, not errors', async () => {
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: false, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: false, now: () => T0 })
   await status.load()
   const snap = await status.snapshot()
   assert.deepEqual(Object.keys(snap).sort(), KEYS)
@@ -84,7 +86,7 @@ test('status codes are the fixed coarse set', () => {
 test('Strava errors are exposed ONLY as coarse codes; no raw error text ever leaks', async () => {
   let t = T0
   const pool = fakePool()
-  const status = createSyncStatus({ pool, stravaConfigured: true, now: () => t, log: () => {} })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, now: () => t, log: () => {} })
   await status.load()
 
   const cases = [
@@ -100,20 +102,20 @@ test('Strava errors are exposed ONLY as coarse codes; no raw error text ever lea
     assert.equal(snap.lastStravaError, expected)
     assert.doesNotMatch(JSON.stringify(snap), /secret|refresh failed|401/)
   }
-  const persisted = pool.calls.filter((c) => /UPDATE sync_status/.test(c.sql)).map((c) => JSON.stringify(c.values))
+  const persisted = pool.calls.filter((c) => /INSERT INTO sync_status/.test(c.sql)).map((c) => JSON.stringify(c.values))
   for (const v of persisted) assert.doesNotMatch(v, /secret|refresh failed/, 'only codes reach the DB too')
 })
 
 test('a legacy raw message stored by an older version is sanitized on load', async () => {
   const pool = fakePool({ state: { last_strava_error: 'strava activities failed: 500 at https://x', last_strava_ok_at: null } })
-  const status = createSyncStatus({ pool, stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, now: () => T0 })
   await status.load()
   assert.equal((await status.snapshot()).lastStravaError, 'strava_other')
 })
 
 test('recordStravaOk clears the error; an error never erases the last success', async () => {
   let t = T0
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: true, now: () => t })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: true, now: () => t })
   await status.recordStravaError('strava_auth')
   t += 1000
   await status.recordStravaOk()
@@ -128,7 +130,7 @@ test('recordStravaOk clears the error; an error never erases the last success', 
 })
 
 test('token save failure shows as strava_token_save until a later save succeeds', async () => {
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: true, now: () => T0 })
   await status.recordTokenSave(false)
   await status.recordStravaOk() // the pull itself worked
   assert.equal((await status.snapshot()).lastStravaError, 'strava_token_save')
@@ -138,7 +140,7 @@ test('token save failure shows as strava_token_save until a later save succeeds'
 
 test('stravaFresh: true only when the last success is younger than the interval', async () => {
   let t = T0
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: true, now: () => t })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: true, now: () => t })
   assert.equal(status.stravaFresh(300_000), false, 'never succeeded')
   await status.recordStravaOk()
   t += 299_999
@@ -149,20 +151,22 @@ test('stravaFresh: true only when the last success is younger than the interval'
 
 test('trigger sequence: increments synchronously, persisted monotonically (GREATEST)', async () => {
   const pool = fakePool({ state: { trigger_seq: 7 } })
-  const status = createSyncStatus({ pool, stravaConfigured: false, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, now: () => T0 })
   await status.load()
   assert.equal(status.currentSeq(), 7)
   assert.equal(status.nextTriggerSeq(), 8)
   assert.equal(status.nextTriggerSeq(), 9)
   assert.equal(status.currentSeq(), 9)
   await new Promise((resolve) => setImmediate(resolve))
-  const write = /** @type {Call} */ (pool.calls.filter((c) => /UPDATE sync_status/.test(c.sql)).at(-1))
-  assert.match(write.sql, /trigger_seq\s*=\s*GREATEST\(trigger_seq,/)
+  const write = /** @type {Call} */ (pool.calls.filter((c) => /INSERT INTO sync_status/.test(c.sql)).at(-1))
+  assert.match(write.sql, /ON CONFLICT \(user_id\) DO UPDATE/)
+  assert.match(write.sql, /trigger_seq\s*=\s*GREATEST\(sync_status\.trigger_seq, EXCLUDED\.trigger_seq\)/)
   assert.ok(write.values.includes(9))
+  assert.equal(write.values.at(-1), 1, 'the user id is the last value')
 })
 
 test('load takes the max of the DB seq and the trigger file seq (seq never goes backwards)', async () => {
-  const status = createSyncStatus({ pool: fakePool({ state: { trigger_seq: 3 } }), stravaConfigured: false, now: () => T0, readTriggerSeq: async () => 20 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool({ state: { trigger_seq: 3 } }), stravaConfigured: false, now: () => T0, readTriggerSeq: async () => 20 })
   await status.load()
   assert.equal(status.currentSeq(), 20)
 })
@@ -171,7 +175,7 @@ test('a failed load is logged, never thrown, and retried on the next snapshot', 
   /** @type {{ event?: string }[]} */
   const logs = []
   const pool = fakePool({ state: { trigger_seq: 5, last_strava_ok_at: new Date(T0) }, failReads: 1 })
-  const status = createSyncStatus({ pool, stravaConfigured: true, now: () => T0, log: (l) => logs.push(JSON.parse(l)), readTriggerSeq: async () => 2 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, now: () => T0, log: (l) => logs.push(JSON.parse(l)), readTriggerSeq: async () => 2 })
   await status.load()
   assert.equal(status.currentSeq(), 2, 'falls back to the trigger file seq')
   assert.equal(logs[0].event, 'sync_status_load_failed')
@@ -182,7 +186,7 @@ test('a failed load is logged, never thrown, and retried on the next snapshot', 
 
 test('recordTrigger / recordTriggerError expose trigger_write with its seq; a later success clears it', async () => {
   let t = T0
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: false, now: () => t })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: false, now: () => t })
   await status.recordTriggerError(3)
   let snap = await status.snapshot()
   assert.equal(snap.lastTriggerError, 'trigger_write')
@@ -198,7 +202,7 @@ test('recordTrigger / recordTriggerError expose trigger_write with its seq; a la
 test('snapshot is cached for 5 s (bounded DB load); own state changes invalidate it', async () => {
   let t = T0
   const pool = fakePool({ lastPayload: new Date(T0 - 60_000) })
-  const status = createSyncStatus({ pool, stravaConfigured: false, now: () => t })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, now: () => t })
   const reads = () => pool.calls.filter((c) => /FROM raw_payload/.test(c.sql)).length
   assert.equal(SNAPSHOT_TTL_MS, 5000)
   await status.snapshot()
@@ -215,7 +219,7 @@ test('snapshot is cached for 5 s (bounded DB load); own state changes invalidate
 test('a failed persist keeps the in-memory value and never throws', async () => {
   /** @type {{ event?: string }[]} */
   const logs = []
-  const status = createSyncStatus({ pool: fakePool({ failWrites: true }), stravaConfigured: true, now: () => T0, log: (l) => logs.push(JSON.parse(l)) })
+  const status = createSyncStatus({ userId: 1, pool: fakePool({ failWrites: true }), stravaConfigured: true, now: () => T0, log: (l) => logs.push(JSON.parse(l)) })
   await status.recordStravaOk()
   assert.equal((await status.snapshot()).lastStravaOkAt, '2030-01-02T10:00:00.000Z')
   assert.equal(logs[0].event, 'sync_status_persist_failed')
@@ -224,6 +228,7 @@ test('a failed persist keeps the in-memory value and never throws', async () => 
 test('health: degraded when the PERSISTED last success is older than 6 h (a restart does not reset it)', async () => {
   let t = T0
   const status = createSyncStatus({
+    userId: 1,
     pool: fakePool({ state: { last_strava_ok_at: new Date(T0 - STRAVA_STALE_MS - 1) } }),
     stravaConfigured: true,
     now: () => t
@@ -238,18 +243,18 @@ test('health: degraded when the PERSISTED last success is older than 6 h (a rest
 })
 
 test('health: configured but never succeeded is degraded (no startup grace to hide a broken token)', async () => {
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: true, now: () => T0 })
   await status.load()
   assert.deepEqual(status.health(), { degraded: true, reason: 'strava_stale' })
 })
 
 test('health: never degraded when Strava is not configured', async () => {
-  const status = createSyncStatus({ pool: fakePool(), stravaConfigured: false, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: false, now: () => T0 })
   assert.deepEqual(status.health(), { degraded: false })
 })
 
 test('every snapshot value is a timestamp, a code, a number or a boolean', async () => {
-  const status = createSyncStatus({ pool: fakePool({ lastPayload: new Date(T0) }), stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool: fakePool({ lastPayload: new Date(T0) }), stravaConfigured: true, now: () => T0 })
   await status.recordStravaError('strava_auth')
   await status.recordTriggerError(1)
   for (const [key, value] of Object.entries(await status.snapshot())) {
@@ -271,28 +276,28 @@ test('sql/003_sync.sql defines every sync_status column status.js reads or write
 })
 
 test('lastTriggerAtMs: the persisted last trigger write as epoch ms, null when none', async () => {
-  const empty = createSyncStatus({ pool: fakePool(), stravaConfigured: false, now: () => T0 })
+  const empty = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: false, now: () => T0 })
   await empty.load()
   assert.equal(empty.lastTriggerAtMs(), null)
   const pool = fakePool({ state: { last_trigger_at: new Date(T0 - 60_000), trigger_seq: '3' } })
-  const status = createSyncStatus({ pool, stravaConfigured: false, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, now: () => T0 })
   await status.load()
   assert.equal(status.lastTriggerAtMs(), T0 - 60_000)
 })
 
 test('container mode: recordTriggerError(seq, build) is exposed and persisted, survives a restart, unknown codes coerce to trigger_write', async () => {
   const pool = fakePool()
-  const status = createSyncStatus({ pool, stravaConfigured: false, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, now: () => T0 })
   await status.recordTriggerError(6, 'build')
   let snap = await status.snapshot()
   assert.equal(snap.lastTriggerError, 'build')
   assert.equal(snap.lastTriggerErrorSeq, 6)
-  const write = /** @type {Call} */ (pool.calls.filter((c) => /UPDATE sync_status/.test(c.sql)).pop())
+  const write = /** @type {Call} */ (pool.calls.filter((c) => /INSERT INTO sync_status/.test(c.sql)).pop())
   assert.ok(write.values.includes('build'), 'persisted')
-  const fresh = createSyncStatus({ pool: fakePool(), stravaConfigured: false, now: () => T0 + 10_000 })
+  const fresh = createSyncStatus({ userId: 1, pool: fakePool(), stravaConfigured: false, now: () => T0 + 10_000 })
   await fresh.recordTriggerError(7, 'Error: ENOENT /secret/path')
   assert.equal((await fresh.snapshot()).lastTriggerError, 'trigger_write', 'never raw text')
-  const restarted = createSyncStatus({ pool: fakePool({ state: { trigger_seq: 6, last_trigger_error: 'build', last_trigger_error_seq: 6 } }), stravaConfigured: false, now: () => T0 })
+  const restarted = createSyncStatus({ userId: 1, pool: fakePool({ state: { trigger_seq: 6, last_trigger_error: 'build', last_trigger_error_seq: 6 } }), stravaConfigured: false, now: () => T0 })
   await restarted.load()
   snap = await restarted.snapshot()
   assert.equal(snap.lastTriggerError, 'build')
@@ -301,7 +306,7 @@ test('container mode: recordTriggerError(seq, build) is exposed and persisted, s
 
 test('garmin unconfigured: the snapshot says so with nulls, and status never reads or writes the Garmin row', async () => {
   const pool = fakePool()
-  const status = createSyncStatus({ pool, stravaConfigured: true, now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, now: () => T0 })
   await status.load()
   const snap = await status.snapshot()
   assert.equal(snap.garminConfigured, false)
@@ -314,7 +319,7 @@ test('garmin unconfigured: the snapshot says so with nulls, and status never rea
 
 test('garmin: the persisted state loads back; ok clears the error; errors are coarse garmin_* codes; expiry passes through', async () => {
   const pool = fakePool({ garmin: { ok_at: new Date(T0 - 3_600_000), error: 'raw text from an old version', error_at: new Date(T0 - 60_000), history_complete: true } })
-  const status = createSyncStatus({ pool, stravaConfigured: false, garminConfigured: true, garminKeyExpires: '2031-01-31', now: () => T0 })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, garminConfigured: true, garminKeyExpires: '2031-01-31', now: () => T0 })
   await status.load()
   let snap = await status.snapshot()
   assert.equal(snap.garminConfigured, true)
@@ -334,8 +339,8 @@ test('garmin: the persisted state loads back; ok clears the error; errors are co
   assert.equal(snap.lastGarminError, null)
   assert.equal(snap.lastGarminOkAt, new Date(T0).toISOString())
   assert.equal(status.garminFresh(60_000), true)
-  const write = pool.calls.filter((c) => /UPDATE garmin_sync_state/.test(c.sql)).at(-1)
-  assert.deepEqual(write?.values, [new Date(T0).toISOString(), null, null])
+  const write = pool.calls.filter((c) => /INSERT INTO garmin_sync_state/.test(c.sql)).at(-1)
+  assert.deepEqual(write?.values, [new Date(T0).toISOString(), null, null, 1], 'the user id is the last value')
   assert.deepEqual(status.health(), { degraded: false }, 'Garmin never degrades /healthz (Strava owns that flag)')
 })
 
@@ -343,11 +348,17 @@ test('garmin: a failed read of its row (migration unavailable) is logged and lea
   /** @type {string[]} */
   const lines = []
   const pool = fakePool({ state: { last_strava_ok_at: new Date(T0), trigger_seq: '3' }, garmin: new Error('relation "garmin_sync_state" does not exist') })
-  const status = createSyncStatus({ pool, stravaConfigured: true, garminConfigured: true, now: () => T0, log: (l) => lines.push(l) })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: true, garminConfigured: true, now: () => T0, log: (l) => lines.push(l) })
   await status.load()
   const snap = await status.snapshot()
   assert.equal(snap.triggerSeq, 3)
   assert.equal(snap.lastStravaOkAt, new Date(T0).toISOString())
   assert.equal(snap.lastGarminOkAt, null)
   assert.ok(lines.some((l) => JSON.parse(l).event === 'garmin_status_load_failed'))
+})
+
+test('a status built without a valid user id is refused (no default user)', () => {
+  for (const userId of [undefined, null, 0, -1, '1']) {
+    assert.throws(() => createSyncStatus(/** @type {any} */ ({ pool: fakePool(), userId, stravaConfigured: false })), TypeError, String(userId))
+  }
 })

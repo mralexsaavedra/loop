@@ -14,10 +14,15 @@
  * (garmin_auth / garmin_network / garmin_other) live in their own row (garmin_sync_state, sql/015_garmin.sql,
  * through garmin-db.js), never in the Strava fields, and never degrade /healthz. `garminKeyExpires` is the
  * owner-given GARMIN_API_KEY_EXPIRES date (the API does not report it), already validated (garmin.js).
+ *
+ * Which providers a user HAS is per user (provider-sync.js): with `providers` (an async lookup of that user's credentials, ids
+ * and a date only), `stravaConfigured`, `garminConfigured` and `garminKeyExpires` come from it; the static options are what a
+ * single-user composition passes and what answers while the lookup fails.
  */
 import { saveSyncStatus, loadSyncStatus } from './sync-status-db.js'
 import { loadGarminState, saveGarminStatus } from './garmin-db.js'
 import { lastRawPayloadAt } from './raw-payload-db.js'
+import { assertUserId } from './tenancy.js'
 
 export const STRAVA_STALE_MS = 6 * 3_600_000
 export const SNAPSHOT_TTL_MS = 5000
@@ -65,15 +70,33 @@ function garminCode (value) {
   return GARMIN_CODES.has(code) ? code : 'garmin_other'
 }
 
+/** Which providers a user has (provider-sync.js providersOf). @typedef {{ strava: boolean, garmin: boolean, garminKeyExpires: string | null }} ProvidersOf */
+
 /**
- * @param {{ pool: import('./db.js').Queryable, stravaConfigured?: unknown, garminConfigured?: unknown,
- *   garminKeyExpires?: string | null, now?: () => number,
+ * `userId`: whose freshness this tracks (the composition layer passes it; there is no default).
+ * @param {{ pool: import('./db.js').Queryable, userId: number, stravaConfigured?: unknown, garminConfigured?: unknown,
+ *   garminKeyExpires?: string | null, providers?: (() => Promise<ProvidersOf>) | null, now?: () => number,
  *   readTriggerSeq?: (() => Promise<number>) | null, log?: (line: string) => void }} options
  */
-export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = false, garminKeyExpires = null, now = Date.now, readTriggerSeq = null, log = console.log }) {
+export function createSyncStatus ({ pool, userId, stravaConfigured, garminConfigured = false, garminKeyExpires = null, providers = null, now = Date.now, readTriggerSeq = null, log = console.log }) {
+  assertUserId(userId)
   /** The Garmin freshness (its own row; only touched when configured). @type {import('./garmin-db.js').GarminStatusState} */
   const garmin = { okAt: null, error: null, errorAt: null }
-  let garminLoaded = !garminConfigured
+  let garminLoaded = !garminConfigured && !providers
+  /** The last successful answer of `providers` (null until one, or without one). @type {ProvidersOf | null} */
+  let provided = null
+  const stravaOn = () => (provided ? provided.strava : Boolean(stravaConfigured))
+  const garminOn = () => (provided ? provided.garmin : Boolean(garminConfigured))
+
+  async function refreshProviders () {
+    if (!providers) return
+    try {
+      provided = await providers()
+      changed()
+    } catch (err) {
+      log(JSON.stringify({ event: 'provider_status_failed', message: /** @type {Error} */ (err).message }))
+    }
+  }
   /** @type {SyncState} */
   const state = {
     stravaOkAt: null,
@@ -93,7 +116,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
 
   async function persist () {
     try {
-      await saveSyncStatus(pool, state)
+      await saveSyncStatus(pool, userId, state)
     } catch (err) {
       // Freshness bookkeeping must never fail a sync or a request.
       log(JSON.stringify({ event: 'sync_status_persist_failed', message: /** @type {Error} */ (err).message }))
@@ -102,7 +125,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
 
   async function persistGarmin () {
     try {
-      await saveGarminStatus(pool, garmin)
+      await saveGarminStatus(pool, userId, garmin)
     } catch (err) {
       log(JSON.stringify({ event: 'garmin_status_persist_failed', message: /** @type {Error} */ (err).message }))
     }
@@ -111,7 +134,7 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
   // its own read, apart from the main row: a missing Garmin table (its optional migration failed) never hides the rest
   async function loadGarmin () {
     try {
-      const row = await loadGarminState(pool)
+      const row = await loadGarminState(pool, userId)
       garminLoaded = true
       changed()
       garmin.okAt = garmin.okAt ?? row.okAt
@@ -125,11 +148,12 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
   }
 
   async function load () {
-    if (!garminLoaded) await loadGarmin()
+    await refreshProviders()
+    if (!garminLoaded && garminOn()) await loadGarmin()
     const fileSeq = readTriggerSeq ? toSeq(await readTriggerSeq().catch(() => 0)) : 0
     state.triggerSeq = Math.max(state.triggerSeq, fileSeq)
     try {
-      const row = await loadSyncStatus(pool)
+      const row = await loadSyncStatus(pool, userId)
       loaded = true
       changed()
       if (!row) return
@@ -247,10 +271,13 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
       const t = now()
       if (cache && t - cache.at < SNAPSHOT_TTL_MS) return cache.value
       if (!loaded) await load()
-      else if (!garminLoaded) await loadGarmin()
+      else {
+        await refreshProviders()
+        if (!garminLoaded && garminOn()) await loadGarmin()
+      }
       let lastShortcutAt = null
       try {
-        lastShortcutAt = toIso(await lastRawPayloadAt(pool))
+        lastShortcutAt = toIso(await lastRawPayloadAt(pool, userId))
       } catch (err) {
         log(JSON.stringify({ event: 'sync_status_read_failed', message: /** @type {Error} */ (err).message }))
       }
@@ -262,11 +289,11 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
         lastTriggerError: state.triggerError,
         lastTriggerErrorSeq: state.triggerErrorSeq,
         triggerSeq: state.triggerSeq,
-        stravaConfigured: Boolean(stravaConfigured),
-        garminConfigured: Boolean(garminConfigured),
+        stravaConfigured: stravaOn(),
+        garminConfigured: garminOn(),
         lastGarminOkAt: garmin.okAt,
         lastGarminError: garmin.error,
-        garminKeyExpires: garminConfigured ? garminKeyExpires : null
+        garminKeyExpires: garminOn() ? (provided ? provided.garminKeyExpires : garminKeyExpires) : null
       }
       cache = { at: t, value }
       return value
@@ -278,9 +305,39 @@ export function createSyncStatus ({ pool, stravaConfigured, garminConfigured = f
      * loop must not hide a permanently broken token behind a fresh grace period.
      */
     health () {
-      if (!stravaConfigured) return { degraded: false }
+      if (!stravaOn()) return { degraded: false }
       const okAt = state.stravaOkAt ? Date.parse(state.stravaOkAt) : null
       return okAt == null || now() - okAt > STRAVA_STALE_MS ? { degraded: true, reason: 'strava_stale' } : { degraded: false }
     }
+  }
+}
+
+/**
+ * The per-user freshness readers (server.js builds one and uses it for GET /sync/status, for every user's sync trigger
+ * and for the page build's failure report): the default user's is the LIVE `defaultStatus` (the Strava / Garmin loops run
+ * for that user); any other user gets a status of their own, built once and kept: their last Shortcut payload and their
+ * own sync_status row (the sequence number, the last build's outcome). No provider is theirs yet, so those fields stay at
+ * their idle values. `providersFor(userId)` (optional; provider-sync.js) is that user's lookup of which providers they have: the
+ * Strava / Garmin fields of their status are theirs, never another user's or the env's (the env is the owner's, resolved there).
+ * `readTriggerSeqFor(userId)` (optional) is that user's way to read the sequence their last publish
+ * recorded (their site dir's status.json), the same seed the default user gets from `readTriggerSeq`. A bad id throws
+ * (assertUserId), which the route turns into a 500, never another user's snapshot.
+ * @param {{ pool: import('./db.js').Queryable, defaultUserId: number, defaultStatus: ReturnType<typeof createSyncStatus>,
+ *   readTriggerSeqFor?: ((userId: number) => () => Promise<number>) | null,
+ *   providersFor?: ((userId: number) => () => Promise<ProvidersOf>) | null, now?: () => number, log?: (line: string) => void }} options
+ * @returns {(userId: number) => ReturnType<typeof createSyncStatus>}
+ */
+export function createStatusFor ({ pool, defaultUserId, defaultStatus, readTriggerSeqFor = null, providersFor = null, now, log }) {
+  /** @type {Map<number, ReturnType<typeof createSyncStatus>>} */
+  const readers = new Map()
+  return (userId) => {
+    assertUserId(userId)
+    if (userId === defaultUserId) return defaultStatus
+    let reader = readers.get(userId)
+    if (!reader) {
+      reader = createSyncStatus({ pool, userId, stravaConfigured: false, garminConfigured: false, providers: providersFor ? providersFor(userId) : null, readTriggerSeq: readTriggerSeqFor ? readTriggerSeqFor(userId) : null, ...(now ? { now } : {}), ...(log ? { log } : {}) })
+      readers.set(userId, reader)
+    }
+    return reader
   }
 }

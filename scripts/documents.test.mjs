@@ -26,8 +26,8 @@ async function service() {
   const rows = /** @type {Map<string, TestRow>} */ (new Map());
   /** @type {import('../services/loop-ingest/src/documents.js').DocumentStore} */
   const store = {
-    async get(kind) { return rows.get(kind) ?? null; },
-    async put(kind, data, expected) {
+    async get(_userId, kind) { return rows.get(kind) ?? null; },
+    async put(_userId, kind, data, expected) {
       if ((rows.get(kind)?.revision ?? 0) !== expected) return null;
       const row = { data: structuredClone(data), revision: expected + 1, updatedAt: '2030-01-01T00:00:00.000Z' };
       rows.set(kind, row);

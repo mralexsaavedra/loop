@@ -6,30 +6,34 @@
  * (strava-annotate.js) and the export handler (export.js) call them. No fetch here.
  */
 
+import { assertUserId } from './tenancy.js'
+
 /** @typedef {import('./db.js').Queryable} Queryable @typedef {import('./db.js').Pool} Pool */
 /** The rotated refresh token's store (createTokenStore; strava.js createTokenProvider). @typedef {{ load: () => Promise<string | null>, save: (token: string) => Promise<void> }} TokenStore */
 /** One activity as Strava's list returns it, stored whole as the payload (untrusted JSON). @typedef {Record<string, any>} StravaPayload */
 
-/** Persistence for the rotated refresh token (single row, sql/003_sync.sql). */
-/** @param {Queryable} pool @returns {TokenStore} */
-export function createTokenStore (pool) {
+/** Persistence for the user's rotated refresh token (one row per user, sql/003_sync.sql + 016). The store is bound to one user at construction. */
+/** @param {Queryable} pool @param {number} userId @returns {TokenStore} */
+export function createTokenStore (pool, userId) {
+  assertUserId(userId)
   return {
     async load () {
-      const { rows } = await pool.query('SELECT refresh_token FROM strava_token WHERE id = 1')
+      const { rows } = await pool.query('SELECT refresh_token FROM strava_token WHERE user_id = $1', [userId])
       return rows[0]?.refresh_token ?? null
     },
     async save (token) {
       await pool.query(
-        `INSERT INTO strava_token (id, refresh_token, updated_at) VALUES (1, $1, now())
-         ON CONFLICT (id) DO UPDATE SET refresh_token = EXCLUDED.refresh_token, updated_at = now()`,
-        [token]
+        `INSERT INTO strava_token (user_id, refresh_token, updated_at) VALUES ($1, $2, now())
+         ON CONFLICT (user_id) DO UPDATE SET refresh_token = EXCLUDED.refresh_token, updated_at = now()`,
+        [userId, token]
       )
     }
   }
 }
 
-/** @param {Pick<Pool, 'connect'>} pool @param {StravaPayload[]} activities @returns {Promise<number>} */
-export async function upsertActivities (pool, activities) {
+/** @param {Pick<Pool, 'connect'>} pool @param {number} userId @param {StravaPayload[]} activities @returns {Promise<number>} */
+export async function upsertActivities (pool, userId, activities) {
+  assertUserId(userId)
   if (activities.length === 0) return 0
 
   const client = await pool.connect()
@@ -38,14 +42,15 @@ export async function upsertActivities (pool, activities) {
     await client.query('BEGIN')
     for (const activity of activities) {
       await client.query(
-        `INSERT INTO strava_activity (id, start_local, sport_type, name, payload)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (id) DO UPDATE
+        `INSERT INTO strava_activity (user_id, id, start_local, sport_type, name, payload)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id, id) DO UPDATE
            SET payload = EXCLUDED.payload,
                name = EXCLUDED.name,
                sport_type = EXCLUDED.sport_type,
                synced_at = now()`,
         [
+          userId,
           // id_str: Strava ids can exceed 2^53 (64-bit from 2027-06-01) and JSON.parse rounds those numbers
           activity.id_str ?? String(activity.id),
           activity.start_date_local,
@@ -55,7 +60,11 @@ export async function upsertActivities (pool, activities) {
         ]
       )
     }
-    await client.query('UPDATE strava_sync_state SET last_synced_at = now() WHERE id = 1')
+    await client.query(
+      `INSERT INTO strava_sync_state (user_id, last_synced_at) VALUES ($1, now())
+       ON CONFLICT (user_id) DO UPDATE SET last_synced_at = now()`,
+      [userId]
+    )
     await client.query('COMMIT')
   } catch (err) {
     failure = err
@@ -70,18 +79,18 @@ export async function upsertActivities (pool, activities) {
   return activities.length
 }
 
-/** The newest stored start (a `timestamp` column: a Date from pg), or null when nothing is stored. @param {Queryable} pool @returns {Promise<Date | string | null>} */
-export async function lastSyncedStart (pool) {
-  const { rows } = await pool.query('SELECT MAX(start_local) AS newest FROM strava_activity')
+/** The user's newest stored start (a `timestamp` column: a Date from pg), or null when nothing is stored. @param {Queryable} pool @param {number} userId @returns {Promise<Date | string | null>} */
+export async function lastSyncedStart (pool, userId) {
+  const { rows } = await pool.query('SELECT MAX(start_local) AS newest FROM strava_activity WHERE user_id = $1', [assertUserId(userId)])
   return rows[0]?.newest ?? null
 }
 
 /** Keeps the stored row's name in step after a rename on Strava (strava-annotate.js). */
-/** @param {Queryable} pool @param {string | number} id @param {string} name */
-export async function renameStoredActivity (pool, id, name) {
+/** @param {Queryable} pool @param {number} userId @param {string | number} id @param {string} name */
+export async function renameStoredActivity (pool, userId, id, name) {
   await pool.query(
-    `UPDATE strava_activity SET name = $2, payload = jsonb_set(payload, '{name}', to_jsonb($2::text)) WHERE id = $1`,
-    [String(id), name]
+    `UPDATE strava_activity SET name = $2, payload = jsonb_set(payload, '{name}', to_jsonb($2::text)) WHERE user_id = $3 AND id = $1`,
+    [String(id), name, assertUserId(userId)]
   )
 }
 
@@ -99,9 +108,10 @@ export async function renameStoredActivity (pool, id, name) {
  * from the activity's HR stream (hr-zones.js, sql/008_strava_hr.sql), null until the backfill has
  * reached it or when it has no HR — the repo cuts the HR zones from it). `name` and the raw
  * payload are never selected — privacy boundary for this endpoint.
- * @param {Queryable} pool @param {{ sinceId: string, limit: number }} page
+ * @param {Queryable} pool @param {number} userId @param {{ sinceId: string, limit: number }} page
  */
-export async function listStravaActivities (pool, { sinceId, limit }) {
+export async function listStravaActivities (pool, userId, { sinceId, limit }) {
+  assertUserId(userId)
   const { rows } = await pool.query(
     `SELECT id::text AS id,
             payload->>'start_date_local' AS start_local,
@@ -118,12 +128,12 @@ export async function listStravaActivities (pool, { sinceId, limit }) {
             payload->'device_watts' AS device_watts,
             payload->'trainer' AS trainer,
             (SELECT h.hr_hist FROM strava_activity_hr h
-              WHERE h.activity_id = strava_activity.id AND h.status = 'ok') AS hr_hist
+              WHERE h.user_id = strava_activity.user_id AND h.activity_id = strava_activity.id AND h.status = 'ok') AS hr_hist
        FROM strava_activity
-      WHERE id > $1
+      WHERE user_id = $3 AND id > $1
       ORDER BY id ASC
       LIMIT $2`,
-    [sinceId, limit]
+    [sinceId, limit, userId]
   )
   return rows
 }

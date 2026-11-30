@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { insertRawPayload, lastRawPayloadAt } from '../src/raw-payload-db.js'
 import {
   parseExportQuery, listRawPayloads, createExportHandler, EXPORT_PAGE_BYTES,
   parsePaging, listStravaActivities, createStravaExportHandler, createGarminExportHandler
@@ -63,38 +64,39 @@ const stored = (/** @type {number[]} */ sizes) => sizes.map((size, i) => ({ id: 
 
 test('lists payloads with parameterized, id-ordered queries', async () => {
   const pool = rawPool(stored([100]))
-  const page = await listRawPayloads(pool, { automation: 'a', sinceId: '12', limit: 5 })
+  const page = await listRawPayloads(pool, 1, { automation: 'a', sinceId: '12', limit: 5 })
   assert.deepEqual(page, { rows: [{ id: '13', received_at: 't', payload: { n: 0 } }], more: false })
-  assert.deepEqual(pool.calls[0].values, ['a', '12', 5])
-  assert.match(pool.calls[0].sql, /automation = \$1/)
+  assert.deepEqual(pool.calls[0].values, ['a', '12', 5, 1])
+  assert.match(pool.calls[0].sql, /user_id = \$4 AND automation = \$1/)
   assert.match(pool.calls[0].sql, /id > \$2/)
   assert.match(pool.calls[0].sql, /ORDER BY id ASC/)
   assert.match(pool.calls[0].sql, /LIMIT \$3/)
   assert.doesNotMatch(pool.calls[0].sql, /\bpayload\b/, 'the scan reads sizes, never the payloads')
-  assert.deepEqual(pool.calls[1].values, ['a', '12', '13'])
+  assert.deepEqual(pool.calls[1].values, ['a', '12', '13', 1], 'the payload read is scoped to the user too')
+  assert.match(pool.calls[1].sql, /user_id = \$4/)
   assert.match(pool.calls[1].sql, /id <= \$3/)
 })
 
 test('a page stops once its payloads pass the byte budget (32 MB): the row that crosses it is the last, `more` says the rest is there', async () => {
   assert.equal(EXPORT_PAGE_BYTES, 32 * MB)
   const pool = rawPool(stored([10 * MB, 10 * MB, 10 * MB, 10 * MB, 10 * MB]))
-  const page = await listRawPayloads(pool, { automation: 'a', sinceId: '12', limit: 500 })
+  const page = await listRawPayloads(pool, 1, { automation: 'a', sinceId: '12', limit: 500 })
   assert.deepEqual(page.rows.map((r) => r.id), ['13', '14', '15', '16'], '30 MB before the 4th row: it is still sent; 40 MB before the 5th')
   assert.equal(page.more, true)
-  const rest = await listRawPayloads(pool, { automation: 'a', sinceId: '16', limit: 500 })
+  const rest = await listRawPayloads(pool, 1, { automation: 'a', sinceId: '16', limit: 500 })
   assert.deepEqual([rest.rows.map((r) => r.id), rest.more], [['17'], false])
 })
 
 test('a single payload over the budget is still returned on its own (the cursor always advances)', async () => {
   const pool = rawPool(stored([40 * MB, 1]))
-  const page = await listRawPayloads(pool, { automation: 'a', sinceId: '0', limit: 500, maxBytes: 32 * MB })
+  const page = await listRawPayloads(pool, 1, { automation: 'a', sinceId: '0', limit: 500, maxBytes: 32 * MB })
   assert.deepEqual([page.rows.map((r) => r.id), page.more], [['13'], true])
 })
 
 test('more is false on a full row-limited page (the client pages on as before) and on an empty one', async () => {
-  const full = await listRawPayloads(rawPool(stored([1, 1, 1])), { automation: 'a', sinceId: '0', limit: 2 })
+  const full = await listRawPayloads(rawPool(stored([1, 1, 1])), 1, { automation: 'a', sinceId: '0', limit: 2 })
   assert.deepEqual([full.rows.length, full.more], [2, false])
-  const empty = await listRawPayloads(rawPool([]), { automation: 'a', sinceId: '0', limit: 2 })
+  const empty = await listRawPayloads(rawPool([]), 1, { automation: 'a', sinceId: '0', limit: 2 })
   assert.deepEqual(empty, { rows: [], more: false })
 })
 
@@ -170,10 +172,11 @@ test('lists strava activities with a parameterized, id-ordered query exposing on
     id: '99', start_local: '2026-08-20T07:00:00', sport_type: 'Run',
     moving_time: 1800, elapsed_time: 1900, distance: 5000, average_heartrate: 150, max_heartrate: 172
   }])
-  const rows = await listStravaActivities(pool, { sinceId: '10', limit: 5 })
+  const rows = await listStravaActivities(pool, 1, { sinceId: '10', limit: 5 })
   assert.equal(rows.length, 1)
-  assert.deepEqual(pool.calls[0].values, ['10', 5])
-  assert.match(pool.calls[0].sql, /id > \$1/)
+  assert.deepEqual(pool.calls[0].values, ['10', 5, 1])
+  assert.match(pool.calls[0].sql, /WHERE user_id = \$3 AND id > \$1/)
+  assert.match(pool.calls[0].sql, /h\.user_id = strava_activity\.user_id AND h\.activity_id = strava_activity\.id/, 'the HR join stays inside the user')
   assert.match(pool.calls[0].sql, /ORDER BY id ASC/)
   assert.match(pool.calls[0].sql, /LIMIT \$2/)
   assert.match(pool.calls[0].sql, /payload->>'start_date_local'/)
@@ -223,7 +226,7 @@ test('strava export passes suffer_score/kilojoules through, and null when the ac
     { id: '1', start_local: '2026-08-20T07:00:00', sport_type: 'Run', moving_time: 1800, suffer_score: 87, kilojoules: null },
     { id: '2', start_local: '2026-08-21T07:00:00', sport_type: 'Ride', moving_time: 3600, suffer_score: null, kilojoules: 640.5 }
   ])
-  const rows = await listStravaActivities(pool, { sinceId: '0', limit: 5 })
+  const rows = await listStravaActivities(pool, 1, { sinceId: '0', limit: 5 })
   assert.equal(rows[0].suffer_score, 87)
   assert.equal(rows[0].kilojoules, null)
   assert.equal(rows[1].suffer_score, null)
@@ -235,27 +238,27 @@ test('strava export passes total_elevation_gain through (metres), null when the 
     { id: '1', start_local: '2026-08-20T07:00:00', sport_type: 'Ride', moving_time: 3600, total_elevation_gain: 412.4 },
     { id: '2', start_local: '2026-08-21T07:00:00', sport_type: 'VirtualRide', moving_time: 3600, total_elevation_gain: null }
   ])
-  const rows = await listStravaActivities(pool, { sinceId: '0', limit: 5 })
+  const rows = await listStravaActivities(pool, 1, { sinceId: '0', limit: 5 })
   assert.equal(rows[0].total_elevation_gain, 412.4)
   assert.equal(rows[1].total_elevation_gain, null)
 })
 
 test('strava export exposes the UTC start and device_watts (ride window + real power for the energy correction)', async () => {
   const pool = fakePool([])
-  await listStravaActivities(pool, { sinceId: '0', limit: 5 })
+  await listStravaActivities(pool, 1, { sinceId: '0', limit: 5 })
   assert.match(pool.calls[0].sql, /payload->>'start_date' AS start_utc/)
   assert.match(pool.calls[0].sql, /payload->'device_watts' AS device_watts/)
 })
 
 test('strava export exposes the trainer flag (indoor ride)', async () => {
   const pool = fakePool([])
-  await listStravaActivities(pool, { sinceId: '0', limit: 5 })
+  await listStravaActivities(pool, 1, { sinceId: '0', limit: 5 })
   assert.match(pool.calls[0].sql, /payload->'trainer' AS trainer/)
 })
 
 test('strava export carries the HR histogram (hr_hist) of the activity, only for an ok row, never the stream', async () => {
   const pool = fakePool([{ id: '1', start_local: '2026-08-20T07:00:00', sport_type: 'Run', moving_time: 600, hr_hist: { 150: 600 } }])
-  const rows = await listStravaActivities(pool, { sinceId: '0', limit: 5 })
+  const rows = await listStravaActivities(pool, 1, { sinceId: '0', limit: 5 })
   assert.deepEqual(rows[0].hr_hist, { 150: 600 })
   const sql = pool.calls[0].sql
   assert.match(sql, /SELECT h\.hr_hist FROM strava_activity_hr h/)
@@ -319,7 +322,26 @@ test('garmin export: the Contract rows, paged ascending by since_id, logs counts
     avg_power: 118, norm_power: 125, avg_hr: 140, max_hr: 170, plan_status: 'ok',
     plan: { steps: [{ i: 1, intensity: 'ACTIVE', dur_type: 'TIME', dur: 4200, target: 'POWER_3S', low: 125, high: 135, value: null }] }
   }])
-  assert.deepEqual(pool.calls[0].values, ['5', 10])
+  assert.deepEqual(pool.calls[0].values, ['5', 10, 1])
   assert.match(pool.calls[0].sql, /ORDER BY a\.id ASC/)
   assert.deepEqual(JSON.parse(logged[0]), { event: 'exported', source: 'garmin', since_id: '5', count: 1 })
+})
+
+test('raw payload store: insert and the newest receipt time are per user; a missing or invalid user id throws before any query', async () => {
+  const pool = fakePool([{ id: '1', received_at: new Date(0), last: null }])
+  await insertRawPayload(pool, 1, { source: 'health-auto-export', automation: 'a', aggregation: null, period: null, sessionId: null, byteSize: 2, payload: {} })
+  assert.match(pool.calls[0].sql, /INSERT INTO raw_payload \(user_id, source,/)
+  assert.equal(pool.calls[0].values[0], 1, 'the user id comes first')
+  await lastRawPayloadAt(pool, 1)
+  assert.match(pool.calls[1].sql, /FROM raw_payload WHERE user_id = \$1/)
+  assert.deepEqual(pool.calls[1].values, [1])
+  const untouched = fakePool([])
+  for (const bad of [undefined, null, 0, -1, 1.5, '1']) {
+    const u = /** @type {any} */ (bad)
+    await assert.rejects(insertRawPayload(untouched, u, { source: 's', automation: null, aggregation: null, period: null, sessionId: null, byteSize: 1, payload: {} }), TypeError, String(bad))
+    await assert.rejects(listRawPayloads(untouched, u, { automation: 'a', sinceId: '0', limit: 1 }), TypeError, String(bad))
+    await assert.rejects(lastRawPayloadAt(untouched, u), TypeError, String(bad))
+    await assert.rejects(listStravaActivities(untouched, u, { sinceId: '0', limit: 1 }), TypeError, String(bad))
+  }
+  assert.deepEqual(untouched.calls, [])
 })

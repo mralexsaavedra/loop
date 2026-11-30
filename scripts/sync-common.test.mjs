@@ -305,6 +305,23 @@ test('fetchJson() without a token sends no authorization; extra headers and redi
   assert.equal('redirect' in calls[1], false);
 });
 
+test('fetchJson() without a token sends the RUN credential (hcr_) of a per-user refresh child, and only that: any other INGEST_TOKEN stays off the LAN layers', async () => {
+  /** @type {Array<Record<string, string>>} */
+  const seen = [];
+  const fetchImpl = /** @type {typeof fetch} */ (/** @type {unknown} */ (async (/** @type {string} */ _url, /** @type {{ headers: Record<string, string> }} */ init) => { seen.push(init.headers); return { ok: true, json: async () => ({}) }; }));
+  const run = `hcr_${'A'.repeat(43)}`;
+  await fetchJson('http://h/food/x', null, { fetchImpl, headers: { 'x-hc-food': '1' }, env: { INGEST_TOKEN: run } });
+  assert.deepEqual(seen[0], { authorization: `Bearer ${run}`, 'x-hc-food': '1' });
+  // the owner's env token, a machine token or no token at all: no authorization, exactly as before
+  for (const INGEST_TOKEN of ['a'.repeat(64), `hct_${'B'.repeat(43)}`, '', undefined]) {
+    await fetchJson('http://h/food/x', null, { fetchImpl, headers: { 'x-hc-food': '1' }, env: { INGEST_TOKEN } });
+    assert.deepEqual(seen[seen.length - 1], { 'x-hc-food': '1' }, String(INGEST_TOKEN));
+  }
+  // an explicit token wins over the env
+  await fetchJson('http://h/export/raw', 'explicit', { fetchImpl, env: { INGEST_TOKEN: run } });
+  assert.deepEqual(seen[seen.length - 1], { authorization: 'Bearer explicit' });
+});
+
 test('fetchJson() reports a timeout as its own message', async () => {
   const fetchImpl = /** @type {typeof fetch} */ (/** @type {unknown} */ ((/** @type {string} */ url, /** @type {{ signal: AbortSignal }} */ init) => new Promise((resolve, reject) => {
     init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));

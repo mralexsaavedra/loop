@@ -23,13 +23,15 @@
  * routes. Logs carry the shape of a save (kind, revision, bytes), never its content.
  */
 import { send, readJson, isJson, httpError, containsNul } from './http.js'
+import { machineUserId } from './tenancy.js'
 
 /** @typedef {import('./http.js').HttpError} HttpError */
 /** A stored document (documents-db.js): its JSON, revision and last save.
  * @typedef {{ data: unknown, revision: number, updatedAt: string | null }} DocumentRow */
 /** The storage the routes need (documents-db.js createDocumentStore; tests pass a fake). put resolves null on a
  * revision conflict.
- * @typedef {{ get: (kind: string) => Promise<DocumentRow | null>, put: (kind: string, data: unknown, expected: number) => Promise<DocumentRow | null> }} DocumentStore */
+ * Every method takes the user id first.
+ * @typedef {{ get: (userId: number, kind: string) => Promise<DocumentRow | null>, put: (userId: number, kind: string, data: unknown, expected: number) => Promise<DocumentRow | null> }} DocumentStore */
 
 export const DOCUMENT_KINDS = Object.freeze(['plan', 'training', 'profile'])
 export const DOCUMENT_BODY_LIMIT = 256 * 1024
@@ -113,21 +115,22 @@ function sendError (thrown, req, res, log) {
 
 /**
  * @param {{ store: DocumentStore, available?: () => boolean,
- *   checkBearer: (req: import('node:http').IncomingMessage) => boolean, log?: (line: string) => void }} opts
+ *   checkBearer: (req: import('node:http').IncomingMessage) => boolean | Promise<boolean>, log?: (line: string) => void }} opts
  */
 export function createDocumentRoutes ({ store, available = () => true, checkBearer, log = console.log }) {
   /** @param {import('node:http').IncomingMessage} req @param {import('node:http').ServerResponse} res @param {string} kind */
   async function dispatch (req, res, kind) {
+    const userId = machineUserId(req)
     if (req.method === 'GET') {
       req.resume()
-      const row = await store.get(kind)
+      const row = await store.get(userId, kind)
       return send(res, 200, { kind, document: row?.data ?? null, revision: row?.revision ?? 0, updatedAt: row?.updatedAt ?? null })
     }
     if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
     const { revision, document } = parsePut(kind, await readJson(req, DOCUMENT_BODY_LIMIT))
-    const saved = await store.put(kind, document, revision)
+    const saved = await store.put(userId, kind, document, revision)
     if (!saved) {
-      const current = await store.get(kind)
+      const current = await store.get(userId, kind)
       throw Object.assign(httpError(409, 'revision_conflict'), { revision: current?.revision ?? 0 })
     }
     log(JSON.stringify({ event: 'document_saved', kind, revision: saved.revision, bytes: Buffer.byteLength(JSON.stringify(document)) }))
@@ -141,7 +144,7 @@ export function createDocumentRoutes ({ store, available = () => true, checkBear
       const path = url.pathname
       if (path !== '/documents' && !path.startsWith('/documents/')) return false
       try {
-        if (!checkBearer(req)) throw httpError(401, 'unauthorized')
+        if (!(await checkBearer(req))) throw httpError(401, 'unauthorized')
         const kind = PATH_RE.exec(path)?.[1]
         if (kind === undefined || !DOCUMENT_KINDS.includes(kind)) throw httpError(404, 'not_found')
         if (!available()) throw httpError(503, 'documents_unavailable')

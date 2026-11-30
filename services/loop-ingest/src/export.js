@@ -3,6 +3,7 @@ import { writeJson as send } from './http.js'
 import { listStravaActivities } from './strava-db.js'
 import { listRawPayloads } from './raw-payload-db.js'
 import { listGarminActivities } from './garmin-db.js'
+import { machineUserId } from './tenancy.js'
 
 // the strava_activity read moved to strava-db.js; it keeps its historical import path
 export { listStravaActivities } from './strava-db.js'
@@ -53,12 +54,12 @@ export function parseExportQuery (searchParams) {
  * oldest first, paged by `since_id`. Same bearer check as ingest; logs counts
  * only, never payload contents.
  * @param {{ pool: Parameters<typeof listRawPayloads>[0], token: string, log?: (line: string) => void,
- *   checkBearer?: (req: Req) => boolean }} opts
+ *   checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createExportHandler ({ pool, token, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -71,7 +72,7 @@ export function createExportHandler ({ pool, token, log = console.log, checkBear
       return
     }
 
-    const { rows, more } = await listRawPayloads(pool, query)
+    const { rows, more } = await listRawPayloads(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', automation: query.automation, since_id: query.sinceId, count: rows.length, more }))
     // the body stays the plain array the paging contract expects; `X-Has-More: true` = a byte-capped short
     // page with rows after it (a client that only checks `page.length < limit` stops and resumes from its
@@ -85,12 +86,12 @@ export function createExportHandler ({ pool, token, log = console.log, checkBear
  * script, oldest first, paged by `since_id`. Same bearer check and
  * counts-only logging as `/export/raw`; never logs activity field values.
  * @param {{ pool: Parameters<typeof listStravaActivities>[0], token: string, log?: (line: string) => void,
- *   checkBearer?: (req: Req) => boolean }} opts
+ *   checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createStravaExportHandler ({ pool, token, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleStravaExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -103,7 +104,7 @@ export function createStravaExportHandler ({ pool, token, log = console.log, che
       return
     }
 
-    const rows = await listStravaActivities(pool, query)
+    const rows = await listStravaActivities(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', since_id: query.sinceId, count: rows.length }))
     send(res, 200, rows)
   }
@@ -115,12 +116,12 @@ export function createStravaExportHandler ({ pool, token, log = console.log, che
  * never a name, a note or the raw payload. Garmin not configured -> 200 [] (an empty source); its optional
  * migration group unavailable -> 503 garmin_unavailable.
  * @param {{ pool: Parameters<typeof listGarminActivities>[0], token: string, configured: boolean, available: () => boolean,
- *   log?: (line: string) => void, checkBearer?: (req: Req) => boolean }} opts
+ *   log?: (line: string) => void, checkBearer?: (req: Req) => boolean | Promise<boolean> }} opts
  */
 export function createGarminExportHandler ({ pool, token, configured, available, log = console.log, checkBearer = createBearerCheck(token) }) {
   /** @param {Req} req @param {Res} res @param {URL} url */
   return async function handleGarminExport (req, res, url) {
-    if (!checkBearer(req)) {
+    if (!(await checkBearer(req))) {
       send(res, 401, { error: 'unauthorized' })
       return
     }
@@ -142,7 +143,7 @@ export function createGarminExportHandler ({ pool, token, configured, available,
       return
     }
 
-    const rows = await listGarminActivities(pool, query)
+    const rows = await listGarminActivities(pool, machineUserId(req), query)
     log(JSON.stringify({ event: 'exported', source: 'garmin', since_id: query.sinceId, count: rows.length }))
     send(res, 200, rows)
   }

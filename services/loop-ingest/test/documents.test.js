@@ -18,15 +18,19 @@ const PROFILE = { name: 'Ana' }
 function memoryStore () {
   /** @type {Map<string, DocumentRow>} */
   const rows = new Map()
+  // single-user fake: every call must arrive for the default user (tenancy.js), as the routes pass it
+  const own = (/** @type {unknown} */ userId) => assert.equal(userId, 1, 'the routes pass the default user to the store')
   return {
     rows,
-    /** @param {string} kind */
-    async get (kind) {
+    /** @param {number} userId @param {string} kind */
+    async get (userId, kind) {
+      own(userId)
       const r = rows.get(kind)
       return r ? { ...r } : null
     },
-    /** @param {string} kind @param {unknown} data @param {number} expected */
-    async put (kind, data, expected) {
+    /** @param {number} userId @param {string} kind @param {unknown} data @param {number} expected */
+    async put (userId, kind, data, expected) {
+      own(userId)
       const cur = rows.get(kind)
       if ((cur?.revision ?? 0) !== expected) return null
       const row = { data: structuredClone(data), revision: expected + 1, updatedAt: `2030-01-01T00:00:0${expected + 1}.000Z` }
@@ -228,7 +232,7 @@ test('the tracked example seeds pass the service shape check', async () => {
 test('migration 012_documents.sql is its own optional group, idempotent, JSON (key order kept) not JSONB', async () => {
   const { readFile } = await import('node:fs/promises')
   const { CORE_MIGRATIONS, OPTIONAL_MIGRATIONS } = await import('../src/migrations.js')
-  assert.deepEqual(OPTIONAL_MIGRATIONS.documents, ['012_documents.sql'])
+  assert.deepEqual(OPTIONAL_MIGRATIONS.documents, ['012_documents.sql', '021_documents_tenancy.sql'])
   assert.ok(!CORE_MIGRATIONS.includes('012_documents.sql'))
   const sql = await readFile(new URL('../sql/012_documents.sql', import.meta.url), 'utf8')
   assert.match(sql, /CREATE TABLE IF NOT EXISTS app_document\b/)
@@ -242,4 +246,41 @@ test('validateDocument: plan.data is a list or an object of lists per category (
   assert.equal(validateDocument('plan', { ...PLAN, data: { ...PLAN.data, x: 1 } }), 'data')
   assert.equal(validateDocument('plan', { ...PLAN, data: { ...PLAN.data, x: [null] } }), 'data')
   assert.equal(validateDocument('plan', { ...PLAN, data: { a: [{}], b: { train: [{}], rest: [] } } }), null)
+})
+
+// --- documents-db.js: the user id reaches the SQL (the isolation itself runs on a real Postgres, test/pg) ---
+
+/** @param {(sql: string, values?: readonly unknown[]) => { rows: unknown[] }} [handler] */
+function recordingPool (handler = () => ({ rows: [] })) {
+  /** @type {{ sql: string, values?: readonly unknown[] }[]} */
+  const calls = []
+  /** @param {string} sql @param {readonly unknown[]} [values] */
+  const query = async (sql, values) => { calls.push({ sql, values }); return handler(sql, values) }
+  return { calls, query }
+}
+
+test('documents-db: get, the first save and a compare-and-set update all carry the user id', async () => {
+  const { createDocumentStore } = await import('../src/documents-db.js')
+  const pool = recordingPool(() => ({ rows: [{ data: {}, revision: 2, updated_at: new Date('2030-01-01T00:00:00Z') }] }))
+  const store = createDocumentStore(/** @type {any} */ (pool))
+  await store.get(1, 'plan')
+  assert.match(pool.calls[0].sql, /WHERE user_id = \$1 AND kind = \$2/)
+  assert.deepEqual(pool.calls[0].values, [1, 'plan'])
+  await store.put(1, 'plan', { a: 1 }, 0)
+  assert.match(pool.calls[1].sql, /INSERT INTO app_document \(user_id, kind, data, revision\) VALUES \(\$1, \$2, \$3, 1\)\s+ON CONFLICT \(user_id, kind\) DO NOTHING/)
+  assert.deepEqual(pool.calls[1].values, [1, 'plan', '{"a":1}'])
+  await store.put(1, 'plan', { a: 2 }, 2)
+  assert.match(pool.calls[2].sql, /WHERE user_id = \$1 AND kind = \$2 AND revision = \$4/)
+  assert.deepEqual(pool.calls[2].values, [1, 'plan', '{"a":2}', 2])
+})
+
+test('documents-db: a missing or invalid user id throws before any query (no default user)', async () => {
+  const { createDocumentStore } = await import('../src/documents-db.js')
+  const pool = recordingPool()
+  const store = createDocumentStore(/** @type {any} */ (pool))
+  for (const bad of [undefined, null, 0, -3, 2.5, '1']) {
+    await assert.rejects(async () => store.get(/** @type {any} */ (bad), 'plan'), TypeError, String(bad))
+    await assert.rejects(async () => store.put(/** @type {any} */ (bad), 'plan', {}, 0), TypeError, String(bad))
+  }
+  assert.deepEqual(pool.calls, [])
 })

@@ -111,7 +111,7 @@ export async function main ({ full = false, 'no-refresh': noRefresh = false, 'al
   const base = readBaseUrl(env);
   const server = await detectServer({ base, token, fetchImpl });
   if (server.mode === 'unauthorized') {
-    warn(`ERROR: ${base} refused the ingest token (HTTP 401): save the right one with \`npm run connect -- ${base}\` (or set INGEST_TOKEN, or INGEST_TOKEN in services/loop-ingest/.env) to the server's INGEST_TOKEN (docker/.env on a LOOP server)`);
+    warn(`ERROR: ${base} refused the ingest token (HTTP 401): save the right one with \`npm run connect -- ${base}\` (or set INGEST_TOKEN, or INGEST_TOKEN in services/loop-ingest/.env) to the server's INGEST_TOKEN (docker/.env on a LOOP server) or your own machine token`);
     return 1;
   }
   if (server.mode === 'host') {

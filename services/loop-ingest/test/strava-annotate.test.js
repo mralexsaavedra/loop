@@ -7,6 +7,7 @@ import {
 } from '../src/strava-annotate.js'
 import { createHandler } from '../src/server.js'
 import { createBearerCheck } from '../src/auth.js'
+import { openIdentify } from './auth-helper.js'
 
 /** @typedef {import('../src/http.js').HttpError} HttpError @typedef {import('../src/strava-annotate.js').AnnotateRequest} AnnotateRequest */
 /** @typedef {import('../src/server.js').HandlerDeps} HandlerDeps */
@@ -95,7 +96,7 @@ test('annotator: writes the default name and the missing description with one PU
   const queries = []
   // a pool stand-in: the annotator ignores what query() resolves
   const pool = /** @type {import('../src/db.js').Queryable} */ (/** @type {unknown} */ ({ query: async (/** @type {string} */ sql, /** @type {unknown[]} */ params) => { queries.push(params) } }))
-  const annotate = createActivityAnnotator({ getAccessToken: async () => 'tok', pool, fetchImpl: strava.fetchImpl, log: silent })
+  const annotate = createActivityAnnotator({ getAccessToken: async () => 'tok', pool, userId: 1, fetchImpl: strava.fetchImpl, log: silent })
   const out = await annotate('123', /** @type {AnnotateRequest} */ ({ dryRun: false, name: 'HP S5D1', description: 'A · Tempo' }))
   assert.equal(out.updated, true)
   assert.equal(out.name_changed, true)
@@ -106,7 +107,7 @@ test('annotator: writes the default name and the missing description with one PU
   ])
   assert.equal(strava.calls[1].auth, 'Bearer tok')
   assert.deepEqual(strava.calls[1].body, { name: 'HP S5D1', description: 'A · Tempo' })
-  assert.deepEqual(queries, [['123', 'HP S5D1']])
+  assert.deepEqual(queries, [['123', 'HP S5D1', 1]], 'the rename write-back is scoped to the user')
 })
 
 test('annotator: nothing safe to write → no PUT, updated false', async () => {
@@ -163,7 +164,7 @@ test('annotator: a failed row update after a successful PUT is logged, not an er
   /** @type {string[]} */
   const lines = []
   const pool = /** @type {import('../src/db.js').Queryable} */ ({ query: async () => { throw new Error('db down') } })
-  const annotate = createActivityAnnotator({ getAccessToken: async () => 'tok', pool, fetchImpl: strava.fetchImpl, log: (l) => lines.push(l) })
+  const annotate = createActivityAnnotator({ getAccessToken: async () => 'tok', pool, userId: 1, fetchImpl: strava.fetchImpl, log: (l) => lines.push(l) })
   const out = await annotate('5', /** @type {AnnotateRequest} */ ({ dryRun: false, name: 'HP' }))
   assert.equal(out.updated, true)
   assert.ok(lines.some((l) => l.includes('strava_annotate_store_failed')))
@@ -184,6 +185,7 @@ function serve (annotate) {
     ping: noop,
     insertRawPayload: /** @type {HandlerDeps['insertRawPayload']} */ (/** @type {unknown} */ (noop)), // never reached
     syncStatus: { health: () => ({}) },
+    identify: openIdentify,
     stravaEnabled: annotate !== null,
     stravaSync: null,
     foodRoutes: { handle: async () => false },
@@ -247,4 +249,12 @@ test('route: 409 when Strava is not configured, after the bearer check', async (
   assert.equal((await app.call('POST', '/strava/activities/1/annotate', { auth: false, body: { name: 'HP' } })).status, 401)
   const res = await app.call('POST', '/strava/activities/1/annotate', { body: { name: 'HP' } })
   assert.deepEqual([res.status, res.body], [409, { error: 'strava not configured' }])
+})
+
+test('annotator: with a pool it needs a user id (no default user); without one it needs none', () => {
+  const pool = /** @type {import('../src/db.js').Queryable} */ (/** @type {unknown} */ ({ query: async () => ({ rows: [] }) }))
+  for (const userId of [undefined, null, 0, '1']) {
+    assert.throws(() => createActivityAnnotator(/** @type {any} */ ({ getAccessToken: async () => 'tok', pool, userId })), TypeError, String(userId))
+  }
+  assert.doesNotThrow(() => createActivityAnnotator({ getAccessToken: async () => 'tok' }))
 })

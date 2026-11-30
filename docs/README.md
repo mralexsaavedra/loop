@@ -12,6 +12,7 @@ built, for anyone changing the code.
 | Understand what each tab and card tells you | [`guides/page-tour.md`](guides/page-tour.md) |
 | Make the nutrition and training plan yours | [`guides/your-plan.md`](guides/your-plan.md) |
 | Fix something that is not working | [`guides/troubleshooting.md`](guides/troubleshooting.md) |
+| Give each person their own login, data and page on one server | [`guides/several-people.md`](guides/several-people.md) |
 | Update your install to the latest version (and back up first) | [`guides/upgrading.md`](guides/upgrading.md) |
 | Try it with no data of your own | [`data/demo/README.md`](../data/demo/README.md) |
 | Run the page and the data service at home | [`README.md`](../README.md#server--the-page-the-food-log-and-the-iphone-sync-docker-no-clone) → Server; the older host mode: [`services/loop-web/README.md`](../services/loop-web/README.md) → Install (host) |

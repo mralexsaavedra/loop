@@ -18,20 +18,40 @@ export function createWindowLimiter ({ limit, windowMs, now = Date.now, maxKeys 
     // the map is not empty here (size >= maxKeys >= 1, checked above), so the first key exists
     while (windows.size >= maxKeys) windows.delete(/** @type {string} */ (windows.keys().next().value))
   }
+  /** true = allowed (and counted), false = over the limit for this window
+   * @param {string} key */
+  function take (key) {
+    const t = now()
+    let w = windows.get(key)
+    if (!w || t - w.start >= windowMs) {
+      if (!w && windows.size >= maxKeys) prune(t)
+      w = { start: t, count: 0 }
+      windows.set(key, w)
+    }
+    if (w.count >= limit) return false
+    w.count++
+    return true
+  }
+
   return {
-    /** true = allowed (and counted), false = over the limit for this window
-     * @param {string} key */
-    take (key) {
-      const t = now()
-      let w = windows.get(key)
-      if (!w || t - w.start >= windowMs) {
-        if (!w && windows.size >= maxKeys) prune(t)
-        w = { start: t, count: 0 }
-        windows.set(key, w)
+    take,
+
+    /** Like `take`, but hands back the take: `null` when the key is over the limit for this window, else `{ refund }`.
+     * `refund()` gives back that ONE take (a success that must not consume the budget it took) and only while the
+     * window it was taken from is still the live one: after a rollover (or an eviction of the key) it does nothing, so it
+     * never erases what somebody else recorded in a newer window. What others took in the same window stays counted, and a
+     * second call gives nothing more back. @param {string} key @returns {{ refund: () => void } | null} */
+    reserve (key) {
+      if (!take(key)) return null
+      const w = /** @type {{ start: number, count: number }} */ (windows.get(key))
+      let given = false
+      return {
+        refund () {
+          if (given) return
+          given = true
+          if (windows.get(key) === w && w.count > 0) w.count--
+        }
       }
-      if (w.count >= limit) return false
-      w.count++
-      return true
     }
   }
 }

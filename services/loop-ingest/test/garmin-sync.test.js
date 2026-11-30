@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createGarminSync, startGarminLoop, OVERLAP_DAYS, WORKOUTS_PER_RUN } from '../src/garmin-sync.js'
+import { createGarminSync, OVERLAP_DAYS, WORKOUTS_PER_RUN } from '../src/garmin-sync.js'
 import { TOKEN_PATH, ACTIVITIES_PATH } from '../src/garmin.js'
 
 const KEY = 'gk-secret-key-0123456789abcdef'
@@ -20,17 +20,19 @@ function fakeDb ({ historyComplete = false, newest = null, pending = [] } = {}) 
   const events = []
   /** @type {any[]} */
   const stored = []
+  // every persistence call must carry the user the sync was built for (the composition layer passes it)
+  const own = (/** @type {unknown} */ userId) => assert.equal(userId, 1, 'the sync passes its user id to every db call')
   const db = {
     events,
     stored,
     historyComplete,
-    loadGarminState: async () => ({ historyComplete: db.historyComplete, okAt: null, error: null, errorAt: null }),
-    newestGarminStartMs: async () => newest,
-    upsertGarminActivities: async (/** @type {any} */ _pool, /** @type {any[]} */ batch) => { stored.push(...batch); return batch.length },
-    saveGarminHistoryComplete: async () => { db.historyComplete = true; events.push('history_complete') },
-    pendingGarminWorkouts: async (/** @type {any} */ _pool, /** @type {number} */ limit) => { events.push(`pending ${limit}`); return pending },
-    saveGarminWorkout: async (/** @type {any} */ _pool, /** @type {string} */ id, /** @type {any} */ steps) => { events.push(`workout ${id} ${steps ? 'ok' : 'none'}`) },
-    saveGarminWorkoutFailure: async (/** @type {any} */ _pool, /** @type {string} */ id, /** @type {number} */ attempts) => { events.push(`workout ${id} retry ${attempts}`); return /** @type {'retry'} */ ('retry') }
+    loadGarminState: async (/** @type {any} */ _pool, /** @type {number} */ userId) => { own(userId); return { historyComplete: db.historyComplete, okAt: null, error: null, errorAt: null } },
+    newestGarminStartMs: async (/** @type {any} */ _pool, /** @type {number} */ userId) => { own(userId); return newest },
+    upsertGarminActivities: async (/** @type {any} */ _pool, /** @type {number} */ userId, /** @type {any[]} */ batch) => { own(userId); stored.push(...batch); return batch.length },
+    saveGarminHistoryComplete: async (/** @type {any} */ _pool, /** @type {number} */ userId) => { own(userId); db.historyComplete = true; events.push('history_complete') },
+    pendingGarminWorkouts: async (/** @type {any} */ _pool, /** @type {number} */ userId, /** @type {number} */ limit) => { own(userId); events.push(`pending ${limit}`); return pending },
+    saveGarminWorkout: async (/** @type {any} */ _pool, /** @type {number} */ userId, /** @type {string} */ id, /** @type {any} */ steps) => { own(userId); events.push(`workout ${id} ${steps ? 'ok' : 'none'}`) },
+    saveGarminWorkoutFailure: async (/** @type {any} */ _pool, /** @type {number} */ userId, /** @type {string} */ id, /** @type {number} */ attempts) => { own(userId); events.push(`workout ${id} retry ${attempts}`); return /** @type {'retry'} */ ('retry') }
   }
   return db
 }
@@ -62,7 +64,7 @@ test('first run walks the whole history and marks it complete; a later run re-re
   const f = fetchVia(() => reply(200, acts))
   const db = fakeDb({ newest: NEWEST })
   const status = fakeStatus()
-  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { status, fetchImpl: f.fetchImpl, db, log: quiet })
+  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { userId: 1, status, fetchImpl: f.fetchImpl, db, log: quiet })
   assert.deepEqual(await sync.runOnce(), { count: 1, sinceMs: null })
   await sync.backfillIdle()
   assert.ok(db.events.includes('history_complete'))
@@ -78,7 +80,7 @@ test('a refused key is recorded as garmin_auth, the error rethrown without the k
   const fetchImpl = /** @type {typeof fetch} */ (/** @type {unknown} */ (async () => reply(401, '')))
   const db = fakeDb()
   const status = fakeStatus()
-  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { status, fetchImpl, db, log: quiet })
+  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { userId: 1, status, fetchImpl, db, log: quiet })
   await assert.rejects(sync.runOnce(), (/** @type {Error} */ err) => !err.message.includes(KEY))
   await sync.backfillIdle()
   assert.deepEqual(status.events, ['error: garmin_auth'])
@@ -88,7 +90,7 @@ test('a refused key is recorded as garmin_auth, the error rethrown without the k
 test('concurrent callers share one run (the loop, POST /sync and POST /sync/garmin never overlap)', async () => {
   let pages = 0
   const f = fetchVia(() => { pages++; return reply(200, []) })
-  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { status: fakeStatus(), fetchImpl: f.fetchImpl, db: fakeDb(), log: quiet })
+  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { userId: 1, status: fakeStatus(), fetchImpl: f.fetchImpl, db: fakeDb(), log: quiet })
   await Promise.all([sync.runOnce(), sync.runOnce()])
   assert.equal(pages, 1)
 })
@@ -102,7 +104,7 @@ test('backfill after an ok run: a plan -> ok, an empty answer -> none, a failure
     return reply(500, '')
   })
   const db = fakeDb({ pending })
-  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { status: fakeStatus(), fetchImpl: f.fetchImpl, db, log: quiet })
+  const sync = createGarminSync(/** @type {any} */ ({}), ENV, { userId: 1, status: fakeStatus(), fetchImpl: f.fetchImpl, db, log: quiet })
   await sync.runOnce()
   const result = await sync.backfillIdle()
   assert.deepEqual(db.events.filter((e) => e !== 'history_complete'), [`pending ${WORKOUTS_PER_RUN}`, 'workout 1 ok', 'workout 2 none', 'workout 3 retry 3'])
@@ -114,7 +116,7 @@ test('backfill: a refused token or a rate limit stops the batch without recordin
   for (const status of [403, 429]) {
     const f = fetchVia((u) => u.pathname === ACTIVITIES_PATH ? reply(200, []) : reply(status, ''))
     const db = fakeDb({ pending: [{ id: '1', attempts: 0 }, { id: '2', attempts: 0 }] })
-    const sync = createGarminSync(/** @type {any} */ ({}), ENV, { status: fakeStatus(), fetchImpl: f.fetchImpl, db, log: quiet })
+    const sync = createGarminSync(/** @type {any} */ ({}), ENV, { userId: 1, status: fakeStatus(), fetchImpl: f.fetchImpl, db, log: quiet })
     await sync.runOnce()
     const result = await sync.backfillIdle()
     assert.deepEqual(db.events.filter((e) => e.startsWith('workout')), [], String(status))
@@ -122,16 +124,8 @@ test('backfill: a refused token or a rate limit stops the batch without recordin
   }
 })
 
-test('the loop logs counts, never throws, and keeps running after a failure', async () => {
-  /** @type {string[]} */
-  const lines = []
-  let calls = 0
-  const loop = startGarminLoop({ runOnce: async () => { calls++; if (calls === 1) throw Object.assign(new Error('garmin token refused: 401'), { garminAuth: true }); return { count: 4 } } }, { intervalMinutes: 60, log: (l) => lines.push(l) })
-  await new Promise((resolve) => setImmediate(resolve))
-  await loop.tick()
-  loop.stop()
-  assert.deepEqual(lines.map((l) => JSON.parse(l)), [
-    { event: 'garmin_sync_failed', code: 'garmin_auth' },
-    { event: 'garmin_sync', activities: 4 }
-  ])
+test('a sync built without a valid user id is refused (no default user)', () => {
+  for (const userId of [undefined, null, 0, -1, '1']) {
+    assert.throws(() => createGarminSync(/** @type {any} */ ({}), ENV, /** @type {any} */ ({ userId, fetchImpl: fetch, db: fakeDb(), log: quiet })), TypeError, String(userId))
+  }
 })

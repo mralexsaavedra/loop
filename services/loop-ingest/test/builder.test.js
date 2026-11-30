@@ -140,7 +140,7 @@ test('stop: the running child gets SIGTERM, nothing queued or requested afterwar
 
 test('POST /sync in container mode: the seq protocol is unchanged, the build is started for the seq, a failed build shows as lastTriggerError build', async () => {
   const pool = /** @type {import('../src/db.js').Queryable} */ (/** @type {unknown} */ ({ async query (/** @type {string} */ sql) { return /FROM sync_status/.test(sql) ? { rows: [{ trigger_seq: 41 }] } : { rows: [] } } }))
-  const status = createSyncStatus({ pool, stravaConfigured: false, log: () => {} })
+  const status = createSyncStatus({ userId: 1, pool, stravaConfigured: false, log: () => {} })
   await status.load()
   const { runs, spawnRefresh } = fakeSpawner()
   const builder = createBuilder({ spawnRefresh, onFailure: (seq) => status.recordTriggerError(seq, 'build'), log: () => {} })

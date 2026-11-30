@@ -87,10 +87,14 @@ test('backfill: fetches at most the budget, newest first as the query orders the
     fetched.push(id)
     return id === '8' ? json(200, { time: { data: [0, 1] } }) : json(200, streams([0, 10], [140, 141]))
   }
-  const r = await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl, log: () => {} }).backfill()
+  const r = await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl, log: () => {} }).backfill()
   assert.deepEqual(fetched, ['9', '8'])
   assert.deepEqual(r, { fetched: 2, stored: 2, retried: 0, pending: 2, stop: null })
   assert.deepEqual(pool.saved.map((v) => [v[0], v[1], v[2], v[3]]), [['9', 'ok', 10, '{"140":10}'], ['8', 'no_hr', 0, null]])
+  assert.deepEqual(pool.saved.map((v) => v[4]), [1, 1], 'every saved row carries the user id')
+  const budget = /** @type {Call} */ (pool.calls.find((c) => /last_window/.test(c.sql)))
+  assert.match(budget.sql, /FROM strava_activity_hr WHERE user_id = \$1/)
+  assert.deepEqual(budget.values, [1])
   const q = /** @type {Call} */ (pool.calls.find((c) => /LEFT JOIN/.test(c.sql))).sql
   assert.match(q, /ORDER BY a\.payload->>'start_date_local' DESC/)
   assert.match(q, /h\.activity_id IS NULL/)
@@ -112,7 +116,7 @@ test('fetchHrStreams: a request slower than the timeout is aborted and thrown as
 test('backfill: a 5xx / timeout on one activity is recorded for back-off and the batch goes on with the next one', async () => {
   const pool = fakePool({ pending: ['3', { id: '2', attempts: 1 }, '1'] })
   const fetchImpl = async (/** @type {string | URL | Request} */ url) => (/\/2\//.test(String(url)) ? json(503, {}) : json(200, streams([0, 5], [150, 150])))
-  const r = await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl, log: () => {} }).backfill()
+  const r = await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl, log: () => {} }).backfill()
   assert.deepEqual(r, { fetched: 3, stored: 2, retried: 1, pending: 3, stop: null })
   assert.deepEqual(pool.saved.map((v) => [v[0], v[1]]), [['3', 'ok'], ['2', 'retry'], ['1', 'ok']])
   const failure = /** @type {Call} */ (pool.calls.find((c) => /INSERT INTO strava_activity_hr/.test(c.sql) && c.values[1] === 'retry'))
@@ -122,33 +126,36 @@ test('backfill: a 5xx / timeout on one activity is recorded for back-off and the
 
 test('backfill: the pending query skips an activity still in its back-off window and every failed one', async () => {
   const pool = fakePool({ pending: [] })
-  await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl: async () => json(500, {}), log: () => {} }).backfill()
+  await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl: async () => json(500, {}), log: () => {} }).backfill()
   const c = /** @type {Call} */ (pool.calls.find((x) => /LEFT JOIN strava_activity_hr/.test(x.sql)))
   assert.match(c.sql, /h\.status = 'retry'/)
   assert.match(c.sql, /h\.last_error_at <= now\(\) - make_interval/)
   assert.doesNotMatch(c.sql, /'failed'/, 'failed rows are never selected again')
-  assert.deepEqual(c.values.slice(1), [BACKOFF_BASE_MIN, BACKOFF_CAP_MIN])
+  assert.deepEqual(c.values.slice(1), [BACKOFF_BASE_MIN, BACKOFF_CAP_MIN, 1], 'the user id is the last value')
+  assert.match(c.sql, /WHERE a\.user_id = \$4/)
+  assert.match(c.sql, /LEFT JOIN strava_activity_hr h ON h\.user_id = a\.user_id AND h\.activity_id = a\.id/)
   assert.equal(BACKOFF_BASE_MIN, 30)
   assert.equal(BACKOFF_CAP_MIN, 24 * 60)
 })
 
 test(`backfill: the ${MAX_ATTEMPTS}th transient failure marks the activity failed (no more retries)`, async () => {
   const pool = fakePool({ pending: [{ id: '5', attempts: MAX_ATTEMPTS - 1 }] })
-  const r = await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl: async () => json(500, {}), log: () => {} }).backfill()
+  const r = await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl: async () => json(500, {}), log: () => {} }).backfill()
   assert.equal(r.retried, 1)
   assert.deepEqual([pool.saved[0][0], pool.saved[0][1], pool.saved[0][4]], ['5', 'failed', MAX_ATTEMPTS])
+  assert.equal(pool.saved[0][5], 1, 'the failure row carries the user id')
 })
 
 test('backfill: a non-transient error (e.g. 401) still stops the whole batch', async () => {
   const pool = fakePool({ pending: ['2', '1'] })
-  const r = await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl: async () => json(401, {}), log: () => {} }).backfill()
+  const r = await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl: async () => json(401, {}), log: () => {} }).backfill()
   assert.deepEqual(r, { fetched: 1, stored: 0, retried: 0, pending: null, stop: 'failed' })
   assert.equal(pool.saved.length, 0)
 })
 
 test('backfill: an exhausted budget makes no Strava call; a 429 stops the batch without storing that activity', async () => {
   let calls = 0
-  const none = await createHrBackfill({ pool: fakePool({ used: { last_window: 0, last_day: DAY_MAX }, pending: ['1'] }), getAccessToken: async () => 't', fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (async () => { calls++ })), log: () => {} }).backfill()
+  const none = await createHrBackfill({ userId: 1, pool: fakePool({ used: { last_window: 0, last_day: DAY_MAX }, pending: ['1'] }), getAccessToken: async () => 't', fetchImpl: /** @type {FetchImpl} */ (/** @type {unknown} */ (async () => { calls++ })), log: () => {} }).backfill()
   assert.equal(none.stop, 'budget')
   assert.equal(calls, 0)
 
@@ -156,7 +163,7 @@ test('backfill: an exhausted budget makes no Strava call; a 429 stops the batch 
   /** @type {any[]} the parsed JSON log lines */
   const logs = []
   const fetchImpl = async (/** @type {string | URL | Request} */ url) => (/\/2\//.test(String(url)) ? json(429, {}) : json(200, streams([0, 5], [150, 150])))
-  const r = await createHrBackfill({ pool, getAccessToken: async () => 't', fetchImpl, log: (l) => logs.push(JSON.parse(l)) }).backfill()
+  const r = await createHrBackfill({ pool, userId: 1, getAccessToken: async () => 't', fetchImpl, log: (l) => logs.push(JSON.parse(l)) }).backfill()
   assert.deepEqual(r, { fetched: 2, stored: 1, retried: 0, pending: null, stop: 'rate_limited' })
   assert.deepEqual(pool.saved.map((v) => v[0]), ['3'])
   assert.equal(logs.at(-1).event, 'strava_hr_backfill_failed')
@@ -175,6 +182,7 @@ test('008_strava_hr.sql is idempotent: only IF NOT EXISTS creates, no drops or d
 
 test('008_strava_hr.sql runs as a core migration, after the strava tables it references', async () => {
   const core = (await import('../src/migrations.js')).CORE_MIGRATIONS
+  assert.ok(core.indexOf('016_tenancy_core.sql') > core.indexOf('009_strava_hr_retry.sql'), '016 re-keys the HR table, so it runs after 008 / 009')
   assert.ok(core.indexOf('008_strava_hr.sql') > core.indexOf('002_strava.sql'))
   assert.ok(core.indexOf('009_strava_hr_retry.sql') > core.indexOf('008_strava_hr.sql'), '009 runs after the table it alters')
 })
@@ -193,4 +201,10 @@ test('009_strava_hr_retry.sql is idempotent: IF NOT EXISTS columns, the status c
   assert.ok(drop >= 0 && add === drop + 1)
   assert.match(stmts[add], /'ok', 'no_hr', 'not_found', 'retry', 'failed'/)
   assert.doesNotMatch(sql, /DROP (TABLE|COLUMN)|\bTRUNCATE\b|\bDELETE FROM\b/i)
+})
+
+test('a backfill built without a valid user id is refused (no default user)', () => {
+  for (const userId of [undefined, null, 0, -1, '1']) {
+    assert.throws(() => createHrBackfill(/** @type {any} */ ({ pool: fakePool(), userId, getAccessToken: async () => 't' })), TypeError, String(userId))
+  }
 })

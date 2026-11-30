@@ -41,14 +41,16 @@ const FULL = buildProfile({ manual: MANUAL, strava: STRAVA, weight: { kg: 71.4, 
 /**
  * @typedef {{profile?: Record<string, unknown>, locale?: string, now?: string, photo?: string | null, nutri?: unknown,
  *   settings?: unknown, progress?: unknown, els?: Record<string, unknown>, fetch?: unknown, links?: FakeLink[],
- *   location?: {protocol: string}, onb?: boolean}} SetupOpts
+ *   location?: {protocol: string}, onb?: boolean, auth?: unknown, detail?: unknown}} SetupOpts
  */
 /** @param {SetupOpts} [opts] */
-function setup({ profile = FULL, locale = 'en', now = '2030-01-07', photo = null, nutri = null, settings = null, progress = null, els = {}, fetch = undefined, links = [], location, onb = false } = {}) {
+function setup({ profile = FULL, locale = 'en', now = '2030-01-07', photo = null, nutri = null, settings = null, progress = null, els = {}, fetch = undefined, links = [], location, onb = false, auth = null, detail = null } = {}) {
   const img = photo ? { getAttribute: (/** @type {string} */ k) => (k === 'src' ? photo : null) } : null;
   /** @type {VmGlobals} */
   const win = nutri ? { HCNutri: nutri } : {};
   if (settings) win.HCSettings = settings;
+  if (auth) win.HCAuth = auth;
+  if (detail) win.HCDetail = detail;
   if (progress) win.HCProgress = progress;
   // the onboarding registers its view before this script on the page (manifest order)
   if (onb) win.HCViews = { onboarding: { title: () => 'Set up', render: () => ({ bare: true, body: '' }) } };
@@ -595,4 +597,70 @@ test('no profile copy names a file path, a repo folder or a JSON file (a server 
       assert.doesNotMatch(String(v), /loop-data\/|services\/|[\w-]+\.(json|md|mjs|js)\b|README/, `${locale}.${k}: ${v}`);
     }
   }
+});
+
+/* The account section (T2b): "Signed in as" + Sign out, drawn only while window.HCAuth says a session is open. */
+/** @param {string} status @param {(() => Promise<void>) | null} [signOut] @param {{fns: Function[]}} [hear] */
+const authStub = (status, signOut = null, hear = { fns: [] }) => ({
+  state: () => ({ status, username: status === 'signedin' ? 'ana' : null }),
+  signOut: signOut || (() => Promise.resolve()),
+  onChange: (/** @type {Function} */ fn) => { hear.fns.push(fn); },
+});
+
+test('account: open mode, no login server, signed-out and unknown states draw nothing: the sheet is exactly as without HCAuth', () => {
+  const base = html(setup());
+  for (const status of ['open', 'unknown', 'signedout']) assert.equal(html(setup({ auth: authStub(status) })), base, status);
+  assert.doesNotMatch(base, /pf-signout|Sign out|Account/);
+});
+
+test('account: a signed-in session shows who and a Sign out button (en / es)', () => {
+  const h = html(setup({ auth: authStub('signedin') }));
+  assert.ok(h.includes('>Account<'));
+  assert.ok(h.includes('Signed in as ana'));
+  assert.match(h, /<button type="button" class="[^"]*pf-signout[^"]*" id="pf-signout" data-pf-signout="">Sign out<\/button>/);
+  clean(h);
+  const es = html(setup({ auth: authStub('signedin'), locale: 'es' }));
+  assert.ok(es.includes('Sesión iniciada como ana'));
+  assert.ok(es.includes('>Cerrar sesión<'));
+  const empty = html(setup({ auth: authStub('signedin'), profile: { ...FULL, hasData: false } }));
+  assert.ok(empty.includes('Sign out'), 'also on a profile with no data yet');
+});
+
+test('account: the username is escaped', () => {
+  const a = { ...authStub('signedin'), state: () => ({ status: 'signedin', username: '<b>x</b>' }) };
+  const h = html(setup({ auth: a }));
+  assert.ok(h.includes('Signed in as &lt;b&gt;x&lt;/b&gt;'));
+});
+
+test('account: a tap on Sign out calls HCAuth.signOut once; a failure says so and frees the button', async () => {
+  let calls = 0;
+  /** @type {Record<string, any>} */
+  const els = { 'pf-signout': { disabled: false }, 'pf-signout-msg': { textContent: '' } };
+  const s = setup({ auth: authStub('signedin', () => { calls++; return Promise.reject(new Error('offline')); }), els });
+  const btn = { closest: (/** @type {string} */ sel) => (sel === '[data-pf-signout]' ? {} : null) };
+  s.fire('click', btn);
+  assert.equal(calls, 1);
+  assert.equal(els['pf-signout'].disabled, true);
+  assert.equal(els['pf-signout-msg'].textContent, 'Signing out…');
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(els['pf-signout'].disabled, false);
+  assert.equal(els['pf-signout-msg'].textContent, 'Could not sign out. Try again.');
+  s.fire('click', { closest: () => null });
+  assert.equal(calls, 1, 'any other tap is ignored');
+});
+
+test('account: the session answer arriving after the sheet was drawn (a #profile link) draws it again', () => {
+  const hear = { fns: /** @type {Function[]} */ ([]) };
+  /** @type {unknown[][]} */
+  const opened = [];
+  setup({ auth: authStub('unknown', null, hear), detail: { state: () => ({ key: 'profile' }), open: (/** @type {unknown[]} */ ...a) => opened.push(a) } });
+  assert.equal(hear.fns.length, 1);
+  hear.fns[0]({ status: 'signedin', username: 'ana' });
+  assert.equal(JSON.stringify(opened), '[["profile",null,{}]]');
+  const other = { fns: /** @type {Function[]} */ ([]) };
+  /** @type {unknown[][]} */
+  const none = [];
+  setup({ auth: authStub('unknown', null, other), detail: { state: () => ({ key: 'sleep' }), open: (/** @type {unknown[]} */ ...a) => none.push(a) } });
+  other.fns[0]({ status: 'signedin', username: 'ana' });
+  assert.equal(none.length, 0, 'another sheet is left alone');
 });

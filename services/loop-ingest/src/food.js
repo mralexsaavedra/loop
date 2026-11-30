@@ -34,6 +34,9 @@
  *     server never approves (it sends no CORS headers at all), so a plain cross-site request is not sent.
  * Together they stop a website opened on a LAN device from reading or writing the log; none of them
  * stops a device on the LAN that talks to the service directly (that is the LAN-only trust model).
+ * Whose log it is comes from the login (sessions.js, passed in as `identify`): once any user has a password every
+ * /food/* request needs a session cookie (401 unauthenticated) and acts on that session's user; while no user has
+ * one (open single-user mode) a request acts on user 1 as before. The checks above run first, then the login.
  * Bodies are capped at 16 KB (413), writes share one rate limit per client address (429; behind
  * loop-web every request comes from nginx, so it is one shared budget), the whole feature answers 503
  * food_unavailable when its tables failed to migrate, and every error is a COARSE code
@@ -126,49 +129,49 @@ function sendError (err, req, res, log) {
 }
 
 // /food/products and /food/products/:id (DELETE = archive)
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
-async function products (food, req, res, path, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
+async function products (food, userId, req, res, path, idParam) {
   if (path === '/food/products') {
-    if (req.method === 'GET') return send(res, 200, { products: await food.listProducts() })
-    return send(res, 201, { product: await food.createProduct(validateProduct(await readJson(req))) })
+    if (req.method === 'GET') return send(res, 200, { products: await food.listProducts(userId) })
+    return send(res, 201, { product: await food.createProduct(userId, validateProduct(await readJson(req))) })
   }
   if (idParam == null) throw httpError(404, 'not_found')
   if (req.method === 'DELETE') {
-    await food.archiveProduct(idParam)
+    await food.archiveProduct(userId, idParam)
     return send(res, 200, { ok: true })
   }
-  return send(res, 200, { product: await food.updateProduct(idParam, validateProduct(await readJson(req))) })
+  return send(res, 200, { product: await food.updateProduct(userId, idParam, validateProduct(await readJson(req))) })
 }
 
 // /food/recipes and /food/recipes/:id (DELETE = archive), answered with their computed macros
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
-async function recipes (food, req, res, path, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {string} path @param {number | null} idParam */
+async function recipes (food, userId, req, res, path, idParam) {
   if (path === '/food/recipes') {
-    if (req.method === 'GET') return send(res, 200, { recipes: await food.listRecipes() })
-    return send(res, 201, { recipe: await food.createRecipe(validateRecipe(await readJson(req))) })
+    if (req.method === 'GET') return send(res, 200, { recipes: await food.listRecipes(userId) })
+    return send(res, 201, { recipe: await food.createRecipe(userId, validateRecipe(await readJson(req))) })
   }
   if (idParam == null) throw httpError(404, 'not_found')
   if (req.method === 'DELETE') {
-    await food.archiveRecipe(idParam)
+    await food.archiveRecipe(userId, idParam)
     return send(res, 200, { ok: true })
   }
-  return send(res, 200, { recipe: await food.updateRecipe(idParam, validateRecipe(await readJson(req))) })
+  return send(res, 200, { recipe: await food.updateRecipe(userId, idParam, validateRecipe(await readJson(req))) })
 }
 
 // /food/log?date= (a day + its totals), POST /food/log (add) and DELETE /food/log/:id
-/** @param {FoodService} food @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
-async function logEntries (food, req, res, url, idParam) {
+/** @param {FoodService} food @param {number} userId @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
+async function logEntries (food, userId, req, res, url, idParam) {
   if (url.pathname === '/food/log') {
     if (req.method === 'GET') {
       const date = validDate(url.searchParams.get('date')) ?? bad('date')
-      const { entries, totals } = await food.dayLog(date)
+      const { entries, totals } = await food.dayLog(userId, date)
       return send(res, 200, { date, entries, totals })
     }
-    const { entry, created, totals } = await food.addLog(validateLog(await readJson(req)))
+    const { entry, created, totals } = await food.addLog(userId, validateLog(await readJson(req)))
     return send(res, created ? 201 : 200, { entry, totals })
   }
   if (idParam == null) throw httpError(404, 'not_found')
-  await food.deleteLog(idParam)
+  await food.deleteLog(userId, idParam)
   return send(res, 200, { ok: true })
 }
 
@@ -186,35 +189,37 @@ async function offLookup (off, res, url) {
 }
 
 /**
- * @param {{ store: import('./food-db.js').FoodStore, off: import('./off.js').OffClient, now?: () => number,
+ * `identify`: who a request acts for (sessions.js createAuthService().identify): an identity with a userId, or null (401).
+ * @param {{ store: import('./food-db.js').FoodStore, off: import('./off.js').OffClient, identify: (req: Req) => Promise<{ userId: number } | null>, now?: () => number,
  *   log?: (line: string) => void, writeLimit?: number, summaryLimit?: number, available?: () => boolean,
  *   settingsAvailable?: () => boolean, profileAvailable?: () => boolean, allowedHosts?: string[] }} opts
  */
-export function createFoodRoutes ({ store, off, now = Date.now, log = console.log, writeLimit = FOOD_WRITE_LIMIT, summaryLimit = FOOD_SUMMARY_LIMIT, available = () => true, settingsAvailable = () => true, profileAvailable = () => true, allowedHosts = [] }) {
+export function createFoodRoutes ({ store, off, identify, now = Date.now, log = console.log, writeLimit = FOOD_WRITE_LIMIT, summaryLimit = FOOD_SUMMARY_LIMIT, available = () => true, settingsAvailable = () => true, profileAvailable = () => true, allowedHosts = [] }) {
+  if (typeof identify !== 'function') throw new TypeError('identify is required: the routes act for the signed-in user (sessions.js)')
   const writes = createWindowLimiter({ limit: writeLimit, windowMs: 60_000, now })
   const summaries = createWindowLimiter({ limit: summaryLimit, windowMs: 60_000, now })
   const food = createFoodService(store)
 
-  /** @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam */
-  async function dispatch (req, res, url, idParam) {
+  /** @param {Req} req @param {Res} res @param {URL} url @param {number | null} idParam @param {number} userId the session's user (or the owner in open mode) */
+  async function dispatch (req, res, url, idParam, userId) {
     const m = req.method
     const path = url.pathname
     if (path === '/food/settings') {
-      if (m === 'GET') return send(res, 200, { settings: await food.getSettings() })
-      return send(res, 200, { settings: await food.updateSettings(validateSettings(await readJson(req))) })
+      if (m === 'GET') return send(res, 200, { settings: await food.getSettings(userId) })
+      return send(res, 200, { settings: await food.updateSettings(userId, validateSettings(await readJson(req))) })
     }
     if (path === '/food/profile') {
-      if (m === 'GET') return send(res, 200, { profile: await food.getProfile() })
-      return send(res, 200, { profile: await food.putProfile(validateProfile(await readJson(req), now())) })
+      if (m === 'GET') return send(res, 200, { profile: await food.getProfile(userId) })
+      return send(res, 200, { profile: await food.putProfile(userId, validateProfile(await readJson(req), now())) })
     }
     if (path === '/food/log/summary') {
       if (!summaries.take(req.socket?.remoteAddress ?? 'unknown')) throw httpError(429, 'rate_limited')
       const { from, to } = validateRange(url.searchParams)
-      return send(res, 200, { from, to, days: await food.summary(from, to) })
+      return send(res, 200, { from, to, days: await food.summary(userId, from, to) })
     }
-    if (path === '/food/products' || path.startsWith('/food/products/')) return products(food, req, res, path, idParam)
-    if (path === '/food/recipes' || path.startsWith('/food/recipes/')) return recipes(food, req, res, path, idParam)
-    if (path === '/food/log' || path.startsWith('/food/log/')) return logEntries(food, req, res, url, idParam)
+    if (path === '/food/products' || path.startsWith('/food/products/')) return products(food, userId, req, res, path, idParam)
+    if (path === '/food/recipes' || path.startsWith('/food/recipes/')) return recipes(food, userId, req, res, path, idParam)
+    if (path === '/food/log' || path.startsWith('/food/log/')) return logEntries(food, userId, req, res, url, idParam)
     return offLookup(off, res, url)
   }
   /** The checks before a known route runs: its migration group is ready, the method is allowed (else a 405 is
@@ -250,8 +255,10 @@ export function createFoodRoutes ({ store, off, now = Date.now, log = console.lo
         const hit = routeOf(path)
         if (!hit) throw httpError(404, 'not_found')
         if (!admit(req, res, hit.route)) return true
+        const who = await identify(req)
+        if (!who) throw httpError(401, 'unauthenticated')
         if (req.method === 'GET' || req.method === 'DELETE') req.resume()
-        await dispatch(req, res, url, hit.match[1] != null ? pathId(hit.match[1]) : null)
+        await dispatch(req, res, url, hit.match[1] != null ? pathId(hit.match[1]) : null, who.userId)
       } catch (err) {
         sendError(err, req, res, log)
       }

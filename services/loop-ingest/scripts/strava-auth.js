@@ -79,6 +79,32 @@ export function extractCode (input) {
   return trimmed
 }
 
+/**
+ * The code-for-token exchange (the one place that talks to Strava's token endpoint with an authorization code; scripts/user.js
+ * strava <username> uses it too). Never throws on an answer: `{ ok: false, status, text }` for a refusal (the response text is
+ * the caller's to show or not), `{ ok: false, status, noRefreshToken: true }` for an answer without a refresh token, else
+ * `{ ok: true, refreshToken, scope, athlete }`. A network failure rejects.
+ * @param {{ clientId: string, clientSecret: string, code: string, fetchImpl?: typeof fetch }} options
+ * @returns {Promise<{ ok: true, refreshToken: string, scope: string | undefined, athlete: { firstname?: string, lastname?: string } | undefined }
+ *   | { ok: false, status: number, text?: string, noRefreshToken?: boolean }>}
+ */
+export async function exchangeCode ({ clientId, clientSecret, code, fetchImpl = fetch }) {
+  const res = await fetchImpl('https://www.strava.com/oauth/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      grant_type: 'authorization_code'
+    })
+  })
+  if (!res.ok) return { ok: false, status: res.status, text: await res.text() }
+  const body = /** @type {{ scope?: string, refresh_token?: unknown, athlete?: { firstname?: string, lastname?: string } }} */ (await res.json())
+  if (typeof body.refresh_token !== 'string' || !body.refresh_token) return { ok: false, status: res.status, noRefreshToken: true }
+  return { ok: true, refreshToken: body.refresh_token, scope: body.scope, athlete: body.athlete }
+}
+
 /** The .env text with STRAVA_REFRESH_TOKEN set to `token` (replaced, or appended).
  * @param {string} envText @param {string} token @returns {string} */
 export function withRefreshToken (envText, token) {
@@ -171,31 +197,18 @@ export async function run ({
 
   log(`\nUsing code: ${code.slice(0, 6)}…${code.slice(-4)}`)
 
-  const res = await fetchImpl('https://www.strava.com/oauth/token', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      client_id: creds.STRAVA_CLIENT_ID,
-      client_secret: creds.STRAVA_CLIENT_SECRET,
-      code,
-      grant_type: 'authorization_code'
-    })
-  })
-
-  if (!res.ok) {
-    error(`\nExchange failed: ${res.status} ${await res.text()}`)
+  const exchanged = await exchangeCode({ clientId: creds.STRAVA_CLIENT_ID, clientSecret: creds.STRAVA_CLIENT_SECRET, code, fetchImpl })
+  if (!exchanged.ok && !exchanged.noRefreshToken) {
+    error(`\nExchange failed: ${exchanged.status} ${exchanged.text}`)
     error('An authorization code is single-use and short-lived — re-run to get a fresh one.\n')
     return 1
   }
-
-  const body = /** @type {{ scope?: string, refresh_token?: unknown, athlete?: { firstname?: string, lastname?: string } }} */ (
-    await res.json()
-  )
-  const granted = body.scope ?? '(not reported)'
-  if (typeof body.refresh_token !== 'string' || !body.refresh_token) {
+  if (!exchanged.ok) {
     error('\nStrava answered without a refresh token; re-run to get a fresh code.\n')
     return 1
   }
+  const body = { refresh_token: exchanged.refreshToken, athlete: exchanged.athlete }
+  const granted = exchanged.scope ?? '(not reported)'
 
   log(`\nDone. Athlete: ${body.athlete?.firstname ?? '?'} ${body.athlete?.lastname ?? ''}`)
   log(`Granted scopes: ${granted}`)

@@ -372,6 +372,34 @@ Nothing to change in your `.env` files: no new variable is required. Back up fir
 A second install does the same in its own clone; its containers carry the `HC_INSTANCE` suffix, so every
 `docker exec` above names `loop-db-<instance>` (e.g. `loop-db-second`) instead of `loop-db`.
 
+### Each person is served only their own page
+
+The page is no longer served from disk by its own URL: loop-web's nginx asks the data service who is asking and serves each
+person only their own page (the owner's, or `users/<id>/` for another user), and a visitor without a login gets a sign-in
+page with no data in it ([how a page is served](../lan-services.md)). With no password set, a single-user install shows no
+difference: after this upgrade nothing changes until you set a first password (to add people, see
+[Several people on one server](several-people.md); to move a second install in as a person, see
+[Moving another install in as a person](several-people.md#moving-another-install-in-as-a-person)). This release needs one action from you: **update `loop-web` and `loop-server` together**. The new nginx asks a
+service route that an older `loop-server` does not have (and an older nginx would keep serving the whole folder), so mixed
+versions answer `404` for the page. On a server installed from the images that is the normal update (`HC_VERSION` moves both
+images, [Update the server](#update-the-server)); on a host-mode install recreate both stacks, the page service
+(`(cd services/loop-web && docker compose up -d --force-recreate)`) and the data service (`(cd services/loop-ingest && docker compose up -d --build)`).
+
+Check, from any computer on the network (use your `PLAN_WEB_PORT` if you changed it):
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://<server-ip>:8090/
+curl -s -o /dev/null -w '%{http_code}\n' http://<server-ip>:8090/users/2/index.html
+```
+
+The first prints `200` (the page, or the sign-in page once a password exists) and the second `404`: another user's folder is
+not reachable by URL. After you set the first password, `docker compose exec loop-server ls -a /site` must not list
+`.hc-open-mode` (the marker that lets nginx serve the owner's page while the service is down, only in open mode). Two things
+change for the better or the worse: a signed-in page is never cached (`private, no-store`), and with the data service down a
+login-required install answers `503` instead of serving the page; a single-user install without a password keeps serving
+it. A host-mode install has no marker, so its page answers `503` while the data service is down, and its passwords and
+several users are not supported (use the images).
+
 ## Moving from the pre-LOOP names
 
 Installs created before 2026-10-15 run under the old names (`services/health-ingest`, `services/plan-web`, containers

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createFoodRoutes, FOOD_BODY_LIMIT } from '../src/food.js'
 import { hostAllowed, parseAllowedHosts } from '../src/http.js'
+import { openIdentify } from './auth-helper.js'
 
 /** @typedef {import('../src/http.js').HttpError} HttpError */
 /** A row of the in-memory tables: a JSON clone of what the routes wrote, untyped like a pg row (db.js QueryResult).
@@ -16,15 +17,18 @@ function memoryStore () {
   /** @type {<T>(v: T) => T} */
   const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
   const stamp = () => new Date(Date.UTC(2030, 0, 10, 12, 0, seq)).toISOString()
+  // single-user fake: every call must arrive for the default user (tenancy.js), as the routes pass it
+  const own = (/** @type {unknown} */ userId) => assert.equal(userId, 1, 'the routes pass the default user to the store')
   return {
     db,
-    async listProducts () { return clone(db.product.filter((p) => !p.archived)) },
-    /** @param {number[]} ids */
-    async getProducts (ids) { return clone(db.product.filter((p) => ids.includes(p.id))) },
-    /** @param {number} id */
-    async getProduct (id) { return clone(db.product.find((p) => p.id === id) ?? null) },
-    /** @param {Row} p */
-    async insertProduct (p) {
+    /** @param {number} userId */
+    async listProducts (userId) { own(userId); return clone(db.product.filter((p) => !p.archived)) },
+    /** @param {number} userId @param {number[]} ids */
+    async getProducts (userId, ids) { own(userId); return clone(db.product.filter((p) => ids.includes(p.id))) },
+    /** @param {number} userId @param {number} id */
+    async getProduct (userId, id) { own(userId); return clone(db.product.find((p) => p.id === id) ?? null) },
+    /** @param {number} userId @param {Row} p */
+    async insertProduct (userId, p) { own(userId);
       if (p.barcode && db.product.some((x) => !x.archived && x.barcode === p.barcode)) {
         throw Object.assign(new Error('dup'), { status: 409, code: 'barcode_exists' })
       }
@@ -32,8 +36,8 @@ function memoryStore () {
       db.product.push(row)
       return clone(row)
     },
-    /** @param {number} id @param {Row} p */
-    async updateProduct (id, p) {
+    /** @param {number} userId @param {number} id @param {Row} p */
+    async updateProduct (userId, id, p) { own(userId);
       const row = db.product.find((x) => x.id === id && !x.archived)
       if (!row) return null
       if (p.barcode && db.product.some((x) => x.id !== id && !x.archived && x.barcode === p.barcode)) {
@@ -42,63 +46,66 @@ function memoryStore () {
       Object.assign(row, clone(p), { updatedAt: stamp() })
       return clone(row)
     },
-    /** @param {number} id */
-    async archiveProduct (id) {
+    /** @param {number} userId @param {number} id */
+    async archiveProduct (userId, id) { own(userId);
       const row = db.product.find((x) => x.id === id && !x.archived)
       if (!row) return false
       row.archived = true
       return true
     },
-    async listRecipes () { return clone(db.recipe.filter((r) => !r.archived)) },
-    /** @param {number} id */
-    async getRecipe (id) { return clone(db.recipe.find((r) => r.id === id) ?? null) },
-    /** @param {Row} r */
-    async insertRecipe (r) {
+    /** @param {number} userId */
+    async listRecipes (userId) { own(userId); return clone(db.recipe.filter((r) => !r.archived)) },
+    /** @param {number} userId @param {number} id */
+    async getRecipe (userId, id) { own(userId); return clone(db.recipe.find((r) => r.id === id) ?? null) },
+    /** @param {number} userId @param {Row} r */
+    async insertRecipe (userId, r) { own(userId);
       const row = { id: ++seq, ...clone(r), archived: false, createdAt: stamp(), updatedAt: stamp() }
       db.recipe.push(row)
       return clone(row)
     },
-    /** @param {number} id @param {Row} r */
-    async updateRecipe (id, r) {
+    /** @param {number} userId @param {number} id @param {Row} r */
+    async updateRecipe (userId, id, r) { own(userId);
       const row = db.recipe.find((x) => x.id === id && !x.archived)
       if (!row) return null
       Object.assign(row, clone(r), { updatedAt: stamp() })
       return clone(row)
     },
-    /** @param {number} id */
-    async archiveRecipe (id) {
+    /** @param {number} userId @param {number} id */
+    async archiveRecipe (userId, id) { own(userId);
       const row = db.recipe.find((x) => x.id === id && !x.archived)
       if (!row) return false
       row.archived = true
       return true
     },
-    /** @param {string} date */
-    async listLog (date) { return clone(db.log.filter((e) => e.date === date)) },
-    /** @param {string} requestId */
-    async getLogByRequest (requestId) { return clone(db.log.find((e) => e.requestId === requestId) ?? null) },
-    /** @param {Row} e */
-    async insertLog (e) {
+    /** @param {number} userId @param {string} date */
+    async listLog (userId, date) { own(userId); return clone(db.log.filter((e) => e.date === date)) },
+    /** @param {number} userId @param {string} requestId */
+    async getLogByRequest (userId, requestId) { own(userId); return clone(db.log.find((e) => e.requestId === requestId) ?? null) },
+    /** @param {number} userId @param {Row} e */
+    async insertLog (userId, e) { own(userId);
       if (e.requestId && db.log.some((x) => x.requestId === e.requestId)) return null
       const row = { id: ++seq, ...clone(e), createdAt: stamp() }
       db.log.push(row)
       return clone(row)
     },
-    /** @param {string} from @param {string} to */
-    async listLogRange (from, to) { return clone(db.log.filter((e) => e.date >= from && e.date <= to).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id))) },
-    async getSettings () { return clone(db.settings ?? { goal: null, targetWeightKg: null, locale: null, updatedAt: null }) },
-    /** @param {Row} patch */
-    async updateSettings (patch) {
+    /** @param {number} userId @param {string} from @param {string} to */
+    async listLogRange (userId, from, to) { own(userId); return clone(db.log.filter((e) => e.date >= from && e.date <= to).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id))) },
+    /** @param {number} userId */
+    async getSettings (userId) { own(userId); return clone(db.settings ?? { goal: null, targetWeightKg: null, locale: null, updatedAt: null }) },
+    /** @param {number} userId @param {Row} patch */
+    async updateSettings (userId, patch) { own(userId);
       db.settings = { ...(db.settings ?? { goal: null, targetWeightKg: null, locale: null }), ...clone(patch), updatedAt: stamp() }
       return clone(db.settings)
     },
-    async getProfile () { return db.profile ? clone(db.profile) : null },
-    /** @param {Row} data */
-    async putProfile (data) {
+    /** @param {number} userId */
+    async getProfile (userId) { own(userId); return db.profile ? clone(db.profile) : null },
+    /** @param {number} userId @param {Row} data */
+    async putProfile (userId, data) { own(userId);
       db.profile = { ...clone(data), updatedAt: stamp() }
       return clone(db.profile)
     },
-    /** @param {number} id */
-    async deleteLog (id) {
+    /** @param {number} userId @param {number} id */
+    async deleteLog (userId, id) { own(userId);
       const i = db.log.findIndex((e) => e.id === id)
       if (i < 0) return false
       db.log.splice(i, 1)
@@ -135,7 +142,7 @@ async function setup ({ store = memoryStore(), off = stubOff(), writeLimit, summ
   const routes = createFoodRoutes({
     store: /** @type {import('../src/food-db.js').FoodStore} */ (/** @type {unknown} */ (store)),
     off: /** @type {import('../src/off.js').OffClient} */ (/** @type {unknown} */ (off)),
-    writeLimit, summaryLimit, log, available, settingsAvailable, profileAvailable, allowedHosts })
+    identify: openIdentify, writeLimit, summaryLimit, log, available, settingsAvailable, profileAvailable, allowedHosts })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end() }
@@ -485,6 +492,7 @@ test('handle() returns false for non-/food paths so the server keeps routing', a
   const routes = createFoodRoutes({
     store: /** @type {import('../src/food-db.js').FoodStore} */ (/** @type {unknown} */ (memoryStore())),
     off: /** @type {import('../src/off.js').OffClient} */ (/** @type {unknown} */ (stubOff())),
+    identify: openIdentify,
     log: () => {}
   })
   // never read: a non-/food path is refused before the request or the response is touched
@@ -597,7 +605,7 @@ test('idempotent add: a retry with the same requestId returns the existing row (
 test('a concurrent retry that loses the insert race still answers the winner (200)', async () => {
   const store = memoryStore()
   const insert = store.insertLog
-  store.insertLog = async (e) => { await insert(e); return null } // stored, but this call lost the race
+  store.insertLog = async (userId, e) => { await insert(userId, e); return null } // stored, but this call lost the race
   const t = await setup({ store })
   try {
     const r = await t.call('POST', '/food/log', { body: { date: '2030-01-10', meal: 'snack', refType: 'quick', label: 'x', kcal: 5, requestId: 'race-request-0001' } })
