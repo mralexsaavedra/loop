@@ -44,6 +44,14 @@ test('--help prints the usage on stdout, exit 0; no arguments is a usage error, 
   assert.ok(none.err.includes('Usage'))
 })
 
+test('neither the usage nor the script header passes the source URL as a `docker compose exec -e` argument (it would sit in the process list)', () => {
+  const script = fs.readFileSync(new URL('../scripts/import-install.js', import.meta.url), 'utf8')
+  for (const text of [USAGE, script]) {
+    assert.ok(text.includes('sh -c'), 'the container form sets it inside sh -c')
+    assert.doesNotMatch(text, /exec\s+-e\s+SOURCE_DATABASE_URL/)
+  }
+})
+
 test('usage errors exit 2 and change nothing: missing --as, a missing value, an unknown option, a stray argument, a missing source URL', async () => {
   const env = { SOURCE_DATABASE_URL: 'postgres://u:pw@127.0.0.1:1/x' }
   const never = { pool: { query () { throw new Error('the database must not be touched') } }, openSource: () => { throw new Error('the source must not be opened') } }

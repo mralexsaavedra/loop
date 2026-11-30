@@ -31,15 +31,20 @@ import { assertUserId } from './tenancy.js'
 /** A user's resolved credentials: where they came from, a `version` that changes when they do, what the sync is built with.
  * @template C @typedef {{ version: string, creds: C, keyExpires: string | null }} Resolved */
 
+/** How long a new sync object waits for the previous object's in-flight run of the same user before it proceeds anyway. */
+const PREVIOUS_RUN_WAIT_MS = 120_000
+
 /**
  * The registry of ONE provider's sync objects.
  * @template C, S
  * @param {{ provider: 'strava' | 'garmin', ownerId: number, store: CredentialStore,
  *   fromRow: (row: any) => { creds: C, keyExpires: string | null },
  *   fromEnv: () => { creds: C, keyExpires: string | null } | null,
- *   build: (userId: number, creds: C) => S, log: Log }} options
+ *   build: (userId: number, creds: C) => S, log: Log,
+ *   previousRunWaitMs?: number, setTimer?: (fn: () => void, ms: number) => any, clearTimer?: (timer: any) => void }} options
+ * `previousRunWaitMs`, `setTimer`, `clearTimer`: the bound on waiting behind a previous object's run (default 2 minutes) and its timer (injectable for tests).
  */
-function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, log }) {
+export function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, log, previousRunWaitMs = PREVIOUS_RUN_WAIT_MS, setTimer = setTimeout, clearTimer = clearTimeout }) {
   /** @type {Map<number, { version: string, sync: S }>} */
   const entries = new Map()
   /** @type {Map<number, boolean>} what the last resolution said (read synchronously by the trigger's mode and the health check) */
@@ -71,18 +76,37 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
    * The user's sync with its `runOnce` ordered behind the user's previous object's run: a credential change builds a new object (a
    * new `guardSync`), and two pulls of one user must never overlap (the rotating Strava refresh token). Callers of one object still
    * share its one run (that object's own guard); the wait ends whatever the earlier run's outcome, and its error stays its caller's.
+   * The wait is bounded (`previousRunWaitMs`): a run that never settles must not hold the user's pulls for ever, so after the bound
+   * one line is logged and the new run proceeds. The object is the built one itself (prototype members, getters and live values
+   * stay); only `runOnce` is replaced.
    * @param {number} userId @param {S} sync @returns {S}
    */
   function serialised (userId, sync) {
-    const inner = /** @type {() => Promise<unknown>} */ (/** @type {any} */ (sync).runOnce)
+    const target = /** @type {any} */ (sync)
+    const inner = /** @type {() => Promise<unknown>} */ (target.runOnce)
     /** @type {Promise<unknown> | null} */
     let mine = null
-    return {
-      ...sync,
-      runOnce () {
+    /** Resolves when `before` settled or the bound passed (once, with one line). @param {Promise<void>} before @returns {Promise<void>} */
+    const waitFor = (before) => new Promise((resolve) => {
+      /** @type {any} */
+      let timer = null
+      const done = () => { if (timer) clearTimer(timer); resolve() }
+      timer = setTimer(() => {
+        timer = null
+        try { log(JSON.stringify({ event: 'provider_previous_run_timeout', provider, user: userId })) } catch { /* the log itself failed */ }
+        resolve()
+      }, previousRunWaitMs)
+      timer?.unref?.()
+      before.then(done, done)
+    })
+    Object.defineProperty(target, 'runOnce', {
+      configurable: true,
+      writable: true,
+      enumerable: true,
+      value () {
         if (mine) return mine
         const before = flights.get(userId)
-        const run = before ? before.then(() => inner.call(sync)) : inner.call(sync)
+        const run = before ? waitFor(before).then(() => inner.call(sync)) : inner.call(sync)
         const settled = run.then(() => {}, () => {}).then(() => {
           if (flights.get(userId) === settled) flights.delete(userId)
           if (mine === run) mine = null
@@ -91,7 +115,8 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
         flights.set(userId, settled)
         return run
       }
-    }
+    })
+    return sync
   }
 
   return {

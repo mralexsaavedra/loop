@@ -7,7 +7,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createProviderSyncs, startProviderLoop, startStravaLoop, startGarminLoop } from '../src/provider-sync.js'
+import { createProviderSyncs, createRegistry, startProviderLoop, startStravaLoop, startGarminLoop } from '../src/provider-sync.js'
 import { TOKEN_PATH, ACTIVITIES_PATH } from '../src/garmin.js'
 import { classifyStravaError } from '../src/strava.js'
 
@@ -480,4 +480,77 @@ test('a run on the new object starts after the old one settles whatever its outc
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
+})
+
+/** A registry over a fake `build`: user 2 has a credential row whose version the test bumps to force a rebuild. */
+function fakeRegistry (/** @type {(n: number) => any} */ build, /** @type {Record<string, unknown>} */ extra = {}) {
+  let version = 1
+  let built = 0
+  /** @type {string[]} */
+  const lines = []
+  const registry = createRegistry({
+    provider: 'strava',
+    ownerId: 1,
+    store: /** @type {any} */ ({ get: async () => ({ version: `v${version}` }), listUsers: async () => [2] }),
+    fromRow: () => ({ creds: {}, keyExpires: null }),
+    fromEnv: () => null,
+    build: () => build(++built),
+    log: (l) => lines.push(l),
+    ...extra
+  })
+  return { registry, lines, rebuild: () => { version++ } }
+}
+
+test('a run behind a previous object\'s run that never settles waits only up to the bound, logs one line without a secret, and proceeds', async () => {
+  const f = fakeRegistry((n) => ({ runOnce: () => (n === 1 ? new Promise(() => {}) : Promise.resolve({ count: n })) }), { previousRunWaitMs: 25 })
+  const old = await f.registry.get(2)
+  old?.runOnce()
+  f.rebuild()
+  const neu = await f.registry.get(2)
+  assert.notEqual(neu, old)
+  assert.deepEqual(await neu?.runOnce(), { count: 2 })
+  const lines = f.lines.map((l) => JSON.parse(l))
+  assert.deepEqual(lines, [{ event: 'provider_previous_run_timeout', provider: 'strava', user: 2 }])
+})
+
+test('the bound timer is unref\'d and cleared when the previous run settles in time (and nothing rejects unhandled)', async () => {
+  /** @type {{ cleared: number, unref: number, set: number }} */
+  const seen = { cleared: 0, unref: 0, set: 0 }
+  /** @type {{ go: (() => void) | null }} */
+  const release = { go: null }
+  const f = fakeRegistry((n) => ({ runOnce: () => (n === 1 ? new Promise((r) => { release.go = () => r({ count: 0 }) }) : Promise.resolve({ count: n })) }), {
+    previousRunWaitMs: 60_000,
+    setTimer: () => { seen.set++; return { unref: () => { seen.unref++ } } },
+    clearTimer: () => { seen.cleared++ }
+  })
+  const old = await f.registry.get(2)
+  const oldRun = old?.runOnce()
+  f.rebuild()
+  const neu = await f.registry.get(2)
+  const newRun = neu?.runOnce()
+  assert.equal(seen.set, 1)
+  assert.equal(seen.unref, 1)
+  assert.equal(seen.cleared, 0, 'still waiting')
+  release.go?.()
+  await Promise.all([oldRun, newRun])
+  assert.equal(seen.cleared, 1)
+  assert.deepEqual(f.lines, [])
+})
+
+test('the object handed out is the built sync object itself: prototype members and live getters stay, only runOnce is wrapped', async () => {
+  class Built {
+    n = 1
+    get live () { return this.n }
+    hello () { return `hello ${this.n}` }
+    runOnce () { return Promise.resolve({ count: this.n }) }
+  }
+  const built = new Built()
+  const f = fakeRegistry(() => built)
+  const got = /** @type {any} */ (await f.registry.get(2))
+  assert.ok(got instanceof Built)
+  assert.equal(got.hello(), 'hello 1')
+  built.n = 5
+  assert.equal(got.live, 5, 'a getter is read live, never frozen at wrap time')
+  assert.equal(got.hello(), 'hello 5')
+  assert.deepEqual(await got.runOnce(), { count: 5 })
 })

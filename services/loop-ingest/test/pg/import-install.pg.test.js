@@ -24,7 +24,7 @@ import { createDocumentStore } from '../../src/documents-db.js'
 import { createProviderCredentialStore } from '../../src/provider-credentials-db.js'
 import { createMachineTokenStore } from '../../src/machine-token-db.js'
 import { run } from '../../scripts/import-install.js'
-import { IMPORT_TABLES, openSourcePool } from '../../src/import-install.js'
+import { IMPORT_TABLES, openSourcePool, importInstall } from '../../src/import-install.js'
 
 const quiet = () => {}
 /** @typedef {import('../../src/db.js').Pool} Pool */
@@ -592,4 +592,98 @@ test('files: the source folder may not be another user\'s folder of THIS install
   }
   assert.deepEqual(await snapshot(i.target, null), before)
   assert.equal(fs.existsSync(path.join(dataDir, 'users', '2')), false)
+})
+
+test('files: a source anywhere INSIDE this install\'s data root or files root is refused (its extract/, its files/documents), telling where to stage the other install\'s data', { skip }, async (t) => {
+  const i = await installs(t)
+  await fillSource(i.source)
+  await fillTarget(i.target)
+  const root = scratch(t)
+  const dataDir = path.join(root, 'data')
+  const filesDir = path.join(root, 'files')
+  for (const sub of [path.join(dataDir, 'extract'), path.join(dataDir, 'staged'), path.join(filesDir, 'documents')]) fs.mkdirSync(sub, { recursive: true })
+  fs.writeFileSync(path.join(dataDir, 'extract', 'weight.csv'), 'owner data')
+  const before = await snapshot(i.target, null)
+  const roots = { dataDir, filesDir, siteDir: path.join(root, 'site') }
+  for (const sourceData of [path.join(dataDir, 'extract'), path.join(dataDir, 'staged'), path.join(filesDir, 'documents')]) {
+    for (const flags of [[], ['--dry-run']]) {
+      const r = await runImport(i, ['--as', 'andrea', '--source-data', sourceData, ...flags], { roots })
+      assert.equal(r.code, 1, sourceData)
+      assert.match(r.err, /inside this install's/, sourceData)
+      assert.match(r.err, /outside them/, sourceData)
+    }
+  }
+  assert.deepEqual(await snapshot(i.target, null), before)
+  assert.equal(fs.existsSync(path.join(dataDir, 'users')), false)
+  // the one exception: the staging folder of the data root (the only writable place in the container)
+  const staging = path.join(dataDir, 'import-staging')
+  fs.mkdirSync(path.join(staging, 'extract'), { recursive: true })
+  fs.writeFileSync(path.join(staging, 'extract', 'weight.csv'), 'other install')
+  const ok = await runImport(i, ['--as', 'andrea', '--source-data', staging], { roots })
+  assert.equal(ok.code, 0, ok.err)
+  assert.equal(fs.readFileSync(path.join(dataDir, 'users', '2', 'extract', 'weight.csv'), 'utf8'), 'other install')
+  assert.equal(fs.readFileSync(path.join(dataDir, 'extract', 'weight.csv'), 'utf8'), 'owner data')
+})
+
+test('files: an unreadable SOURCE file or folder is a source problem naming its path and the fix (a dry run too), never "cannot write to"', { skip: skip || (process.getuid?.() === 0 && 'root can read anywhere') }, async (t) => {
+  const i = await installs(t)
+  await fillSource(i.source)
+  await fillTarget(i.target)
+  const root = scratch(t)
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir)
+  const roots = { dataDir, filesDir: null, siteDir: path.join(root, 'site') }
+  const before = await snapshot(i.target, null)
+  for (const kind of ['file', 'folder']) {
+    const src = path.join(root, `src-${kind}`)
+    fs.mkdirSync(path.join(src, 'extract', 'locked'), { recursive: true })
+    fs.writeFileSync(path.join(src, 'extract', 'ok.csv'), 'x')
+    fs.writeFileSync(path.join(src, 'extract', 'locked', 'secret.csv'), 'y')
+    const bad = kind === 'file' ? path.join(src, 'extract', 'locked', 'secret.csv') : path.join(src, 'extract', 'locked')
+    fs.chmodSync(bad, 0o000)
+    try {
+    for (const flags of [['--dry-run'], []]) {
+      const r = await runImport(i, ['--as', 'andrea', '--source-data', src, ...flags], { roots })
+      assert.equal(r.code, 1, `${kind} ${flags}`)
+      assert.ok(r.err.includes(bad), `${kind}: names the unreadable path\n${r.err}`)
+      assert.match(r.err, /readable/)
+      assert.doesNotMatch(r.err, /cannot write to/)
+      assert.match(r.err, /nothing was written/)
+    }
+    assert.deepEqual(await snapshot(i.target, null), before)
+    assert.deepEqual(fs.readdirSync(dataDir), [], 'no staging folder is left behind')
+    } finally { fs.chmodSync(bad, 0o755) }
+  }
+})
+
+/** This install's pool, counting the raw_payload INSERTs a transaction sends. @param {Pool} pool @param {{ inserts: number }} c @returns {Pool} */
+function countingTarget (pool, c) {
+  return /** @type {any} */ ({
+    query: (/** @type {string} */ sql, /** @type {any} */ v) => pool.query(sql, v),
+    connect: async () => {
+      const client = await pool.connect()
+      return { query: (/** @type {string} */ sql, /** @type {any} */ v) => { if (/^INSERT INTO raw_payload/.test(sql)) c.inserts++; return client.query(sql, v) }, release: () => client.release() }
+    }
+  })
+}
+
+test('copy batches are bounded by bytes as well as rows: big rows go in several INSERTs (a row over the budget alone), the result is identical, small rows keep one INSERT', { skip }, async (t) => {
+  const i = await installs(t)
+  await fillSource(i.source)
+  for (const n of [11, 12, 13, 14]) await insertRawPayload(i.source, 1, { ...rec(n), payload: { n, blob: 'x'.repeat(6000) } })
+  await fillTarget(i.target)
+  const small = { inserts: 0 }
+  await importInstall({ source: i.source, target: countingTarget(i.target, small), username: 'andrea' })
+  assert.equal(small.inserts, 1, 'the default budget: 7 rows are one INSERT, as before')
+  const rawRows = (/** @type {number} */ u) => i.target.query('SELECT session_id, payload::text AS payload FROM raw_payload WHERE user_id = $1 ORDER BY id', [u]).then((x) => x.rows)
+  const whole = await rawRows(2)
+
+  const j = await installs(t)
+  await fillSource(j.source)
+  for (const n of [11, 12, 13, 14]) await insertRawPayload(j.source, 1, { ...rec(n), payload: { n, blob: 'x'.repeat(6000) } })
+  await fillTarget(j.target)
+  const big = { inserts: 0 }
+  await importInstall({ source: j.source, target: countingTarget(j.target, big), username: 'andrea', batchBytes: 5000 })
+  assert.equal(big.inserts, 5, 'the three small rows together, each row over the budget alone')
+  assert.deepEqual((await j.target.query('SELECT session_id, payload::text AS payload FROM raw_payload WHERE user_id = 2 ORDER BY id')).rows, whole, 'the same rows in the same order')
 })

@@ -124,7 +124,7 @@ run the token user's own Strava / Garmin (their own credentials, [below](#provid
 It moves another LOOP install into this one as an existing, empty user (`--as <username>`):
 `SOURCE_DATABASE_URL=<url> node services/loop-ingest/scripts/import-install.js --as andrea [--source-data <dir>] [--with-providers] [--dry-run]`.
 The source is the other install's dump restored into a scratch database (opened **read-only**; the URL is an environment
-variable, never an argument). Rules: both `schema_migrations` ledgers must be identical (files and hashes) and the listed tables
+variable, never an argument of any command: in the container it is built inside `sh -c '...'` from the container's own variables, never passed as `docker compose exec -e`). Rules: both `schema_migrations` ledgers must be identical (files and hashes) and the listed tables
 must have the same columns; only the source's user 1 is imported (rows of any other user refuse it); the target user must have no
 row in any copied table (the first one that has is named); everything is ONE transaction (a failure writes nothing; the files are
 staged and renamed into place after the commit); the schema and the ledger are never touched; other users' rows and folders are
@@ -135,7 +135,7 @@ by `ref_type`; one that points at a row the source lacks refuses), `providers` (
 `--with-providers`) or `skip` (`sync_status`, `app_session`, `machine_token`: never). A test fails when a table with `user_id` is
 not in the list. `--source-data` copies the other install's data folder into the user's data root and its `files/` folder into
 the user's files folder (`lib/user-paths.mjs`): it never overwrites a non-empty folder, never follows a symlink, lists what it
-skips (links, `server.json`, a `users/` folder) and counts what it copies; `--dry-run` reads and checks everything and writes
+skips (links, `server.json`, a `users/` folder) and counts what it copies; the folder must be OUTSIDE this install's data and files folders (anywhere inside them is refused) and readable by the server's user (an unreadable path is named, dry run included); rows are inserted in batches bounded by rows (500) and by about 32 MiB of text; `--dry-run` reads and checks everything and writes
 nothing. Exit 0 = done, 1 = refused or failed (nothing written), 2 = bad usage. It cannot be undone except by restoring this
 install's backup.
 

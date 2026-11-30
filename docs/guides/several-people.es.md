@@ -115,25 +115,26 @@ que sigue los pasos en orden.
 
 5. **Copia la carpeta de datos de la otra instalación** (opcional: el extracto, el perfil, el registro de comidas y la caché
    de la persona; la página no se copia, se construye cuando entra por primera vez). `loop-server-other` es el contenedor de
-   la otra instalación (uno parado sirve); la carpeta queda dentro del volumen de datos de este servidor:
+   la otra instalación (uno parado sirve); la carpeta debe quedar en `import-staging` dentro del volumen de datos de este servidor (el único sitio dentro de él que la herramienta acepta como origen; lo que copia `docker cp` pertenece a root, así que se hace legible):
 
    ```sh
    docker cp loop-server-other:/data ./other-data
-   docker cp ./other-data loop-server:/data/other-install
+   docker cp ./other-data loop-server:/data/import-staging
+   docker compose exec -u root loop-server chmod -R a+rX /data/import-staging
    ```
 
 6. **Simulacro**: lee las dos bases de datos, lo comprueba todo e imprime las filas por tabla y lo que se copiaría; no
    escribe nada. Una contraseña con caracteres como `@` o `/` debe ir codificada como URL en la dirección.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install --dry-run'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/import-staging --dry-run'
    ```
 
 7. **Hazlo**: el mismo comando sin `--dry-run` (añade `--with-providers` para traer también su app de Strava, su clave de
    Garmin y el token de refresco de Strava). Termina con `imported … rows in … tables into maria`.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/import-staging'
    ```
 
 8. **Pon su contraseña y comprueba**: `set-password maria` como arriba, entra como esa persona y compara algunas cifras (el
@@ -143,7 +144,7 @@ que sigue los pasos en orden.
 
    ```sh
    docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
-   docker compose exec -u root loop-server rm -rf /data/other-install
+   docker compose exec -u root loop-server rm -rf /data/import-staging
    ```
 
 Qué hace la herramienta y qué no hace nunca:

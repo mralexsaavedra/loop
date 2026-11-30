@@ -7,10 +7,11 @@
  *
  * In the loop-server image (docker/.env gives it the target database settings; the source database is the other install's
  * dump restored into a scratch database of the same Postgres, the guide shows the commands):
- *     docker compose exec -e SOURCE_DATABASE_URL=postgres://... loop-server \
- *       node services/loop-ingest/scripts/import-install.js --as andrea --source-data /import/data --dry-run
+ *     docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" \
+ *       node services/loop-ingest/scripts/import-install.js --as andrea --source-data <the other install's data, outside this install's data and files folders> --dry-run'
  *
- * The source database URL holds a password, so it is an environment variable, never an argument. The source is opened
+ * The source database URL holds a password, so it is an environment variable, never an argument of any command (not even of
+ * `docker compose exec -e`, which shows in the process list): it is built INSIDE the container, from the container's own variables. The source is opened
  * read-only. Only the source's user 1 is imported, into the EXISTING user `--as` (create it with user.js add), which must have
  * no data; both installs must be on the same migrations; everything is written in ONE transaction (any failure writes nothing);
  * the sessions, the password, the machine tokens and the source server's run state are never imported; the provider accounts
@@ -32,7 +33,8 @@ export const USAGE = `Usage: SOURCE_DATABASE_URL=<url> node scripts/import-insta
 
 SOURCE_DATABASE_URL (an environment variable, never an argument: it holds a password) is the other install's database, restored from
 its dump into a scratch database; it is opened read-only. This install is the one DATABASE_URL (or DB_HOST + POSTGRES_USER +
-POSTGRES_PASSWORD + POSTGRES_DB) names. Only the other install's user 1 is imported; both installs must be on the same migrations.
+POSTGRES_PASSWORD + POSTGRES_DB) names. In the container, set it inside \`sh -c '...'\` from the container's own variables (never as a
+\`docker compose exec -e\` argument): the guide has the exact command. Only the other install's user 1 is imported; both installs must be on the same migrations.
 Never imported: sessions, the password, machine tokens, the other server's sync state. The tool never overwrites files and never
 follows a symlink. It cannot be undone: back up this install first (the guide, "Moving another install in as a person").`
 

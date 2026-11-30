@@ -33,7 +33,11 @@ import { userRoots, OWNER_USER_ID } from '../../../lib/user-paths.mjs'
 
 /** The only user taken from the source: the owner of a single-user install (sql/016). */
 export const SOURCE_USER_ID = 1
+/** At most this many rows, and about this many characters of text, per INSERT (a row over the budget goes alone): raw_payload rows can be megabytes each. */
 const BATCH = 500
+const BATCH_BYTES = 32 * 1024 * 1024
+/** The first FETCH, before any row size is known. */
+const FIRST_FETCH = 50
 
 /** A refusal: the message is safe to print and tells the operator what to change. Nothing was written. */
 export class Refusal extends Error {}
@@ -129,11 +133,13 @@ const copiedTables = (withProviders) => IMPORT_TABLES.filter((t) => t.mode === '
 
 /**
  * Copies one table of the source's user 1 to the target user. `write` false = read and check only (a dry run): the rows are read
- * and every reference is resolved, nothing is written and no sequence value is taken.
+ * and every reference is resolved, nothing is written and no sequence value is taken. Rows are inserted in batches of at most
+ * `batchRows` rows AND about `batchBytes` characters of text (a single row over the budget goes alone); the cursor is read in
+ * steps sized from the rows seen so far, so memory stays flat even for rows of megabytes.
  * @param {{ src: Queryable, tgt: Queryable, spec: TableSpec, cols: { name: string, type: string }[], userId: number, write: boolean,
- *   maps: Map<string, Map<string, string>> }} c @returns {Promise<number>} the rows read
+ *   maps: Map<string, Map<string, string>>, batchRows: number, batchBytes: number }} c @returns {Promise<number>} the rows read
  */
-async function copyTable ({ src, tgt, spec, cols, userId, write, maps }) {
+async function copyTable ({ src, tgt, spec, cols, userId, write, maps, batchRows, batchBytes }) {
   const { table } = spec
   const remap = spec.mode === 'remap'
   const cursor = `import_${table}`
@@ -143,11 +149,16 @@ async function copyTable ({ src, tgt, spec, cols, userId, write, maps }) {
   /** @type {Map<string, string>} */
   const idMap = new Map()
   if (remap) maps.set(table, idMap)
-  let total = 0
-  for (;;) {
-    const { rows } = await src.query(`FETCH ${BATCH} FROM ${cursor}`)
-    if (!rows.length) break
-    total += rows.length
+  /** @type {Record<string, string | null>[]} */
+  let pending = []
+  let pendingBytes = 0
+
+  /** Remaps, resolves and writes the pending rows as one INSERT. */
+  async function flush () {
+    const rows = pending
+    pending = []
+    pendingBytes = 0
+    if (!rows.length) return
     if (remap) {
       /** @type {string[]} */
       let fresh
@@ -160,6 +171,28 @@ async function copyTable ({ src, tgt, spec, cols, userId, write, maps }) {
     for (const row of rows) rewriteReferences(table, row, maps)
     if (write) await insertBatch(tgt, table, cols, rows, userId)
   }
+
+  let total = 0
+  let seenRows = 0
+  let seenBytes = 0
+  for (;;) {
+    const average = seenRows ? Math.max(1, seenBytes / seenRows) : 0
+    const step = seenRows ? Math.min(batchRows - pending.length, Math.max(1, Math.floor((batchBytes - pendingBytes) / average))) : Math.min(FIRST_FETCH, batchRows)
+    const { rows } = await src.query(`FETCH ${Math.max(1, step)} FROM ${cursor}`)
+    if (!rows.length) break
+    total += rows.length
+    for (const row of rows) {
+      let bytes = 0
+      for (const c of cols) { const v = row[c.name]; if (v != null) bytes += String(v).length }
+      seenRows++
+      seenBytes += bytes
+      if (pending.length && pendingBytes + bytes > batchBytes) await flush()
+      pending.push(row)
+      pendingBytes += bytes
+      if (pending.length >= batchRows || pendingBytes >= batchBytes) await flush()
+    }
+  }
+  await flush()
   await src.query(`CLOSE ${cursor}`)
   return total
 }
@@ -256,28 +289,46 @@ export async function copyTree ({ from, to, skipTop = [], silentTop = [], dryRun
   const skip = (rel, reason) => { result.skipped.push({ path: rel, reason }) }
   if (!dryRun) await fs.promises.mkdir(to, { recursive: true })
 
+  /** Reading the SOURCE failed with a permission error: that is the source's problem (never reported as an unwritable destination).
+   * @template T @param {string} at @param {() => Promise<T>} read @returns {Promise<T>} */
+  async function readable (at, read) {
+    try {
+      return await read()
+    } catch (err) {
+      const code = /** @type {{ code?: string }} */ (err).code
+      if (code === 'EACCES' || code === 'EPERM') throw new Refusal(`cannot read ${at} (${code}): the other install's data is not readable for the user this server runs as; make it readable (for files copied with docker cp: chmod -R a+rX on the copy), then retry (nothing was written)`)
+      throw err
+    }
+  }
+
   /** @param {string} dir @param {string} dst @param {string} rel */
   async function walk (dir, dst, rel) {
-    const entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))
+    const entries = (await readable(dir, () => fs.promises.readdir(dir, { withFileTypes: true }))).sort((a, b) => (a.name < b.name ? -1 : 1))
     for (const entry of entries) {
       const relPath = rel ? `${rel}/${entry.name}` : entry.name
       if (!rel && silentTop.includes(entry.name)) continue
       if (!rel && skipTop.includes(entry.name)) { skip(relPath, TOP_REASONS.get(entry.name) ?? 'left out on purpose'); continue }
       const srcPath = path.join(dir, entry.name)
       const dstPath = path.join(dst, entry.name)
-      const info = await fs.promises.lstat(srcPath)
+      const info = await readable(srcPath, () => fs.promises.lstat(srcPath))
       if (info.isSymbolicLink()) skip(relPath, 'symbolic link (never followed)')
       else if (info.isDirectory()) {
         result.dirs++
         if (!dryRun) await fs.promises.mkdir(dstPath)
         await walk(srcPath, dstPath, relPath)
       } else if (info.isFile()) {
-        if (dryRun) { result.files++; result.bytes += info.size; continue }
+        if (dryRun) {
+          // the counting pass also proves the file can be read (the real run would fail on it after staging started)
+          await readable(srcPath, () => fs.promises.access(srcPath, fs.constants.R_OK))
+          result.files++
+          result.bytes += info.size
+          continue
+        }
         // O_NOFOLLOW: a file swapped for a link after the listing is not followed either
         /** @type {fs.promises.FileHandle} */
         let handle
         try {
-          handle = await fs.promises.open(srcPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+          handle = await readable(srcPath, () => fs.promises.open(srcPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)))
         } catch (err) {
           if (/** @type {{ code?: string }} */ (err).code === 'ELOOP') { skip(relPath, 'symbolic link (never followed)'); continue }
           throw err
@@ -307,6 +358,9 @@ async function assertWritable (dir) {
   await fs.promises.access(at, fs.constants.W_OK | fs.constants.X_OK)
 }
 
+/** The one folder inside the data root a source may be staged in (docs/guides/several-people.md); the operator removes it after the import. */
+export const STAGING_DIR = 'import-staging'
+
 /**
  * The folders to copy: the source data root into the user's data root, and its `files/` folder (if it is one) into the user's
  * files folder (lib/user-paths.mjs is the one rule of where those are).
@@ -323,6 +377,12 @@ async function fileSections (sourceData, roots, userId) {
     // users/ under this install's roots holds the other people of THIS install: never a source
     const others = path.join(real, 'users')
     if (from === others || isInside(from, others)) throw new Refusal(`--source-data ${sourceData} is the folder of another user of this install: name the OTHER install's data folder`)
+    // anywhere else inside this install's roots (its extract/, its files/documents...) is this install's own data, not the other's
+    // ... except the one staging folder of the data root: in the container the data volume is the only place the other
+    // install's files can be put (the root is read-only, /tmp is a small tmpfs), and nothing of this install ever lives there
+    const staging = path.join(await fs.promises.realpath(roots.dataDir).catch(() => roots.dataDir), STAGING_DIR)
+    if (from === staging || isInside(from, staging)) continue
+    if (isInside(from, real)) throw new Refusal(`--source-data ${sourceData} is inside this install's own data (${real}): place the OTHER install's data in ${staging} or outside them, then name that folder`)
   }
   for (const to of [r.dataDir, filesTo]) {
     if (isInside(to, from)) throw new Refusal(`--source-data ${sourceData} contains the destination ${to}: name the OTHER install's data folder`)
@@ -343,10 +403,11 @@ async function fileSections (sourceData, roots, userId) {
 
 /**
  * @param {{ source: Pool, target: Pool, username: string, withProviders?: boolean, dryRun?: boolean, sourceData?: string | null,
- *   roots?: { dataDir: string, filesDir?: string | null, siteDir: string } | null }} o
+ *   roots?: { dataDir: string, filesDir?: string | null, siteDir: string } | null, batchRows?: number, batchBytes?: number }} o
+ * `batchRows` / `batchBytes`: the bounds of one INSERT (defaults 500 rows, 32 MiB of text; lowered by the tests).
  * @returns {Promise<ImportResult>} a Refusal (nothing written) or any other error (rolled back) is thrown
  */
-export async function importInstall ({ source, target, username, withProviders = false, dryRun = false, sourceData = null, roots = null }) {
+export async function importInstall ({ source, target, username, withProviders = false, dryRun = false, sourceData = null, roots = null, batchRows = BATCH, batchBytes = BATCH_BYTES }) {
   const src = await source.connect()
   /** @type {import('./db.js').PoolClient | null} */
   let tgt = null
@@ -437,7 +498,7 @@ export async function importInstall ({ source, target, username, withProviders =
     const copied = new Set(copiedTables(withProviders).map((t) => t.table))
     for (const spec of IMPORT_TABLES) {
       if (!copied.has(spec.table)) { tables.push({ ...spec, rows: null }); continue }
-      const rows = await copyTable({ src, tgt: writer, spec, cols: /** @type {{ name: string, type: string }[]} */ (columns.get(spec.table)), userId, write: run, maps })
+      const rows = await copyTable({ src, tgt: writer, spec, cols: /** @type {{ name: string, type: string }[]} */ (columns.get(spec.table)), userId, write: run, maps, batchRows, batchBytes })
       tables.push({ ...spec, rows })
     }
     if (tgt) { await tgt.query('COMMIT'); committed = true }
