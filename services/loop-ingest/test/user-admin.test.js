@@ -380,3 +380,17 @@ test('removeUserFolders: a missing folder is "absent", the files folder defaults
   const result = await removeUserFolders({ dataDir, filesDir: null, siteDir: path.join(base, 'site') }, 5)
   assert.deepEqual(result.map((r) => [r.kind, r.status]), [['data', 'absent'], ['files', 'removed'], ['site', 'absent']])
 })
+
+test('delete: a root that is not an absolute path is refused BEFORE anything is deleted (the rows would be gone and the folders unreachable)', async (t) => {
+  const roots = { ...installRoots(scratch(t)), siteDir: 'relative/site' }
+  const { store, user } = harness({ roots })
+  await user(['add', 'maria'])
+  for (const argv of [['delete', 'maria', '--confirm', 'maria'], ['delete', 'maria', '--dry-run']]) {
+    const r = await user(argv)
+    assert.equal(r.code, 1, argv.join(' '))
+    assert.match(r.err, /site root must be an absolute path/)
+    assert.match(r.err, /nothing changed/)
+  }
+  assert.ok(await store.findUserByUsername('maria'), 'the user is still there')
+  assert.ok(fs.existsSync(path.join(roots.dataDir, 'users', '2')), 'and so are their folders')
+})

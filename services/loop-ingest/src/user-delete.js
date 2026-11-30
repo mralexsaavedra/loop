@@ -105,6 +105,16 @@ async function lstatOrNull (p) {
   }
 }
 
+/** Throws unless every root is an absolute path. The caller checks this BEFORE the rows are deleted: a root that cannot be
+ * used must stop the whole delete, not leave the folders behind with nothing pointing at them.
+ * @param {{ dataDir: string, filesDir?: string | null, siteDir: string }} base */
+export function assertRoots (base) {
+  const bases = { data: base.dataDir, files: base.filesDir ?? (typeof base.dataDir === 'string' ? path.join(base.dataDir, 'files') : base.dataDir), site: base.siteDir }
+  for (const [kind, root] of Object.entries(bases)) {
+    if (typeof root !== 'string' || !path.isAbsolute(root)) throw new Error(`the ${kind} root must be an absolute path`)
+  }
+}
+
 /**
  * Removes the user's folder under each of the three roots (data, files, site), in that order. Safety, all before a byte is removed:
  * the owner (user 1: the roots themselves) is refused; every root must be an absolute path; the folder is exactly
@@ -120,10 +130,8 @@ async function lstatOrNull (p) {
 export async function removeUserFolders (base, userId, { rm = fs.promises.rm } = {}) {
   const id = userIdOf(userId)
   if (id === OWNER_USER_ID) throw new Error('the owner of the install (user 1) keeps the roots themselves: their folders are never removed')
+  assertRoots(base)
   const bases = { data: base.dataDir, files: base.filesDir ?? path.join(base.dataDir, 'files'), site: base.siteDir }
-  for (const [kind, root] of Object.entries(bases)) {
-    if (typeof root !== 'string' || !path.isAbsolute(root)) throw new Error(`the ${kind} root must be an absolute path`)
-  }
   const resolved = userRoots(base, id)
   /** @type {[FolderKind, string, string][]} */
   const plan = [['data', bases.data, resolved.dataDir], ['files', bases.files, /** @type {string} */ (resolved.filesDir)], ['site', bases.site, resolved.siteDir]]

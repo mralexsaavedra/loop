@@ -56,7 +56,7 @@ import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
 import { createAuthService } from '../src/sessions.js'
 import { OPEN_MARKER } from '../src/site-routes.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
-import { createUserEraser, removeUserFolders } from '../src/user-delete.js'
+import { createUserEraser, removeUserFolders, assertRoots } from '../src/user-delete.js'
 import { userRoots, OWNER_USER_ID } from '../../../lib/user-paths.mjs'
 
 export const USAGE = `Usage: node scripts/user.js <command>
@@ -293,6 +293,14 @@ async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, o
   if (user.id === OWNER_USER_ID) {
     stderr.write(`user ${username} is the owner of the install (user 1): it is never deleted\n`)
     return 1
+  }
+  if (roots) {
+    try {
+      assertRoots(roots)
+    } catch (err) {
+      stderr.write(`${/** @type {Error} */ (err).message}; nothing changed\n`)
+      return 1
+    }
   }
   const folders = roots
     ? Object.values(userRoots(roots, user.id)).filter((p) => typeof p === 'string')

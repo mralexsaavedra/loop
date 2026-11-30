@@ -188,7 +188,7 @@ person gets the same layout one level down, in `users/<id>/` under each of the t
 
 ```sh
 docker compose exec loop-server node services/loop-ingest/scripts/user.js rename maria maria2
-docker compose exec loop-db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > backups/before-delete.dump
+docker compose exec -T loop-db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > backups/before-delete.dump
 docker compose exec loop-server node services/loop-ingest/scripts/user.js delete maria --dry-run
 docker compose exec -it loop-server node services/loop-ingest/scripts/user.js delete maria
 ```
