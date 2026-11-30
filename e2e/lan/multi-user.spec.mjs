@@ -73,6 +73,15 @@ test('a signed-out visitor gets the sign-in page and no data of anybody', async 
   // status.json and a manual are refused, never the owner's
   expect((await page.request.get(`${base}/status.json`)).status()).toBe(401);
   expect((await page.request.get(`${base}/manuales/ficha.pdf`)).status()).toBe(401);
+  // pictures of the screen for a design look (CI uploads e2e/.results/shots/): the phone, a refused sign-in, a desktop width
+  await page.screenshot({ path: 'e2e/.results/shots/signin-phone.png' });
+  await page.locator('#signin-user').fill('maria');
+  await page.locator('#signin-pass').fill('not the right password');
+  await page.locator('#signin-go').click();
+  await expect(page.locator('#signin-err')).not.toBeEmpty();
+  await page.screenshot({ path: 'e2e/.results/shots/signin-phone-error.png' });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.screenshot({ path: 'e2e/.results/shots/signin-desktop.png' });
 });
 
 test('/users/2/ and the internal locations are a 404, signed out and signed in', async ({ page, pageErrors }) => {

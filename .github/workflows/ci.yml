@@ -74,6 +74,14 @@ jobs:
       - run: npm --prefix services/loop-ingest ci --no-audit --no-fund
       - run: npx playwright install --with-deps chromium webkit
       - run: npm run test:e2e
+      # the sign-in screen's pictures (e2e/lan/multi-user.spec.mjs), kept on every run for a design look
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-shots
+          path: e2e/.results/shots/
+          if-no-files-found: ignore
+          retention-days: 7
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

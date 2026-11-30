@@ -504,3 +504,111 @@
   gap: var(--sp-2);
   margin-bottom: var(--sp-3);
 }
+
+/* Sign-in (client/signin.ts): the one screen before any data. Full-screen on the page's own ground at every width (no
+   desktop frame: there is nothing behind it to frame it against), the brand mark over a narrow centred form, the fields
+   as flat surface blocks and the primary action as THE save pill (base.css .save-btn). The same sheet opens over the page
+   when a session ends. */
+.signin-sheet {
+  background: var(--ground);
+}
+.signin-sheet .signin-panel {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  max-width: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background-image: linear-gradient(180deg, var(--ground-top) 0, var(--ground) 55%);
+}
+@media (min-width: 900px) {
+  .signin-sheet {
+    padding: 0;
+  }
+  .signin-sheet .signin-panel {
+    min-height: 100%;
+    padding: var(--sp-12) var(--sp-10);
+  }
+}
+.signin-form {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 360px;
+}
+.signin-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-6);
+  margin-bottom: var(--sp-12);
+}
+.signin-ring {
+  width: 76px;
+  height: 76px;
+}
+.signin-arc-sleep {
+  stroke: var(--sleep);
+}
+.signin-arc-recovery {
+  stroke: var(--good);
+}
+.signin-arc-strain {
+  stroke: var(--strain);
+}
+/* the wordmark is written in capitals (not a caps rule): wide tracking derived from the label track */
+.signin-word {
+  padding-left: calc(var(--label-track) * 5);
+  color: var(--ink);
+  font-size: var(--fs-3xl);
+  font-weight: 800;
+  letter-spacing: calc(var(--label-track) * 5);
+  line-height: 1;
+}
+.signin-title {
+  font-size: var(--fs-title-lg);
+}
+.signin-intro {
+  margin: var(--sp-3) 0 var(--sp-11);
+  color: var(--muted);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  text-align: center;
+}
+.signin-form .food-field {
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-8);
+}
+.signin-form .food-in {
+  min-height: 52px;
+  padding: var(--sp-5) var(--sp-7);
+  border-color: transparent;
+  border-radius: var(--card-radius);
+  background: var(--surface);
+  font-size: var(--fs-input);
+}
+.signin-form .food-in:focus-visible {
+  border-color: var(--accent);
+}
+.signin-form .food-in[aria-invalid="true"] {
+  border-color: var(--low);
+}
+.signin-err {
+  margin-bottom: var(--sp-5);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  text-align: center;
+}
+.signin-go {
+  margin-top: var(--sp-4);
+}
+.signin-foot {
+  margin: var(--sp-10) 0 0;
+  color: var(--faint);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  text-align: center;
+}
