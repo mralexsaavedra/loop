@@ -59,14 +59,31 @@ function memoryCredentials () {
   const rows = new Map()
   /** @type {Map<number, string>} */
   const tokens = new Map()
-  return {
+  const store = {
     rows,
     tokens,
     async setStrava (/** @type {number} */ u, /** @type {{ clientId: string, clientSecret: string }} */ c) { rows.set(`${u}:strava`, { ...c }) },
     async setGarmin (/** @type {number} */ u, /** @type {{ apiKey: string, expires?: string | null }} */ c) { rows.set(`${u}:garmin`, { apiKey: c.apiKey, expires: c.expires ?? null }) },
-    async remove (/** @type {number} */ u, /** @type {'strava' | 'garmin'} */ p) { return rows.delete(`${u}:${p}`) },
-    tokenStoreFor: (/** @type {number} */ u) => ({ load: async () => tokens.get(u) ?? null, save: async (/** @type {string} */ t) => { tokens.set(u, t) } })
+    /** Like the real store: removing a Strava credential removes the stored refresh token, only when the credential row existed. */
+    async remove (/** @type {number} */ u, /** @type {'strava' | 'garmin'} */ p) {
+      const had = rows.delete(`${u}:${p}`)
+      if (had && p === 'strava') tokens.delete(u)
+      return had
+    },
+    /** Like the real store: the token and the row, both or neither (a failing second write undoes the first). */
+    async connectStrava (/** @type {number} */ u, /** @type {{ clientId: string, clientSecret: string }} */ app, /** @type {string} */ refreshToken) {
+      const before = tokens.get(u)
+      tokens.set(u, refreshToken)
+      try {
+        await store.setStrava(u, app)
+      } catch (err) {
+        if (before === undefined) tokens.delete(u)
+        else tokens.set(u, before)
+        throw err
+      }
+    }
   }
+  return store
 }
 
 /** A fake Strava token endpoint: records the exchange request. */
@@ -88,7 +105,7 @@ async function harness () {
   /** @param {string[]} argv @param {any} [stdin] @param {ReturnType<typeof fakeStrava>} [fake] */
   async function user (argv, stdin = Readable.from([]), fake = strava) {
     const stdout = sink(); const stderr = sink()
-    const code = await run(argv, { store: /** @type {any} */ (store), credentialStore: /** @type {any} */ (creds), tokenStoreFor: creds.tokenStoreFor, fetchImpl: fake.fetchImpl, stdin, stdout, stderr, params: FAST_SCRYPT })
+    const code = await run(argv, { store: /** @type {any} */ (store), credentialStore: /** @type {any} */ (creds), fetchImpl: fake.fetchImpl, stdin, stdout, stderr, params: FAST_SCRYPT })
     return { code, out: stdout.text(), err: stderr.text() }
   }
   return { store, creds, strava, user }
@@ -229,4 +246,62 @@ test('the USAGE text documents both commands and says no secret is an argument',
   assert.match(USAGE, /garmin <username> \[--expires YYYY-MM-DD\]/)
   assert.match(USAGE, /garmin <username> --remove/)
   assert.match(USAGE, /never an argument/)
+})
+
+test('strava: the refresh token and the credential row are stored together; a failing second write leaves nothing, exits 1 with one line and no secret', async () => {
+  const { creds, user } = await harness()
+  await creds.tokens.set(2, 'previous-token')
+  creds.setStrava = async () => { throw new Error('connection refused') }
+  const r = await user(['strava', 'andrea', '--client-id', '1'], Readable.from([`${SECRET}\n${CODE}\n`]))
+  assert.equal(r.code, 1)
+  assert.equal(r.err.trim().split('\n').length, 1, 'one line')
+  assert.match(r.err, /nothing changed/)
+  assert.equal(creds.rows.size, 0)
+  assert.deepEqual([...creds.tokens], [[2, 'previous-token']], 'the first write was undone: the previous token stays')
+  clean(r.out + r.err)
+})
+
+test('strava --remove deletes the stored refresh token only when a Strava credential row existed; the owner on the env values keeps theirs', async () => {
+  const { creds, user } = await harness()
+  creds.tokens.set(2, 'andrea-token')
+  creds.tokens.set(1, 'owner-rotated-token')
+  await creds.setStrava(2, { clientId: 'a', clientSecret: 'b' })
+  assert.equal((await user(['strava', 'andrea', '--remove'])).code, 0)
+  assert.deepEqual([...creds.tokens], [[1, 'owner-rotated-token']], 'andrea\'s token went with her credentials; the owner\'s stays')
+  // the owner without a row (env values): nothing to remove, their stored token is untouched
+  const none = await user(['strava', 'owner', '--remove'])
+  assert.deepEqual([none.code, none.out], [0, 'owner had no Strava credentials stored\n'])
+  assert.deepEqual([...creds.tokens], [[1, 'owner-rotated-token']])
+  // the owner with a row of their own: row and token removed, back on the env values
+  await creds.setStrava(1, { clientId: 'owner-app', clientSecret: 'owner-secret' })
+  const had = await user(['strava', 'owner', '--remove'])
+  assert.deepEqual([had.code, had.out], [0, 'Strava removed for owner\n'])
+  assert.equal(creds.rows.size, 0)
+  assert.equal(creds.tokens.size, 0)
+})
+
+test('piped input: trailing blank lines and a final extra newline are ignored; a blank secret or code is still refused', async () => {
+  const { creds, user } = await harness()
+  for (const tail of ['\n\n', '\r\n\r\n\r\n', '\n  \n']) {
+    creds.rows.clear()
+    const r = await user(['strava', 'andrea', '--client-id', '1'], Readable.from([`${SECRET}\n${CODE}${tail}`]))
+    assert.equal(r.code, 0, JSON.stringify(tail) + r.err)
+    assert.deepEqual(creds.rows.get('2:strava'), { clientId: '1', clientSecret: SECRET })
+  }
+  creds.rows.clear()
+  const g = await user(['garmin', 'andrea'], Readable.from([`${KEY}\n\n\n`]))
+  assert.equal(g.code, 0, g.err)
+  assert.deepEqual(creds.rows.get('2:garmin'), { apiKey: KEY, expires: null })
+  creds.rows.clear()
+  for (const [argv, stdin] of /** @type {[string[], string][]} */ ([
+    [['strava', 'andrea', '--client-id', '1'], `\n${CODE}\n`],
+    [['strava', 'andrea', '--client-id', '1'], `${SECRET}\n\n\n`],
+    [['strava', 'andrea', '--client-id', '1'], '\n\n'],
+    [['garmin', 'andrea'], '\n\n']
+  ])) {
+    const x = await user(argv, Readable.from([stdin]))
+    assert.equal(x.code, 2, argv.join(' ') + JSON.stringify(stdin))
+    clean(x.out + x.err)
+  }
+  assert.equal(creds.rows.size, 0)
 })

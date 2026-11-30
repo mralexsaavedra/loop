@@ -21,7 +21,7 @@ function assertProvider (provider) {
   return provider
 }
 
-/** @param {Queryable} pool */
+/** @param {Queryable & Partial<Pick<import('./db.js').Pool, 'connect'>>} pool `connect` is needed only by `connectStrava` */
 export function createProviderCredentialStore (pool) {
   return {
     /** The user's credential for the provider, or null (no row = that user has none). @param {number} userId @param {Provider} provider
@@ -46,6 +46,37 @@ export function createProviderCredentialStore (pool) {
          ON CONFLICT (user_id, provider) DO UPDATE SET client_id = EXCLUDED.client_id, client_secret = EXCLUDED.client_secret, updated_at = now()`,
         [assertUserId(userId), clientId, clientSecret]
       )
+    },
+
+    /** Connects the user's Strava: their refresh token (`strava_token`, what the sync's token store keeps) and their app (the credential
+     * row) in ONE transaction: both or neither, so a failure of the second leaves no orphan token over the previous state.
+     * @param {number} userId @param {{ clientId: string, clientSecret: string }} app @param {string} refreshToken @returns {Promise<void>} */
+    async connectStrava (userId, { clientId, clientSecret }, refreshToken) {
+      assertUserId(userId)
+      if (!pool.connect) throw new Error('connectStrava needs a pool')
+      const client = await pool.connect()
+      let failure
+      try {
+        await client.query('BEGIN')
+        await client.query(
+          `INSERT INTO strava_token (user_id, refresh_token, updated_at) VALUES ($1, $2, now())
+           ON CONFLICT (user_id) DO UPDATE SET refresh_token = EXCLUDED.refresh_token, updated_at = now()`,
+          [userId, refreshToken]
+        )
+        await client.query(
+          `INSERT INTO provider_credential (user_id, provider, client_id, client_secret, updated_at) VALUES ($1, 'strava', $2, $3, now())
+           ON CONFLICT (user_id, provider) DO UPDATE SET client_id = EXCLUDED.client_id, client_secret = EXCLUDED.client_secret, updated_at = now()`,
+          [userId, clientId, clientSecret]
+        )
+        await client.query('COMMIT')
+      } catch (err) {
+        failure = err
+        // on a dead connection the ROLLBACK throws too: never let it hide the original error
+        await client.query('ROLLBACK').catch(() => {})
+        throw err
+      } finally {
+        client.release(failure)
+      }
     },
 
     /** Stores (or replaces) the user's Garmin key; `expires` = YYYY-MM-DD or null. @param {number} userId @param {{ apiKey: string, expires?: string | null }} key */

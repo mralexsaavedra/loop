@@ -380,3 +380,104 @@ test('a slow credential read that started before a change never replaces the new
   await current.runOnce()
   assert.equal(c.providers.stravaTokenCalls.at(-1)?.clientId, 'id-2b')
 })
+
+test('a users list that cannot be read still walks the owner on env credentials (logged once); other users are skipped for that tick; without env values it rejects as before', async () => {
+  const c = compose({ env: OWNER_ENV })
+  c.store.setStrava(2, { clientId: 'id-2', clientSecret: 'SECRET-VALUE-2' })
+  c.store.listUsers = async () => { throw new Error('db down') }
+  assert.deepEqual(await c.syncs.strava.users(), [1], 'the env-only owner does not depend on the credentials table')
+  assert.deepEqual(await c.syncs.garmin.users(), [1])
+  const failed = c.lines.filter((l) => l.includes('provider_credentials_list_failed'))
+  assert.equal(failed.length, 2, 'one line per provider and tick')
+  assert.ok(!c.lines.join('\n').includes('SECRET-VALUE-2'))
+
+  /** @type {string[]} */
+  const walk = []
+  const loop = startStravaLoop(c.syncs, { intervalMinutes: 30, log: (l) => walk.push(l) })
+  await until(() => walk.length >= 1)
+  loop.stop()
+  assert.deepEqual(walk.map((l) => JSON.parse(l)), [{ event: 'strava_sync', user: 1, activities: 0 }])
+  assert.deepEqual(c.providers.stravaTokenCalls.map((q) => q.clientId), ['env-id'], 'user 2 was not pulled')
+
+  const noEnv = compose()
+  noEnv.store.listUsers = async () => { throw new Error('db down') }
+  await assert.rejects(() => noEnv.syncs.strava.users(), /db down/)
+})
+
+/** A fake provider whose FIRST Strava token request (the old object's pull) waits for `release()`; records the client id of every request. */
+function gatedStrava ({ failFirst = false } = {}) {
+  const providers = fakeProviders()
+  /** @type {string[]} */
+  const sent = []
+  /** @type {(() => void)[]} */
+  const gates = []
+  let first = true
+  const fetchImpl = /** @type {typeof fetch} */ (/** @type {unknown} */ (async (/** @type {string | URL} */ url, /** @type {RequestInit} */ init = {}) => {
+    if (new URL(String(url)).pathname === '/oauth/token') {
+      sent.push(JSON.parse(String(init.body)).client_id)
+      if (first) {
+        first = false
+        await new Promise((resolve) => gates.push(() => resolve(undefined)))
+        if (failFirst) throw new Error('network down')
+      }
+    }
+    return providers.fetchImpl(url, init)
+  }))
+  return { providers: { ...providers, fetchImpl }, sent, release: () => gates.forEach((g) => g()) }
+}
+const idle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)) }
+
+test('one pull in flight per USER across rebuilds: after a credential change the new object waits for the old one\'s pull to settle, and the stored refresh token ends as the NEW object\'s', async () => {
+  const gate = gatedStrava()
+  const pool = recordingPool({ 2: 'stored-refresh-2' })
+  const c = compose({ pool, providers: /** @type {any} */ (gate.providers) })
+  c.store.setStrava(2, { clientId: 'id-2', clientSecret: 'secret-2' })
+  const old = await c.syncs.strava.get(2)
+  const oldRun = old?.runOnce()
+  await idle()
+  assert.deepEqual(gate.sent, ['id-2'], 'the old pull is blocked at its token request')
+  c.store.setStrava(2, { clientId: 'id-2b', clientSecret: 'secret-2b' })
+  const neu = await c.syncs.strava.get(2)
+  assert.notEqual(neu, old)
+  const newRun = neu?.runOnce()
+  assert.equal(neu?.runOnce(), newRun, 'concurrent callers of one object still share one run')
+  await idle()
+  assert.deepEqual(gate.sent, ['id-2'], 'the new object sent nothing while the old pull is in flight')
+  gate.release()
+  await Promise.all([oldRun, newRun])
+  assert.deepEqual(gate.sent, ['id-2', 'id-2b'])
+  const saves = pool.queries.filter((q) => /INSERT INTO strava_token/.test(q.sql)).map((q) => q.values[1])
+  assert.deepEqual(saves, ['rotated-id-2', 'rotated-id-2b'], 'the new object\'s token is the last write')
+})
+
+test('a run on the new object starts after the old one settles whatever its outcome (a failed old pull included), and nothing is an unhandled rejection', async () => {
+  const gate = gatedStrava({ failFirst: true })
+  /** @type {unknown[]} */
+  const unhandled = []
+  const onUnhandled = (/** @type {unknown} */ e) => { unhandled.push(e) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const c = compose({ pool: recordingPool({ 2: 'stored-refresh-2', 3: 'stored-refresh-3' }), providers: /** @type {any} */ (gate.providers) })
+    c.store.setStrava(2, { clientId: 'id-2', clientSecret: 'secret-2' })
+    const old = await c.syncs.strava.get(2)
+    const oldRun = old?.runOnce()
+    const oldOutcome = oldRun?.then(() => 'ok', (e) => e.message)
+    await idle()
+    c.store.setStrava(2, { clientId: 'id-2b', clientSecret: 'secret-2b' })
+    const neu = await c.syncs.strava.get(2)
+    const newRun = neu?.runOnce()
+    await idle()
+    assert.deepEqual(gate.sent, ['id-2'])
+    gate.release()
+    assert.deepEqual(await newRun, { count: 0, since: 0 })
+    assert.equal(await oldOutcome, 'network down', 'the old caller still sees its own failure')
+    assert.deepEqual(gate.sent, ['id-2', 'id-2b'])
+    await idle()
+    assert.deepEqual(unhandled, [])
+    // another user is never held back by this one
+    c.store.setStrava(3, { clientId: 'id-3', clientSecret: 'secret-3' })
+    assert.deepEqual(await (await c.syncs.strava.get(3))?.runOnce(), { count: 0, since: 0 })
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})

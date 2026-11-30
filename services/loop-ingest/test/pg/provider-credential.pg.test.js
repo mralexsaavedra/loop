@@ -184,3 +184,35 @@ test('the env-only owner keeps working over real rows: a stored token wins as be
   assert.equal(await createTokenStore(pool, 1).load(), 'rotated-999')
   assert.equal(await createTokenStore(pool, 2).load(), 'rotated-111')
 }))
+
+test('strava connect is ONE transaction: when the credential row cannot be written, the refresh token write is undone (the previous token stays), the CLI exits 1 with one line, and a retry stores both', { skip }, () => withDb(async (pool) => {
+  await migrate(pool, quiet)
+  const { Readable, Writable } = await import('node:stream')
+  const { run } = await import('../../scripts/user.js')
+  const { createAuthStore } = await import('../../src/auth-db.js')
+  await createAuthStore(pool).addUser('andrea')
+  await createTokenStore(pool, 2).save('previous-token')
+  // the second write fails for real: a trigger refuses every credential insert
+  await pool.query("CREATE FUNCTION refuse_credential() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$ LANGUAGE plpgsql")
+  await pool.query('CREATE TRIGGER refuse_credential BEFORE INSERT ON provider_credential FOR EACH ROW EXECUTE FUNCTION refuse_credential()')
+  const strava = fakeStrava()
+  /** @param {string} input */
+  async function connect (input) {
+    /** @type {string[]} */
+    const chunks = []
+    const sink = () => new Writable({ write (c, _e, cb) { chunks.push(String(c)); cb() } })
+    const code = await run(['strava', 'andrea', '--client-id', '111'], { pool, stdin: Readable.from([input]), stdout: sink(), stderr: sink(), fetchImpl: strava.fetchImpl })
+    return { code, text: chunks.join('') }
+  }
+  const failed = await connect('secret-of-andrea\ncode-of-andrea\n')
+  assert.equal(failed.code, 1)
+  assert.match(failed.text, /nothing changed/)
+  for (const secret of ['secret-of-andrea', 'code-of-andrea', 'first-refresh-111']) assert.ok(!failed.text.includes(secret), secret)
+  assert.equal(await createTokenStore(pool, 2).load(), 'previous-token', 'the token write was rolled back')
+  assert.equal(await createProviderCredentialStore(pool).get(2, 'strava'), null)
+  await pool.query('DROP TRIGGER refuse_credential ON provider_credential')
+  const ok = await connect('secret-of-andrea\ncode-of-andrea\n')
+  assert.equal(ok.code, 0, ok.text)
+  assert.equal(await createTokenStore(pool, 2).load(), 'first-refresh-111')
+  assert.equal((await createProviderCredentialStore(pool).get(2, 'strava'))?.provider, 'strava')
+}))

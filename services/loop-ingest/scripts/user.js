@@ -29,7 +29,7 @@
  * Strava's redirect carries (or the whole redirected address) the same way a password is read, exchanges the code and stores the
  * app and the refresh token for THAT user; `garmin` reads the key the same way. Neither secret nor code is ever an argument,
  * printed or logged; piped, `strava` takes two lines (the client secret, then the code or redirected address) and `garmin` the
- * key. A running server picks the change up at that user's next Sync or its next scheduled pull. The env values
+ * key (trailing blank lines are ignored). The refresh token and the credential row are stored in ONE transaction: both or neither. A running server picks the change up at that user's next Sync or its next scheduled pull. The env values
  * (STRAVA_CLIENT_ID / _CLIENT_SECRET / _REFRESH_TOKEN, GARMIN_API_KEY) stay the OWNER's (user 1) and are used only by them.
  * Setting the first password ends the open single-user mode: from then on the page needs a login (the running
  * server notices within a couple of seconds). Exit 0 = done, 1 = failed, 2 = bad usage.
@@ -40,7 +40,6 @@ import { pathToFileURL } from 'node:url'
 import { createAuthStore } from '../src/auth-db.js'
 import { createMachineTokenStore } from '../src/machine-token-db.js'
 import { createProviderCredentialStore } from '../src/provider-credentials-db.js'
-import { createTokenStore } from '../src/strava-db.js'
 import { garminKeyExpires } from '../src/garmin.js'
 import { authorizeUrl, extractCode, exchangeCode } from './strava-auth.js'
 import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
@@ -189,12 +188,12 @@ function cleanSecret (value) {
  * never from an argument; nothing secret is printed. Messages never hold an argument.
  * @param {'strava' | 'garmin'} provider @param {string[]} args after the command
  * @param {import('../src/auth-db.js').AuthStore} store
- * @param {{ credentials: Pick<ReturnType<typeof createProviderCredentialStore>, 'setStrava' | 'setGarmin' | 'remove'>,
- *   tokenStoreFor: (userId: number) => import('../src/strava-db.js').TokenStore, fetchImpl: typeof fetch,
+ * @param {{ credentials: Pick<ReturnType<typeof createProviderCredentialStore>, 'connectStrava' | 'setGarmin' | 'remove'>,
+ *   fetchImpl: typeof fetch,
  *   stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stderr: NodeJS.WritableStream, out: (line: string) => void }} io
  * @returns {Promise<number>}
  */
-async function providerCommand (provider, args, store, { credentials, tokenStoreFor, fetchImpl, stdin, stderr, out }) {
+async function providerCommand (provider, args, store, { credentials, fetchImpl, stdin, stderr, out }) {
   let remove = false
   /** @type {string | null} */
   let clientId = null
@@ -265,7 +264,9 @@ async function providerCommand (provider, args, store, { credentials, tokenStore
     secretRaw = await ask('Client secret: ')
     pasted = await ask('Paste the code (or the whole redirected URL): ')
   } else {
+    // trailing blank lines (a final extra newline) are not input
     const lines = (await readPiped(stdin)).split(/\r?\n/)
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
     if (lines.length !== 2) throw new UsageError('piped input is two lines: the client secret, then the authorization code (or the whole redirected URL)')
     ;[secretRaw, pasted] = lines
   }
@@ -283,9 +284,14 @@ async function providerCommand (provider, args, store, { credentials, tokenStore
       : `Strava refused the code (${exchanged.status}); nothing stored. A code is single-use and short-lived: run this again with a fresh one\n`)
     return 1
   }
-  // the refresh token first: a credential row without it would be a connected account that cannot pull; an orphan token is harmless
-  await tokenStoreFor(user.id).save(exchanged.refreshToken)
-  await credentials.setStrava(user.id, { clientId: /** @type {string} */ (clientId), clientSecret })
+  // the refresh token and the credential row in ONE transaction: both or neither (an orphan token would outlive a failed connect)
+  try {
+    await credentials.connectStrava(user.id, { clientId: /** @type {string} */ (clientId), clientSecret }, exchanged.refreshToken)
+  } catch {
+    // no message of the driver here: a one-line failure that can never hold a secret
+    stderr.write('could not store the Strava connection; nothing changed: run this again with a fresh code\n')
+    return 1
+  }
   const athlete = [exchanged.athlete?.firstname, exchanged.athlete?.lastname].filter(Boolean).join(' ')
   out(`Strava connected for ${username}${athlete ? ` (Strava athlete ${athlete})` : ''}; granted scopes: ${exchanged.scope ?? '(not reported)'}`)
   out('A running server picks it up at that user\'s next Sync or its next scheduled pull.')
@@ -298,12 +304,12 @@ async function providerCommand (provider, args, store, { credentials, tokenStore
  * @param {string[]} argv the arguments after the script name
  * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, tokenStore?: import('../src/machine-token-db.js').MachineTokenStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
  *   params?: import('../src/password.js').ScryptParams, siteDir?: string | null,
- *   credentialStore?: Pick<ReturnType<typeof createProviderCredentialStore>, 'setStrava' | 'setGarmin' | 'remove'>,
- *   tokenStoreFor?: (userId: number) => import('../src/strava-db.js').TokenStore, fetchImpl?: typeof fetch }} io
+ *   credentialStore?: Pick<ReturnType<typeof createProviderCredentialStore>, 'connectStrava' | 'setGarmin' | 'remove'>,
+ *   fetchImpl?: typeof fetch }} io
  * `siteDir`: the site folder (container mode); `set-password` removes its open-mode marker (src/site-routes.js).
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null, credentialStore, tokenStoreFor, fetchImpl = fetch }) {
+export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null, credentialStore, fetchImpl = fetch }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -326,7 +332,6 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
       if (!credentialStore && !db) throw new Error('run needs a pool or a credential store')
       return await providerCommand(command, rest, store, {
         credentials: credentialStore ?? createProviderCredentialStore(/** @type {import('../src/db.js').Queryable} */ (db)),
-        tokenStoreFor: tokenStoreFor ?? ((userId) => createTokenStore(/** @type {import('../src/db.js').Queryable} */ (db), userId)),
         fetchImpl, stdin, stderr, out
       })
     }

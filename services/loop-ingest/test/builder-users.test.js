@@ -233,6 +233,49 @@ test('the timer asks for the due users on every tick (boot and interval) and req
   await builder.idle()
 })
 
+test('the timer\'s trailing catch: a due user\'s request that throws is logged as build_users_tick_failed and the next tick still runs; a log that throws as well stays contained (no unhandled rejection)', async () => {
+  const { spawnRefresh } = fakeSpawner()
+  /** @type {{ fn: () => void, ms: number }[]} */
+  const intervals = []
+  /** @type {string[]} */
+  const lines = []
+  let breakLog = false
+  let blowUp = true
+  const builder = createBuilder({
+    spawnRefresh,
+    // the request of a due user throws through its own log line (a broken log sink), which is how a request can throw at all
+    log: (l) => { if (breakLog || (blowUp && l.includes('build_started'))) throw new Error('log sink closed'); lines.push(l) },
+    setTimer: () => /** @type {NodeJS.Timeout} */ (/** @type {unknown} */ ({ unref () {} })),
+    clearTimer: () => {},
+    setRepeat: (fn, ms) => { intervals.push({ fn, ms }); return /** @type {NodeJS.Timeout} */ (/** @type {unknown} */ ({ unref () {} })) },
+    clearRepeat: () => {}
+  })
+  /** @type {unknown[]} */
+  const unhandled = []
+  const onUnhandled = (/** @type {unknown} */ e) => { unhandled.push(e) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    let lookups = 0
+    builder.startTimer({ intervalMs: 1000, dueUsers: async () => { lookups++; return [{ userId: 2, seq: 5 }] } })
+    intervals[0].fn()
+    await flush()
+    assert.deepEqual(lines.map((l) => JSON.parse(l)), [{ event: 'build_users_tick_failed', message: 'log sink closed' }])
+    blowUp = false
+    intervals[0].fn()
+    await flush()
+    assert.equal(lookups, 2, 'the failed tick released the next one')
+    breakLog = true
+    blowUp = true
+    intervals[0].fn()
+    await flush()
+    assert.equal(lookups, 3)
+    assert.deepEqual(unhandled, [], 'a log that throws inside the trailing catch is contained')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    builder.stop()
+  }
+})
+
 test('a tick that arrives while the previous lookup is still running is skipped, not stacked', async () => {
   const { runs, spawnRefresh } = fakeSpawner()
   /** @type {{ fn: () => void, ms: number }[]} */

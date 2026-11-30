@@ -332,3 +332,17 @@ test('requestBuild never rejects: a status that cannot be loaded and a log that 
     assert.deepEqual(t.events().map((l) => JSON.parse(l).site), [userRoots(t.base, 2).siteDir])
   } finally { await t.close() }
 })
+
+test('requestBuild: a builder.request that throws is logged as build_request_failed for that user and never rejects', async () => {
+  const t = await setup()
+  try {
+    assert.ok(t.builds.builder)
+    t.builds.builder.request = () => { throw new Error('queue exploded') }
+    await assert.doesNotReject(t.builds.requestBuild(2))
+    const failed = t.logs.map((l) => JSON.parse(l)).filter((l) => l.event === 'build_request_failed')
+    assert.deepEqual(failed, [{ event: 'build_request_failed', user: 2, message: 'queue exploded' }])
+    // and when the log itself throws as well
+    t.logs.push = () => { throw new Error('log sink closed') }
+    await assert.doesNotReject(t.builds.requestBuild(2))
+  } finally { await t.close() }
+})

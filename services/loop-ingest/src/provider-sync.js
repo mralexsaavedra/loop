@@ -49,6 +49,9 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
   const started = new Map()
   /** @type {Map<number, number>} */
   const applied = new Map()
+  /** The settled promise (never rejects) of the run in flight on ANY sync object of a user: one in-flight run per USER across rebuilds.
+   * @type {Map<number, Promise<void>>} */
+  const flights = new Map()
   /** @param {string} event @param {unknown} err */
   const say = (event, err) => { try { log(JSON.stringify({ event, provider, message: /** @type {Error} */ (err).message })) } catch { /* the log itself failed */ } }
 
@@ -62,6 +65,33 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
     }
     const env = userId === ownerId ? fromEnv() : null
     return env ? { version: 'env', ...env } : null
+  }
+
+  /**
+   * The user's sync with its `runOnce` ordered behind the user's previous object's run: a credential change builds a new object (a
+   * new `guardSync`), and two pulls of one user must never overlap (the rotating Strava refresh token). Callers of one object still
+   * share its one run (that object's own guard); the wait ends whatever the earlier run's outcome, and its error stays its caller's.
+   * @param {number} userId @param {S} sync @returns {S}
+   */
+  function serialised (userId, sync) {
+    const inner = /** @type {() => Promise<unknown>} */ (/** @type {any} */ (sync).runOnce)
+    /** @type {Promise<unknown> | null} */
+    let mine = null
+    return {
+      ...sync,
+      runOnce () {
+        if (mine) return mine
+        const before = flights.get(userId)
+        const run = before ? before.then(() => inner.call(sync)) : inner.call(sync)
+        const settled = run.then(() => {}, () => {}).then(() => {
+          if (flights.get(userId) === settled) flights.delete(userId)
+          if (mine === run) mine = null
+        })
+        mine = run
+        flights.set(userId, settled)
+        return run
+      }
+    }
   }
 
   return {
@@ -89,7 +119,7 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
       // check and set in one synchronous step: two concurrent callers never build two sync objects (two guards) for one version
       const kept = entries.get(userId)
       if (kept && kept.version === r.version) return kept.sync
-      const sync = build(userId, r.creds)
+      const sync = serialised(userId, build(userId, r.creds))
       entries.set(userId, { version: r.version, sync })
       return sync
     },
@@ -115,7 +145,16 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
 
     /** The users that have credentials, ascending: the rows' users plus the owner when the env has them. @returns {Promise<number[]>} */
     async users () {
-      const ids = new Set(await store.listUsers(provider))
+      /** @type {number[]} */
+      let listed = []
+      try {
+        listed = await store.listUsers(provider)
+      } catch (err) {
+        // the env-only owner never depended on that table: still pulled; the others wait for the next tick. Without env values nothing is left to walk: it rejects, and the scheduler logs that once
+        if (!fromEnv()) throw err
+        say('provider_credentials_list_failed', err)
+      }
+      const ids = new Set(listed)
       if (fromEnv()) ids.add(ownerId)
       return [...ids].sort((a, b) => a - b)
     }
