@@ -67,3 +67,11 @@ test('run: a 401 exits 1 and says how to connect the clone as the user; a networ
   assert.equal(await run(['GET', '/export/raw'], { base, token: TOKEN, fetchImpl: fakeFetch(200, '').fetchImpl, ...u }), 2);
   assert.match(u.err.join('\n'), /Usage/);
 });
+
+test('run: a connection that breaks while the answer is read is the same clean network failure (exit 1, no stack, no token)', async () => {
+  const o = io();
+  const fetchImpl = async () => ({ status: 200, ok: true, text: async () => { throw new Error(`aborted ${TOKEN}`); } });
+  assert.equal(await run(['GET', '/food/day'], { base, token: TOKEN, fetchImpl, ...o }), 1);
+  assert.match(o.err.join('\n'), /could not reach the server/);
+  assert.ok(!(o.out.join('') + o.err.join('')).includes(TOKEN));
+});

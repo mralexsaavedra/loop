@@ -57,14 +57,15 @@ export async function run(argv, { base, token, fetchImpl = fetch, stdout = (s) =
     return 2;
   }
   let res;
+  let text;
   try {
     res = await fetchImpl(request.url, request.init);
+    text = await res.text();
   } catch {
     // the error text is not echoed: nothing of the request (its headers) may reach the output
     stderr(`could not reach the server at ${new URL(base).host}`);
     return 1;
   }
-  const text = await res.text();
   if (text) stdout(text);
   stderr(`${request.init.method} ${new URL(request.url).pathname} -> ${res.status}`);
   if (res.status === 401) stderr('not signed in: connect this clone as your user with a machine token (on the server: user.js token add <username>; here: npm run connect -- <url>)');
@@ -74,5 +75,5 @@ export async function run(argv, { base, token, fetchImpl = fetch, stdout = (s) =
 if (isMain(import.meta.url)) {
   const base = readBaseUrl(process.env);
   const token = readIngestToken(process.env) || null;
-  run(process.argv.slice(2), { base, token }).then((code) => { process.exitCode = code; });
+  run(process.argv.slice(2), { base, token }).then((code) => { process.exitCode = code; }, () => { process.stderr.write('person-api failed\n'); process.exitCode = 1; });
 }
