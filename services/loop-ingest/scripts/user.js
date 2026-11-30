@@ -23,12 +23,14 @@
  * Setting the first password ends the open single-user mode: from then on the page needs a login (the running
  * server notices within a couple of seconds). Exit 0 = done, 1 = failed, 2 = bad usage.
  */
+import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createAuthStore } from '../src/auth-db.js'
 import { createMachineTokenStore } from '../src/machine-token-db.js'
 import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
 import { createAuthService } from '../src/sessions.js'
+import { OPEN_MARKER } from '../src/site-routes.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
 
 export const USAGE = `Usage: node scripts/user.js <command>
@@ -159,10 +161,11 @@ async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
  * the entry point passes the real pool.
  * @param {string[]} argv the arguments after the script name
  * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, tokenStore?: import('../src/machine-token-db.js').MachineTokenStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
- *   params?: import('../src/password.js').ScryptParams }} io
+ *   params?: import('../src/password.js').ScryptParams, siteDir?: string | null }} io
+ * `siteDir`: the site folder (container mode); `set-password` removes its open-mode marker (src/site-routes.js).
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params }) {
+export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -226,6 +229,15 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
       stderr.write(`no user ${username}: create it first with add ${username}\n`)
       return 1
     }
+    // A password exists now, so the open-mode marker must not: the server removes it within seconds, but one that is down or
+    // cannot reach the database would leave nginx serving the owner's files to anybody (docs/lan-services.md -> How a page is served).
+    if (siteDir) {
+      try {
+        await fs.promises.rm(path.join(siteDir, OPEN_MARKER), { force: true })
+      } catch (err) {
+        stderr.write(`could not remove ${path.join(siteDir, OPEN_MARKER)} (${/** @type {Error} */ (err).message}): remove it by hand, or the page stays open while the server is down\n`)
+      }
+    }
     out(`password set for ${username}; their open sessions were ended`)
     if (wasOpen) out('this is the first password: the page now needs a login (a running server notices within a couple of seconds)')
     return 0
@@ -252,7 +264,9 @@ async function main () {
   const { createPool } = await import('../src/db.js')
   const pool = createPool(database, { log: () => {} })
   try {
-    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr })
+    // the server's own default (src/builder.js DEFAULT_SITE_DIR); outside the container the folder has no marker and nothing happens
+    const siteDir = String(process.env.HC_SITE_DIR ?? '').trim() || '/site'
+    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir })
   } finally {
     await pool.end()
   }

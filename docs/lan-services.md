@@ -502,10 +502,10 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     one, and checks every 2 s). nginx (`@hc_open_fallback`, after a `502` / `503` / `504` from the service) serves the owner's static files
     only while the marker exists (so a single-user install keeps serving its page while the service restarts, as before), else
     answers `503`. A login-required install never has the marker, so a service that is down never opens the owner's page.
-    **Residual risk:** if the service dies in the 2 seconds after the FIRST password is set from another process and before it
-    removes the marker, the marker stays until the service is back; and a password set while the service is not running
-    (for example `docker compose run`) leaves it until the service's next start. Set the first password while the server is
-    up, and check that `.hc-open-mode` is gone (`docker compose exec loop-server ls -a /site`). Only the container mode keeps the marker; in
+    The user script removes the marker itself the moment it sets a password (`set-password`, run inside `loop-server`, where it
+    sees the site folder), so a server that is stopped, or that cannot reach the database, does not leave the page open.
+    **Residual risk:** a password written to the database by any other means while the service is not running leaves the marker
+    until the service's next start; check that `.hc-open-mode` is gone (`docker compose exec loop-server ls -a /site`). Only the container mode keeps the marker; in
     host mode (below) there is none, so the page answers `503` whenever the service is down.
   - **Upgrading:** `loop-web` and `loop-server` must be updated **together** (the compose file does): the new nginx asks a service
     route that an old `loop-server` does not have, so the page would answer `404`. See

@@ -313,3 +313,29 @@ test('token revoke accepts only a safe positive integer: an id above 2^53 is a u
   assert.equal((await tokenRun(['token', 'revoke', '9007199254740991'], store, tokens)).code, 1, 'the largest safe id is accepted (here: no such token, so exit 1)')
   assert.equal((await tokenRun(['token', 'revoke', '1'], store, tokens)).code, 0)
 })
+
+test('set-password removes the open-mode marker of the site folder itself: a server that is down (or cannot reach the database) never leaves the owner\'s page open after a password exists', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const siteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-user-marker-'))
+  try {
+    const marker = path.join(siteDir, '.hc-open-mode')
+    fs.writeFileSync(marker, '')
+    fs.writeFileSync(path.join(siteDir, 'index.html'), 'page')
+    const store = memoryAuthStore()
+    const io = () => ({ store, stdout: sink(), stderr: sink(), params: FAST_SCRYPT, siteDir })
+    // a refused password changes nothing: still open mode, the marker stays
+    assert.equal(await run(['set-password', 'owner'], { ...io(), stdin: Readable.from(['short']) }), 2)
+    assert.equal(fs.existsSync(marker), true)
+    assert.equal(await run(['set-password', 'owner'], { ...io(), stdin: Readable.from([PW]) }), 0)
+    assert.equal(fs.existsSync(marker), false, 'gone with the first password')
+    assert.deepEqual(fs.readdirSync(siteDir), ['index.html'], 'nothing else is touched')
+    // no marker (a second password, host mode) and no site folder at all: still exit 0, nothing created
+    assert.equal(await run(['set-password', 'owner'], { ...io(), stdin: Readable.from([PW]) }), 0)
+    const gone = { ...io(), siteDir: path.join(siteDir, 'missing'), stdin: Readable.from([PW]) }
+    assert.equal(await run(['set-password', 'owner'], gone), 0)
+    assert.equal(gone.stderr.text(), '')
+    assert.equal(fs.existsSync(path.join(siteDir, 'missing')), false)
+  } finally { fs.rmSync(siteDir, { recursive: true, force: true }) }
+})
