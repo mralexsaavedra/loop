@@ -269,7 +269,7 @@ export function createBuilder ({ spawnRefresh, onFailure = async (/** @type {num
           })
         }, (err) => {
           once(() => log(JSON.stringify({ event: 'build_users_failed', message: /** @type {Error} */ (err).message })))
-        })
+        }).catch(() => {}) // a throwing log or request must not become an unhandled rejection: `once` already released the next tick
       }
       const boot = setTimer(tick, bootDelayMs)
       const repeat = setRepeat(tick, intervalMs)

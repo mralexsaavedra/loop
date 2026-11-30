@@ -252,6 +252,16 @@ test('the per-username budget counts FAILED attempts: any number of successful l
   } finally { await t.close() }
 })
 
+test('a login the backend could not check (500) does not use up the username budget: an outage never locks a user out', async () => {
+  let down = true
+  const t = await setup({ addressLimit: 1000, usernameLimit: 2, verify: async (p, stored) => { if (down) throw new Error('db down'); return (await import('../src/password.js')).verifyPassword(p, stored) } })
+  try {
+    for (let i = 0; i < 5; i++) assert.equal((await t.login('andrea', 'andrea has a long password')).status, 500, `outage ${i}`)
+    down = false
+    assert.equal((await t.login('andrea', 'andrea has a long password')).status, 200, 'the budget is intact after the outage')
+  } finally { await t.close() }
+})
+
 test('parallel guesses cannot beat the per-username cap: the budget is taken before the password is checked', async () => {
   const t = await setup({ addressLimit: 1000, usernameLimit: 3 })
   try {

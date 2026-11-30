@@ -463,3 +463,37 @@ test('build_spawn_failed of the real spawner names a user other than the owner a
   assert.deepEqual(events.map((e) => [e.event, e.seq, e.user]), [['build_spawn_failed', 5, undefined], ['build_spawn_failed', 6, undefined], ['build_spawn_failed', 7, 2]])
   assert.equal(creds.size(), 0)
 })
+
+test('a log that throws while the timer reports a failed lookup is never an unhandled rejection, and the next tick still runs', async () => {
+  const { runs, spawnRefresh } = fakeSpawner()
+  /** @type {{ fn: () => void, ms: number }[]} */
+  const intervals = []
+  /** @type {unknown[]} */
+  const unhandled = []
+  const onUnhandled = (/** @type {unknown} */ err) => { unhandled.push(err) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    let fail = true
+    const builder = createBuilder({
+      spawnRefresh,
+      log: (l) => { if (l.includes('build_users_failed')) throw new Error('log sink closed') },
+      setTimer: () => /** @type {NodeJS.Timeout} */ (/** @type {unknown} */ ({ unref () {} })),
+      clearTimer: () => {},
+      setRepeat: (fn, ms) => { intervals.push({ fn, ms }); return /** @type {NodeJS.Timeout} */ (/** @type {unknown} */ ({ unref () {} })) },
+      clearRepeat: () => {}
+    })
+    builder.startTimer({ intervalMs: 3_600_000, dueUsers: async () => { if (fail) throw new Error('db down'); return [{ userId: 2, seq: 3 }] } })
+    intervals[0].fn()
+    await flush()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(unhandled, [])
+    fail = false
+    intervals[0].fn()
+    await flush()
+    assert.deepEqual(runs.map((r) => [r.userId, r.seq]), [[2, 3]], 'the next tick works')
+    runs[0].finish(0)
+    await builder.idle()
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})

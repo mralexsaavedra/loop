@@ -111,7 +111,7 @@ test('with a password set, user 1\'s child reads its own settings, onboarding, f
   } finally { await t.close() }
 })
 
-test('open mode (no password): the owner\'s child reads the same answers, and so does the one of a user added later', async () => {
+test('open mode (no password): the owner\'s child reads the same answers', async () => {
   const t = await setup({ passwords: false })
   try {
     const owner = await t.run(1, 1)

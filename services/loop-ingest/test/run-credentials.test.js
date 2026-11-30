@@ -33,6 +33,7 @@ test('resolve: acts only for its own user, only for a read (GET / HEAD), only wh
   const creds = createRunCredentials({ now: () => t, ttlMs: 60_000 })
   const run = creds.issue(3)
   assert.deepEqual(creds.resolve(run.token, req(`Bearer ${run.token}`)), { userId: 3 })
+  assert.deepEqual(creds.resolve(run.token, req(`Bearer ${run.token}`, 'HEAD')), { userId: 3 }, 'HEAD is a read too')
   for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) assert.equal(creds.resolve(run.token, req(undefined, method)), null, method)
   // another credential, a made-up one and a stored-looking one never resolve
   assert.equal(creds.resolve(`hcr_${'a'.repeat(43)}`, req('x')), null)

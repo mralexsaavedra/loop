@@ -409,7 +409,7 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     log (the server keeps only its SHA-256, in memory, so a restart drops it with its child). The bearer check resolves it in
     memory and binds the request to that user (`machineUserId(req)`, the same seam as the machine tokens); the person routes
     (`/food/*`, `/journal/*`) take it as that user's identity for the syncs that read them, and a revoked or expired one is
-    "not signed in", never open mode's user 1. It is **read-only**: only a `GET` is accepted (an ingest, a document save or a
+    "not signed in", never open mode's user 1. It is **read-only**: only a `GET` (or `HEAD`) is accepted (an ingest, a document save or a
     `POST /sync` with it is `401`), it is revoked the moment the child exits (also after an error or a failed start) and
     has a 6 h backstop lifetime. The owner's child holds one too (it used the env token before): once any password is set
     the env token is not an identity on `/food` and `/journal` (and must not become one for arbitrary clients), while a run

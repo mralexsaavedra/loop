@@ -103,7 +103,15 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
       log(JSON.stringify({ event: 'login_rate_limited', by: 'username', remote }))
       throw httpError(429, 'rate_limited')
     }
-    const session = await auth.login(body.username, body.password, req)
+    /** @type {Awaited<ReturnType<typeof auth.login>>} */
+    let session
+    try {
+      session = await auth.login(body.username, body.password, req)
+    } catch (err) {
+      // the password was never judged (the database, the hash work): not a guess, so an outage cannot lock a user out
+      slot.refund()
+      throw err
+    }
     if (session) slot.refund()
     if (!session) {
       log(JSON.stringify({ event: 'login_failed', remote }))
