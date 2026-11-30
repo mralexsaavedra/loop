@@ -4,6 +4,16 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.10.1] - 2026-11-30
+
+- **The coach can log food again on an install with a sign-in.** Once a password exists, the food log and journal
+  routes took only the page's own session, so a coach clone (the `/food-log` skill) was refused. A person's machine
+  token is now their identity on those routes: on the server, `user.js token add <username> coach`; in the clone,
+  `npm run connect -- <url>` with that token. The clone calls them with `node scripts/person-api.mjs`.
+- **Moving another install in: the guide's permission step now works.** The server container cannot change a file's
+  owner, so the copied data is handed to the server's user from the host
+  ([guide](docs/guides/several-people.md#moving-another-install-in-as-a-person)).
+
 ## [1.10.0] - 2026-11-30
 
 - **Several people on one server.** One LOOP install can now serve a household: each person has their own sign-in,
