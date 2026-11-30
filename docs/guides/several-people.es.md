@@ -103,10 +103,10 @@ que sigue los pasos en orden.
    instalaciones deben tener la **misma versión** (la herramienta se niega si no): actualiza antes la más antigua.
 2. **Para la otra instalación** (`docker compose stop` en su carpeta), para que no se escriba nada mientras la copias y,
    si también traes la conexión con Strava, para que dos instalaciones nunca renueven el mismo token de refresco.
-3. **Crea aquí a la persona** si aún no existe: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add andrea`.
+3. **Crea aquí a la persona** si aún no existe: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add maria`.
    No debe tener datos propios.
 4. **Restaura la copia de la otra instalación en una base de datos temporal** del Postgres de este servidor (`other.dump`
-   es la copia del paso 1, en el `backups/` de esta carpeta):
+   es la copia de la OTRA instalación del paso 1: cópiala antes al `backups/` de esta carpeta):
 
    ```sh
    docker compose exec loop-db sh -c 'createdb -U "$POSTGRES_USER" import_scratch'
@@ -126,24 +126,24 @@ que sigue los pasos en orden.
    escribe nada. Una contraseña con caracteres como `@` o `/` debe ir codificada como URL en la dirección.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install --dry-run'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install --dry-run'
    ```
 
 7. **Hazlo**: el mismo comando sin `--dry-run` (añade `--with-providers` para traer también su app de Strava, su clave de
-   Garmin y el token de refresco de Strava). Termina con `imported … rows in … tables into andrea`.
+   Garmin y el token de refresco de Strava). Termina con `imported … rows in … tables into maria`.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install'
    ```
 
-8. **Pon su contraseña y comprueba**: `set-password andrea` como arriba, entra como esa persona y compara algunas cifras (el
+8. **Pon su contraseña y comprueba**: `set-password maria` como arriba, entra como esa persona y compara algunas cifras (el
    registro de comidas de un día, el número de salidas en bici) con la otra instalación. Su página dice **being prepared**
    hasta su primera construcción.
 9. **Limpia**: borra la base de datos temporal y la carpeta copiada.
 
    ```sh
    docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
-   docker compose exec loop-server rm -rf /data/other-install
+   docker compose exec -u root loop-server rm -rf /data/other-install
    ```
 
 Qué hace la herramienta y qué no hace nunca:

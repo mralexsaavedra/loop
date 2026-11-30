@@ -99,10 +99,10 @@ except by restoring this server's backup, so follow the steps in order.
    otherwise): update the older one first.
 2. **Stop the other install** (`docker compose stop` in its folder), so nothing is written while you copy it and, if you
    move the Strava connection too, two installs never rotate the same refresh token.
-3. **Create the person here** if they do not exist yet: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add andrea`.
+3. **Create the person here** if they do not exist yet: `docker compose exec loop-server node services/loop-ingest/scripts/user.js add maria`.
    They must have no data of their own.
-4. **Restore the other install's dump into a scratch database** of this server's Postgres (`other.dump` is the dump from
-   step 1, in this folder's `backups/`):
+4. **Restore the other install's dump into a scratch database** of this server's Postgres (`other.dump` is the OTHER install's dump
+   from step 1: copy it into this folder's `backups/` first):
 
    ```sh
    docker compose exec loop-db sh -c 'createdb -U "$POSTGRES_USER" import_scratch'
@@ -122,23 +122,23 @@ except by restoring this server's backup, so follow the steps in order.
    writes nothing. A password with characters such as `@` or `/` must be URL-encoded in the address.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install --dry-run'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install --dry-run'
    ```
 
 7. **Do it**: the same command without `--dry-run` (add `--with-providers` to move their Strava app, Garmin key and
-   Strava refresh token too). It ends with `imported … rows in … tables into andrea`.
+   Strava refresh token too). It ends with `imported … rows in … tables into maria`.
 
    ```sh
-   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as andrea --source-data /data/other-install'
+   docker compose exec loop-server sh -c 'SOURCE_DATABASE_URL="postgres://$POSTGRES_USER:$POSTGRES_PASSWORD@$DB_HOST:5432/import_scratch" node services/loop-ingest/scripts/import-install.js --as maria --source-data /data/other-install'
    ```
 
-8. **Set their password and check**: `set-password andrea` as above, sign in as them, and compare a few numbers (the food
+8. **Set their password and check**: `set-password maria` as above, sign in as them, and compare a few numbers (the food
    log of a day, the number of rides) with the other install. Their page says **being prepared** until its first build.
 9. **Clean up**: drop the scratch database and remove the copied folder.
 
    ```sh
    docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
-   docker compose exec loop-server rm -rf /data/other-install
+   docker compose exec -u root loop-server rm -rf /data/other-install
    ```
 
 What the tool does, and what it never does:

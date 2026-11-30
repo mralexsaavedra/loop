@@ -299,6 +299,14 @@ export async function copyTree ({ from, to, skipTop = [], silentTop = [], dryRun
   return result
 }
 
+/** Rejects (with the system's own code: EACCES, EROFS, EPERM) when nothing could be created under `dir`: asked of its nearest existing ancestor.
+ * @param {string} dir */
+async function assertWritable (dir) {
+  let at = dir
+  while (!fs.existsSync(at) && path.dirname(at) !== at) at = path.dirname(at)
+  await fs.promises.access(at, fs.constants.W_OK | fs.constants.X_OK)
+}
+
 /**
  * The folders to copy: the source data root into the user's data root, and its `files/` folder (if it is one) into the user's
  * files folder (lib/user-paths.mjs is the one rule of where those are).
@@ -312,6 +320,9 @@ async function fileSections (sourceData, roots, userId) {
   for (const base of [roots.dataDir, roots.filesDir ?? path.join(roots.dataDir, 'files')]) {
     const real = await fs.promises.realpath(base).catch(() => base)
     if (from === real) throw new Refusal(`--source-data ${sourceData} is this install's own data folder: name the OTHER install's data folder`)
+    // users/ under this install's roots holds the other people of THIS install: never a source
+    const others = path.join(real, 'users')
+    if (from === others || isInside(from, others)) throw new Refusal(`--source-data ${sourceData} is the folder of another user of this install: name the OTHER install's data folder`)
   }
   for (const to of [r.dataDir, filesTo]) {
     if (isInside(to, from)) throw new Refusal(`--source-data ${sourceData} contains the destination ${to}: name the OTHER install's data folder`)
@@ -386,15 +397,23 @@ export async function importInstall ({ source, target, username, withProviders =
         /** @type {CopyResult} */
         let done
         try {
-          if (!dryRun) { stages.push({ stage, to: s.to }); await fs.promises.mkdir(path.dirname(s.to), { recursive: true }) }
-          done = await copyTree({ from: s.from, to: stage, skipTop: s.skipTop, silentTop: s.silentTop, dryRun })
+          // counted first: a section with nothing to place (an empty files/ folder) touches no folder, and a dry run refuses what
+          // the real run could not write
+          done = await copyTree({ from: s.from, to: stage, skipTop: s.skipTop, silentTop: s.silentTop, dryRun: true })
+          if (done.files || done.dirs) {
+            await assertWritable(path.dirname(s.to))
+            if (!dryRun) {
+              stages.push({ stage, to: s.to })
+              await fs.promises.mkdir(path.dirname(s.to), { recursive: true })
+              done = await copyTree({ from: s.from, to: stage, skipTop: s.skipTop, silentTop: s.silentTop })
+            }
+          }
         } catch (err) {
           const code = /** @type {{ code?: string }} */ (err).code
           if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') throw new Refusal(`cannot write to ${path.dirname(s.to)} (${code}): the folder is read-only or not writable for this user, so the ${s.name} of the other install cannot be placed; leave it out of the copied folder (nothing was written)`)
           throw err
         }
         files.push({ name: s.name, to: s.to, files: done.files, bytes: done.bytes, skipped: done.skipped.map((k) => ({ ...k, path: s.prefix + k.path })) })
-        if (!dryRun && !done.files && !done.dirs) { await fs.promises.rm(stage, { recursive: true, force: true }); stages.pop() }
       }
     }
 
