@@ -111,12 +111,13 @@ except by restoring this server's backup, so follow the steps in order.
 
 5. **Copy the other install's data folder** (optional: the person's extract, profile, food log and cache; the page is not
    copied, it is built when they first sign in). `loop-server-other` is the other install's container (a stopped one
-   works); the folder must land in `import-staging` inside this server's data volume (the only place inside it the tool accepts as a source; files copied with `docker cp` belong to root, so they are handed to the server's own user, `node`):
+   works); the folder must land in `import-staging` inside this server's data volume (the only place inside it the tool accepts as a source; files copied with `docker cp` belong to root, so they are handed to the server's own user from the HOST: the container cannot change owners, not even as root). If the other install's data has a `files/` folder, delete it from `./other-data` first (this server's files folder is read-only):
 
    ```sh
    docker cp loop-server-other:/data ./other-data
    docker cp ./other-data loop-server:/data/import-staging
-   docker compose exec -u root loop-server chown -R node:node /data/import-staging
+   sudo chown -R "$(docker compose exec -T loop-server id -u)" \
+     "$(docker inspect loop-server --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}')/import-staging"
    ```
 
 6. **Dry run**: it reads both databases, checks everything and prints the rows per table and what would be copied; it
@@ -139,7 +140,7 @@ except by restoring this server's backup, so follow the steps in order.
 
    ```sh
    docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
-   docker compose exec -u root loop-server rm -rf /data/import-staging
+   docker compose exec loop-server rm -rf /data/import-staging
    ```
 
 What the tool does, and what it never does:
