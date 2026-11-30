@@ -21,6 +21,7 @@ import { openIdentify } from './auth-helper.js'
 
 const ENV = 'x'.repeat(40)
 const T2 = newMachineToken() // user 2's
+const T3 = newMachineToken() // user 3's: connected to neither provider
 const T1 = newMachineToken() // a second token of user 1
 const REVOKED = newMachineToken() // user 2's, revoked
 const UNKNOWN = newMachineToken()
@@ -33,7 +34,7 @@ async function stack ({ failLookup = false } = {}) {
   /** @type {unknown[][]} */
   const events = []
   const counters = { lookups: 0 }
-  const hashes = new Map([[T2, 2], [T1, 1], [REVOKED, 2]].map(([t, u]) => [hashMachineToken(/** @type {string} */ (t)).toString('hex'), /** @type {number} */ (u)]))
+  const hashes = new Map([[T2, 2], [T1, 1], [REVOKED, 2], [T3, 3]].map(([t, u]) => [hashMachineToken(/** @type {string} */ (t)).toString('hex'), /** @type {number} */ (u)]))
   const store = {
     async findActive (/** @type {Buffer} */ h) {
       counters.lookups++
@@ -64,14 +65,15 @@ async function stack ({ failLookup = false } = {}) {
     syncStatus: { health: () => ({}) },
     identify: openIdentify,
     stravaEnabled: true,
-    stravaSync: { runOnce: async () => { events.push(['sync.strava']); return { count: 3 } } },
+    // who has which provider: Strava for users 1 and 2, Garmin for user 1 only; user 3 has neither
+    stravaFor: async (/** @type {number} */ userId) => (userId === 1 || userId === 2 ? { runOnce: async () => { events.push(['sync.strava', userId]); return { count: 3 } } } : null),
     garminEnabled: true,
-    garminSync: { runOnce: async () => { events.push(['sync.garmin']); return { count: 4 } } },
+    garminFor: async (/** @type {number} */ userId) => (userId === 1 ? { runOnce: async () => { events.push(['sync.garmin', userId]); return { count: 4 } } } : null),
     garminAvailable: () => true,
     foodRoutes: { handle: async () => false },
     documentRoutes: createDocumentRoutes({ store: /** @type {any} */ (documentStore), checkBearer, log: () => {} }),
     filesExportRoutes: createFilesExportRoutes({ available: () => true, dataDir, siteDir: dataDir, checkBearer, log: (l) => events.push(['files.log', JSON.parse(l).event]) }),
-    stravaAnnotateRoutes: createStravaAnnotateRoutes({ checkBearer, annotate: async (id) => { events.push(['annotate', id]); return { id } } }),
+    stravaAnnotateRoutes: createStravaAnnotateRoutes({ checkBearer, annotateFor: async (/** @type {number} */ userId) => (userId === 1 || userId === 2 ? async (/** @type {string} */ id) => { events.push(['annotate', userId, id]); return { id } } : null) }),
     syncRoutes: { handleSync: async () => {}, handleStatus: async () => {} },
     handleExport: createExportHandler({ pool, token: ENV, checkBearer, log: () => {} }),
     handleStravaExport: createStravaExportHandler({ pool, token: ENV, checkBearer, log: () => {} }),
@@ -147,7 +149,7 @@ test('the env token behaves as before on every bearer route (user 1)', async (t)
   for (const [method, p, body, status] of expected) assert.equal((await s.call(method, p, ENV, body)).status, status, `${method} ${p}`)
   const acted = actedFor(s.events, 1)
   assert.ok(acted.length >= 6 && acted.every(Boolean), `every store call acted for user 1: ${JSON.stringify(s.events)}`)
-  assert.ok(s.events.some((e) => e[0] === 'sync.strava') && s.events.some((e) => e[0] === 'sync.garmin') && s.events.some((e) => e[0] === 'annotate'))
+  assert.deepEqual(s.events.filter((e) => /^(sync|annotate)/.test(String(e[0]))).map((e) => [e[0], e[1]]), [['sync.strava', 1], ['sync.garmin', 1], ['annotate', 1]], 'the owner\'s own syncs and annotator ran, for user 1')
   // a database token of user 1 is the owner too
   assert.equal((await s.call('POST', '/sync/strava', T1)).status, 200)
 })
@@ -162,17 +164,21 @@ test('another user\'s token acts for that user on the ingest, the four exports a
   assert.ok(acted.length >= 7 && acted.every(Boolean), `every store call acted for user 2: ${JSON.stringify(s.events)}`)
 })
 
-test('the install-wide routes refuse another user\'s token with 403 user_scope_unsupported and touch nothing', async (t) => {
+test('the provider routes act for the TOKEN\'s user: their own sync / annotator, or "not configured" for a user without that provider; nothing else runs', async (t) => {
   const s = await stack()
   t.after(s.close)
-  const refused = ROUTES.filter(([, p]) => /^\/(export\/file|sync\/|strava\/activities)/.test(p))
-  assert.equal(refused.length, 5)
-  for (const [method, p, body] of refused) {
-    const r = await s.call(method, p, T2, body)
-    assert.deepEqual([r.status, r.body], [403, { error: 'user_scope_unsupported' }], `${method} ${p}`)
-    assert.ok(!JSON.stringify(r).includes(T2))
+  // user 2 has Strava (so /sync/strava and annotate run as user 2) but no Garmin
+  assert.deepEqual((await s.call('POST', '/sync/strava', T2)).body, { ok: true, activities: 3 })
+  assert.deepEqual((await s.call('POST', '/strava/activities/77/annotate', T2, '{"name":"x"}')).body, { ok: true, id: '77' })
+  const garmin = await s.call('POST', '/sync/garmin', T2)
+  assert.deepEqual([garmin.status, garmin.body], [409, { error: 'garmin not configured' }])
+  // user 3 has neither: the existing "not configured" answers, while users 1 and 2 are configured
+  for (const [p, body, error] of /** @type {[string, string | undefined, string][]} */ ([['/sync/strava', undefined, 'strava not configured'], ['/sync/garmin', undefined, 'garmin not configured'], ['/strava/activities/77/annotate', '{"name":"x"}', 'strava not configured']])) {
+    const r = await s.call('POST', p, T3, body)
+    assert.deepEqual([r.status, r.body], [409, { error }], p)
   }
-  assert.deepEqual(s.events, [], 'no sync ran, no file was listed, nothing was annotated')
+  assert.deepEqual(s.events, [['sync.strava', 2], ['annotate', 2, '77']], 'only user 2\'s own Strava ran; nothing ran for user 3, and the owner\'s sync never ran for anybody else')
+  assert.ok(!JSON.stringify(s.events).includes(T2))
 })
 
 test('a FAILING token lookup is a generic 500 on EVERY bearer route: no hang, no unhandled rejection, nothing acts for anybody, no detail leaks; the env token still works without the database', async (t) => {

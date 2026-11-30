@@ -2,7 +2,7 @@
  * T3, machine tokens per user, on a real Postgres with the real migrations (sql/024_machine_token.sql): the upgrade of a
  * database that ran 001-023, the token store (a hash, never the token; revocation; throttled last-used; cascade), the
  * real HTTP handler with two users' tokens over real rows (every export and document acts for the token's user only;
- * the install-wide routes refuse another user), and the operator script over real rows. Skips without TEST_DATABASE_URL.
+ * the owner's providers never serve another user), and the operator script over real rows. Skips without TEST_DATABASE_URL.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -197,7 +197,7 @@ test('two users over the real handler and real rows: uploads, every export and e
   } finally { await s.close() }
 }))
 
-test('over real rows: another user\'s token is refused on the install-wide routes and touches nothing; revocation is immediate; last-used is written once', { skip }, () => withDb(async (pool) => {
+test('over real rows: another user\'s token is refused on the single-root file route and never reaches the owner\'s providers; revocation is immediate; last-used is written once', { skip }, () => withDb(async (pool) => {
   await migrate(pool, quiet)
   const tokens = createMachineTokenStore(pool)
   await createAuthStore(pool).addUser('andrea')
@@ -205,11 +205,15 @@ test('over real rows: another user\'s token is refused on the install-wide route
   const { id } = await tokens.add({ userId: 2, tokenHash: hashMachineToken(T2), label: '' })
   const s = await liveStack(pool)
   try {
-    for (const [method, p] of [['GET', '/export/files'], ['GET', '/export/file?path=extract/weight.csv'], ['POST', '/sync/strava'], ['POST', '/sync/garmin']]) {
-      const r = await s.call(method, p, T2)
-      assert.deepEqual([r.status, r.body], [403, { error: 'user_scope_unsupported' }], `${method} ${p}`)
+    // the single-root file route (this stack has no per-user roots) refuses another user; the owner's providers (the single-user
+    // handler shape) are never another user's: they answer "not configured" and run nothing
+    const file = await s.call('GET', '/export/file?path=extract/weight.csv', T2)
+    assert.deepEqual([file.status, file.body], [403, { error: 'user_scope_unsupported' }])
+    for (const [p, error] of [['/sync/strava', 'strava not configured'], ['/sync/garmin', 'garmin not configured']]) {
+      const r = await s.call('POST', p, T2)
+      assert.deepEqual([r.status, r.body], [409, { error }], p)
     }
-    assert.deepEqual(s.events, [], 'no file was listed, no sync ran')
+    assert.deepEqual(s.events, [], 'no sync ran')
     assert.equal((await s.call('GET', '/export/files', ENV)).status, 200)
     assert.equal((await s.call('POST', '/sync/strava', ENV)).status, 200)
     assert.deepEqual(s.events, ['files:export_files', 'sync.strava'])

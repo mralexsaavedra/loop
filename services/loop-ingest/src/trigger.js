@@ -80,7 +80,8 @@ function settleWithin (promise, ms) {
  * The slice of status.js createSyncStatus the trigger uses.
  * @typedef {{ stravaFresh: (ms: number) => boolean, garminFresh?: (ms: number) => boolean, currentSeq: () => number, nextTriggerSeq: () => number,
  *   recordTrigger: (seq: number) => Promise<void>, recordTriggerError: (seq: number) => Promise<void> }} TriggerStatus
- * @typedef {{ runStrava?: (() => unknown) | null, runGarmin?: (() => unknown) | null, writeTrigger: (seq: number) => Promise<void>, status: TriggerStatus,
+ * @typedef {{ runStrava?: (() => unknown) | null, runGarmin?: (() => unknown) | null, hasStrava?: (() => boolean) | null, hasGarmin?: (() => boolean) | null,
+ *   writeTrigger: (seq: number) => Promise<void>, status: TriggerStatus,
  *   now?: () => number, waitMs?: number, minTriggerIntervalMs?: number, minStravaIntervalMs?: number,
  *   log?: (line: string) => void }} TriggerOptions
  * A scheduled deferred write: its seq, timer, the promise handle() answered with and its resolver.
@@ -120,6 +121,10 @@ function settleWithin (promise, ms) {
  * bounded by waitMs, and a Garmin failure is only its own (never the Strava pull's, never the write's). The
  * answer then carries `garmin: started | recent`; without `runGarmin` it is exactly the previous one.
  *
+ * `hasStrava` / `hasGarmin` (optional, provider-sync.js): whether THIS trigger's user has that provider right now, asked at every
+ * run (a user's credentials may be added or removed while the server runs); false = the same answer as without `runStrava` /
+ * `runGarmin` (`strava: disabled`, no `garmin` key). Without them the provider is on whenever its `run*` is set, as before.
+ *
  * Nothing new is persisted: the deferred seq goes through the same
  * nextTriggerSeq(). On shutdown call flush(): it writes a pending deferred seq
  * at once (no Strava pull) and awaits an in-flight run, forcing a direct write
@@ -135,6 +140,8 @@ function settleWithin (promise, ms) {
 export function createSyncTrigger ({
   runStrava,
   runGarmin = null,
+  hasStrava = null,
+  hasGarmin = null,
   writeTrigger,
   status,
   now = Date.now,
@@ -158,11 +165,11 @@ export function createSyncTrigger ({
   function run (seq, { skipStrava = false } = {}) {
     pending = true
 
-    const stravaMode = !runStrava ? 'disabled' : skipStrava || status.stravaFresh(minStravaIntervalMs) ? 'recent' : 'started'
+    const stravaMode = !runStrava || (hasStrava && !hasStrava()) ? 'disabled' : skipStrava || status.stravaFresh(minStravaIntervalMs) ? 'recent' : 'started'
     // async wrapper: starts the pull now, and turns a synchronous throw into a rejection
     // runStrava is set whenever stravaMode is 'started'
     const strava = stravaMode === 'started' ? (async () => /** @type {() => unknown} */ (runStrava)())() : Promise.resolve()
-    const garminMode = !runGarmin ? null : skipStrava || status.garminFresh?.(minStravaIntervalMs) ? 'recent' : 'started'
+    const garminMode = !runGarmin || (hasGarmin && !hasGarmin()) ? null : skipStrava || status.garminFresh?.(minStravaIntervalMs) ? 'recent' : 'started'
     const garmin = garminMode === 'started' ? (async () => /** @type {() => unknown} */ (runGarmin)())() : Promise.resolve()
     const started = stravaMode === 'started' || garminMode === 'started'
     // allSettled: a Garmin failure never cuts the wait for Strava short, nor the other way round

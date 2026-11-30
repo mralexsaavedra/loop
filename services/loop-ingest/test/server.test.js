@@ -347,6 +347,12 @@ test('POST /sync/garmin: 401 without the bearer, 409 when Garmin is off, 503 whi
   assert.equal(runs, 1)
 })
 
+test('garminConfig: without the env key a valid interval still applies (users\' own keys use it) and an invalid one never stops the service', () => {
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: '15' }).syncMinutes, 15)
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: '0' }).syncMinutes, 60)
+  assert.equal(garminConfig({ GARMIN_SYNC_MINUTES: 'abc' }).enabled, false)
+})
+
 test('garminConfig: off without a key (an invalid interval is then ignored); with a key the interval is checked (1-10080, default 60)', () => {
   assert.deepEqual(garminConfig({}), { enabled: false, syncMinutes: 60, keyExpires: null })
   assert.deepEqual(garminConfig({ GARMIN_SYNC_MINUTES: 'abc', GARMIN_API_KEY_EXPIRES: '2031-01-01' }), { enabled: false, syncMinutes: 60, keyExpires: null })

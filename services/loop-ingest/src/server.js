@@ -10,9 +10,10 @@ import { createDueUsers } from './user-sync.js'
 import { createUserBuilds } from './user-builds.js'
 import { createMachineTokenStore } from './machine-token-db.js'
 import { createTokenResolver } from './machine-tokens.js'
-import { createStravaSync, startSyncLoop, isConfigured as stravaConfigured } from './sync.js'
+import { createProviderCredentialStore } from './provider-credentials-db.js'
+import { createProviderSyncs, startStravaLoop, startGarminLoop } from './provider-sync.js'
 import { createExportHandler, createStravaExportHandler, createGarminExportHandler } from './export.js'
-import { createGarminSync, startGarminLoop, DEFAULT_GARMIN_SYNC_MINUTES } from './garmin-sync.js'
+import { DEFAULT_GARMIN_SYNC_MINUTES } from './garmin-sync.js'
 import { isGarminConfigured, garminKeyExpires } from './garmin.js'
 import { createAthleteExportHandler } from './athlete.js'
 import { createSyncStatus } from './status.js'
@@ -30,7 +31,7 @@ import { moveIdentityToDocument } from './profile-db.js'
 import { createDocumentRoutes } from './documents.js'
 import { createFilesExportRoutes } from './files-export.js'
 import { createActivityAnnotator, createStravaAnnotateRoutes } from './strava-annotate.js'
-import { DEFAULT_USER_ID, machineUserId, isInstallOwner, USER_SCOPE_UNSUPPORTED } from './tenancy.js'
+import { DEFAULT_USER_ID, machineUserId } from './tenancy.js'
 import { createAuthStore } from './auth-db.js'
 import { createAuthService } from './sessions.js'
 import { createAuthRoutes } from './auth-routes.js'
@@ -117,18 +118,28 @@ export function envConfig (env) {
   }
 }
 
+/** GARMIN_SYNC_MINUTES when it is valid, else the default (no throw). @param {Env} env */
+function lenientMinutes (env) {
+  try {
+    return numericEnv(env, 'GARMIN_SYNC_MINUTES', { def: DEFAULT_GARMIN_SYNC_MINUTES, min: 1, max: 10_080 })
+  } catch {
+    return DEFAULT_GARMIN_SYNC_MINUTES
+  }
+}
+
 /**
- * The optional Garmin source (garmin-sync.js): `enabled` with a non-blank GARMIN_API_KEY; `syncMinutes` =
- * GARMIN_SYNC_MINUTES (default 60, 1-10080, checked only when enabled, so an install without Garmin never fails on
- * it); `keyExpires` = GARMIN_API_KEY_EXPIRES as YYYY-MM-DD, else null. The key itself is not returned: only
- * createGarminSync reads it. Throws on an invalid interval, like envConfig.
+ * The optional Garmin source (garmin-sync.js): `enabled` with a non-blank GARMIN_API_KEY (the OWNER's key from the env; another
+ * user's lives in the database, provider-sync.js); `syncMinutes` = GARMIN_SYNC_MINUTES (default 60, 1-10080, checked only when
+ * enabled, so an install without the env key never fails on it); `keyExpires` = GARMIN_API_KEY_EXPIRES as YYYY-MM-DD, else null.
+ * The key itself is not returned: only createGarminSync reads it. Throws on an invalid interval, like envConfig.
  * @param {Env} env
  */
 export function garminConfig (env) {
   const enabled = isGarminConfigured(env)
   return {
     enabled,
-    syncMinutes: enabled ? numericEnv(env, 'GARMIN_SYNC_MINUTES', { def: DEFAULT_GARMIN_SYNC_MINUTES, min: 1, max: 10_080 }) : DEFAULT_GARMIN_SYNC_MINUTES,
+    // without the env key the interval is still what the users' own keys are pulled at, but an invalid value never stops the service
+    syncMinutes: enabled ? numericEnv(env, 'GARMIN_SYNC_MINUTES', { def: DEFAULT_GARMIN_SYNC_MINUTES, min: 1, max: 10_080 }) : lenientMinutes(env),
     keyExpires: enabled ? garminKeyExpires(env) : null
   }
 }
@@ -165,14 +176,21 @@ export function buildConfig (env) {
 /** The default for an optional route module: handles nothing. @type {RouteModule} */
 const NO_ROUTES = { handle: async () => false }
 
+/** What POST /sync/strava | /sync/garmin runs: one user's sync. @typedef {{ runOnce: () => Promise<{ count: number }> }} Runnable */
+
 /**
- * createHandler's dependencies (main() wires the real ones, tests fakes).
+ * createHandler's dependencies (main() wires the real ones, tests fakes). The provider syncs are PER USER: `stravaFor(userId)` /
+ * `garminFor(userId)` answer the sync of the user a request acts for (their own credentials), or null when that user has none
+ * (409 "not configured"). `stravaSync` / `garminSync` (the single-user shape) are the OWNER's sync only: another user's
+ * request never reaches them. `stravaEnabled` / `garminEnabled` (a boolean or a function asked per request) are what /healthz
+ * says about the install's owner.
  * @typedef {{
  *   token?: string | null, checkBearer?: (req: Req) => boolean | Promise<boolean>, maxBodyBytes: number, pool: Queryable,
  *   ping: (pool: Queryable) => Promise<unknown>,
  *   insertRawPayload: (pool: Queryable, userId: number, record: import('./raw-payload-db.js').RawPayloadRecord) => Promise<{ id: string | number, received_at: unknown }>,
- *   syncStatus: { health: () => object }, stravaEnabled: boolean, stravaSync: { runOnce: () => Promise<{ count: number }> } | null,
- *   garminEnabled?: boolean, garminSync?: { runOnce: () => Promise<{ count: number }> } | null, garminAvailable?: () => boolean,
+ *   syncStatus: { health: () => object }, stravaEnabled: boolean | (() => boolean),
+ *   stravaSync?: Runnable | null, stravaFor?: (userId: number) => Promise<Runnable | null>,
+ *   garminEnabled?: boolean | (() => boolean), garminSync?: Runnable | null, garminFor?: (userId: number) => Promise<Runnable | null>, garminAvailable?: () => boolean,
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
  *   foodRoutes: RouteModule, journalRoutes?: RouteModule, documentRoutes?: RouteModule, filesExportRoutes?: RouteModule,
  *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule, siteRoutes?: RouteModule,
@@ -194,7 +212,8 @@ export function createHandler ({
   insertRawPayload,
   syncStatus,
   stravaEnabled,
-  stravaSync,
+  stravaSync = null,
+  stravaFor = async (userId) => (userId === DEFAULT_USER_ID ? stravaSync : null),
   foodRoutes,
   journalRoutes = NO_ROUTES,
   documentRoutes = NO_ROUTES,
@@ -216,6 +235,7 @@ export function createHandler ({
   // the optional Garmin source (garmin-sync.js); absent = not configured
   garminEnabled = false,
   garminSync = null,
+  garminFor = async (userId) => (userId === DEFAULT_USER_ID ? garminSync : null),
   garminAvailable = () => false,
   handleGarminExport = createGarminExportHandler({ pool, token: token ?? '', configured: false, available: () => false, checkBearer })
 }) {
@@ -281,7 +301,8 @@ export function createHandler ({
         // Still 200 when degraded: the container is alive and ingesting; the flag
         // says the Strava pull has not succeeded for 6 h (see status.js). `garmin` is there only when
         // Garmin is configured, so an install without it answers exactly as before.
-        send(res, 200, { ok: true, strava: stravaEnabled ? 'enabled' : 'disabled', ...(garminEnabled ? { garmin: 'enabled' } : {}), ...syncStatus.health() })
+        const on = (/** @type {boolean | (() => boolean)} */ flag) => (typeof flag === 'function' ? flag() : flag)
+        send(res, 200, { ok: true, strava: on(stravaEnabled) ? 'enabled' : 'disabled', ...(on(garminEnabled) ? { garmin: 'enabled' } : {}), ...syncStatus.health() })
         return
       }
 
@@ -349,15 +370,13 @@ export function createHandler ({
           send(res, 401, { error: 'unauthorized' })
           return
         }
-        if (!isInstallOwner(req)) {
-          send(res, 403, { error: USER_SCOPE_UNSUPPORTED })
-          return
-        }
-        if (!stravaSync) {
+        // the token's user: their own Strava (their own credentials), or the existing "not configured" answer
+        const sync = await stravaFor(machineUserId(req))
+        if (!sync) {
           send(res, 409, { error: 'strava not configured' })
           return
         }
-        const { count } = await stravaSync.runOnce()
+        const { count } = await sync.runOnce()
         send(res, 200, { ok: true, activities: count })
         return
       }
@@ -367,11 +386,8 @@ export function createHandler ({
           send(res, 401, { error: 'unauthorized' })
           return
         }
-        if (!isInstallOwner(req)) {
-          send(res, 403, { error: USER_SCOPE_UNSUPPORTED })
-          return
-        }
-        if (!garminSync) {
+        const sync = await garminFor(machineUserId(req))
+        if (!sync) {
           send(res, 409, { error: 'garmin not configured' })
           return
         }
@@ -379,7 +395,7 @@ export function createHandler ({
           send(res, 503, { error: 'garmin_unavailable' })
           return
         }
-        const { count } = await garminSync.runOnce()
+        const { count } = await sync.runOnce()
         send(res, 200, { ok: true, activities: count })
         return
       }
@@ -496,36 +512,49 @@ async function main () {
   const handleStravaExport = createStravaExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleAthleteExport = createAthleteExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
 
-  // Strava is optional: without credentials the service still ingests Apple Health.
-  const STRAVA_ENABLED = stravaConfigured(process.env)
+  // The providers are PER USER (provider-sync.js, docs/lan-services.md -> Strava and Garmin per user): a user's own row in
+  // provider_credential wins; the env values (STRAVA_CLIENT_ID / _CLIENT_SECRET / _REFRESH_TOKEN, GARMIN_API_KEY) are the OWNER's
+  // only, so an install with env values alone behaves as before and nobody else ever uses them. Both are optional: without them the
+  // service still ingests Apple Health. The sync objects are built lazily from the credentials as they are right now.
   // POST /sync writes TRIGGER_DIR/refresh (see below); its sequence number seeds
   // the status so the sequence never goes backwards even if the DB row is lost.
   // In container mode there is no trigger file: the last publish's processedSeq (HC_SITE_DIR/status.json) seeds it.
   const TRIGGER_DIR = process.env.TRIGGER_DIR ?? '/trigger'
   const container = build.mode === 'container'
   const fileSeq = () => (container ? readPublishedSeq(build.siteDir) : readTriggerSeq(TRIGGER_DIR))
-  // Single-user composition: the background work (the sync loops, the freshness bookkeeping, the start-up repair)
-  // acts for DEFAULT_USER_ID (tenancy.js); the routes a person uses ask identify(req), the bearer-token routes machineUserId(req).
+  // Garmin has its own optional tables (015): until 015_garmin.sql ran (or if it failed) the loop stays off and its routes answer 503.
+  let garminReady = false
+  const providers = createProviderSyncs({
+    pool,
+    store: createProviderCredentialStore(pool),
+    env: process.env,
+    ownerId: DEFAULT_USER_ID,
+    // read when a user's sync is built, after the composition below (builds is declared further down)
+    statusFor: (userId) => builds.statusFor(userId),
+    garminAvailable: () => garminReady
+  })
+  // Single-user composition: the background work (the freshness bookkeeping, the start-up repair) acts for DEFAULT_USER_ID
+  // (tenancy.js); the sync schedulers walk every user that has credentials; the routes a person uses ask identify(req), the
+  // bearer-token routes machineUserId(req).
   const syncStatus = createSyncStatus({
     pool,
     userId: DEFAULT_USER_ID,
-    stravaConfigured: STRAVA_ENABLED,
+    stravaConfigured: providers.strava.known(DEFAULT_USER_ID),
     garminConfigured: garmin.enabled,
     garminKeyExpires: garmin.keyExpires,
+    providers: () => providers.providersOf(DEFAULT_USER_ID),
     readTriggerSeq: fileSeq
   })
-  const stravaSync = STRAVA_ENABLED ? createStravaSync(pool, process.env, { userId: DEFAULT_USER_ID, status: syncStatus }) : null
-  /** @type {ReturnType<typeof startSyncLoop> | null} */
+  /** @type {ReturnType<typeof startStravaLoop> | null} */
   let stravaLoop = null
-
-  // Garmin is optional too (GARMIN_API_KEY; docs/lan-services.md -> Garmin): its own loop, guard and status fields,
-  // so a refused key or Garmin being down never touches Strava, the build or another route. Its tables are an
-  // optional migration group: until 015_garmin.sql ran (or if it failed) the loop stays off and its routes answer 503.
-  let garminReady = false
-  const garminSync = garmin.enabled ? createGarminSync(pool, process.env, { userId: DEFAULT_USER_ID, status: syncStatus }) : null
   /** @type {ReturnType<typeof startGarminLoop> | null} */
   let garminLoop = null
-  const handleGarminExport = createGarminExportHandler({ pool, token: INGEST_TOKEN, configured: garmin.enabled, available: () => garminReady, checkBearer })
+  // The Garmin export is per token user (export.js lists that user's rows: none for a user without Garmin = 200 []). While the
+  // optional garmin tables are missing it answers as before: 503 when the owner has Garmin, else 200 [] (an install without it).
+  const garminExport = createGarminExportHandler({ pool, token: INGEST_TOKEN, configured: true, available: () => garminReady, checkBearer })
+  const garminExportOff = createGarminExportHandler({ pool, token: INGEST_TOKEN, configured: false, available: () => false, checkBearer })
+  /** @type {(req: Req, res: Res, url: URL) => Promise<void>} */
+  const handleGarminExport = (req, res, url) => (garminReady || providers.garmin.known(DEFAULT_USER_ID) ? garminExport : garminExportOff)(req, res, url)
 
   // LOOP's own login (sessions.js, auth-routes.js, docs/lan-services.md -> Security). While no user has a password the
   // install stays in open single-user mode (every person route acts as user 1, as before login existed); as soon as
@@ -559,8 +588,7 @@ async function main () {
   // child is the one it always was, another user's gets their own roots and a run credential. The default user's
   // is the live syncStatus above (the Strava / Garmin loops run for it).
   const syncTrigger = createSyncTrigger({
-    runStrava: stravaSync ? () => stravaSync.runOnce() : null,
-    runGarmin: garminSync ? () => (garminReady ? garminSync.runOnce() : undefined) : null,
+    ...providers.triggerOptions(DEFAULT_USER_ID),
     writeTrigger: container ? (seq) => builds.builder?.writeTrigger(seq) ?? Promise.resolve() : createTriggerWriter({ dir: TRIGGER_DIR }),
     status: syncStatus
   })
@@ -572,7 +600,10 @@ async function main () {
     roots,
     runCredentials,
     spawnEnv: process.env,
-    port: PORT
+    port: PORT,
+    providersFor: (userId) => () => providers.providersOf(userId),
+    triggerProvidersFor: (userId) => providers.triggerOptions(userId),
+    refreshProviders: (userId) => providers.refresh(userId)
   })
   const { builder, statusFor, triggerFor } = builds
   const syncRoutes = createSyncRoutes({ status: syncStatus, statusFor, trigger: syncTrigger, triggerFor })
@@ -649,15 +680,19 @@ async function main () {
     ping,
     insertRawPayload,
     syncStatus,
-    stravaEnabled: STRAVA_ENABLED,
-    stravaSync,
+    stravaEnabled: () => providers.strava.known(DEFAULT_USER_ID),
+    stravaFor: (userId) => providers.strava.get(userId),
     foodRoutes,
     journalRoutes,
     documentRoutes,
     filesExportRoutes,
+    // the token's user's own annotator: their Strava credentials (the sync's token provider) and their activity rows
     stravaAnnotateRoutes: createStravaAnnotateRoutes({
       checkBearer,
-      annotate: stravaSync ? createActivityAnnotator({ getAccessToken: stravaSync.getAccessToken, pool, userId: DEFAULT_USER_ID }) : null
+      annotateFor: async (userId) => {
+        const sync = await providers.strava.get(userId)
+        return sync ? createActivityAnnotator({ getAccessToken: sync.getAccessToken, pool, userId }) : null
+      }
     }),
     syncRoutes,
     identify,
@@ -666,8 +701,8 @@ async function main () {
     handleExport,
     handleStravaExport,
     handleAthleteExport,
-    garminEnabled: garmin.enabled,
-    garminSync,
+    garminEnabled: () => providers.garmin.known(DEFAULT_USER_ID),
+    garminFor: (userId) => providers.garmin.get(userId),
     garminAvailable: () => garminReady,
     handleGarminExport
   }))
@@ -716,16 +751,11 @@ async function main () {
         lastWrittenAt: syncStatus.lastTriggerAtMs()
       })
     }
-    if (stravaSync) {
-      stravaLoop = startSyncLoop(stravaSync, {
-        intervalMinutes: stravaSyncMinutes
-      })
-    }
-    if (garminSync && garminReady) {
-      garminLoop = startGarminLoop(garminSync, { intervalMinutes: garmin.syncMinutes })
-    }
+    // ONE scheduler per provider, over every user that has credentials (never two pulls of one provider at once)
+    stravaLoop = startStravaLoop(providers, { intervalMinutes: stravaSyncMinutes })
+    if (garminReady) garminLoop = startGarminLoop(providers, { intervalMinutes: garmin.syncMinutes })
     server.listen(PORT, () => {
-      console.log(JSON.stringify({ event: 'listening', port: PORT, strava: STRAVA_ENABLED, garmin: garmin.enabled, build: build.mode }))
+      console.log(JSON.stringify({ event: 'listening', port: PORT, strava: providers.strava.known(DEFAULT_USER_ID), garmin: providers.garmin.known(DEFAULT_USER_ID), build: build.mode }))
       // after listen: the build's syncs call back into this service
       // the owner (as before) and every other user in use (build-users-db.js); in open single-user mode only the owner
       builder?.startTimer({

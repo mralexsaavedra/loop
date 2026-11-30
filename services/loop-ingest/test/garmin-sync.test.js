@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createGarminSync, startGarminLoop, OVERLAP_DAYS, WORKOUTS_PER_RUN } from '../src/garmin-sync.js'
+import { createGarminSync, OVERLAP_DAYS, WORKOUTS_PER_RUN } from '../src/garmin-sync.js'
 import { TOKEN_PATH, ACTIVITIES_PATH } from '../src/garmin.js'
 
 const KEY = 'gk-secret-key-0123456789abcdef'
@@ -122,20 +122,6 @@ test('backfill: a refused token or a rate limit stops the batch without recordin
     assert.deepEqual(db.events.filter((e) => e.startsWith('workout')), [], String(status))
     assert.equal(result?.stop, status === 429 ? 'rate_limited' : 'failed')
   }
-})
-
-test('the loop logs counts, never throws, and keeps running after a failure', async () => {
-  /** @type {string[]} */
-  const lines = []
-  let calls = 0
-  const loop = startGarminLoop({ runOnce: async () => { calls++; if (calls === 1) throw Object.assign(new Error('garmin token refused: 401'), { garminAuth: true }); return { count: 4 } } }, { intervalMinutes: 60, log: (l) => lines.push(l) })
-  await new Promise((resolve) => setImmediate(resolve))
-  await loop.tick()
-  loop.stop()
-  assert.deepEqual(lines.map((l) => JSON.parse(l)), [
-    { event: 'garmin_sync_failed', code: 'garmin_auth' },
-    { event: 'garmin_sync', activities: 4 }
-  ])
 })
 
 test('a sync built without a valid user id is refused (no default user)', () => {

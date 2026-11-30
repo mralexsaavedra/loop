@@ -21,13 +21,20 @@ import { createTriggerFor } from './user-sync.js'
  *   defaultTrigger: ReturnType<typeof import('./trigger.js').createSyncTrigger>, roots: UserRootsConfig | null,
  *   runCredentials: ReturnType<typeof import('./run-credentials.js').createRunCredentials>,
  *   spawnEnv?: NodeJS.ProcessEnv, port?: number, script?: string, log?: (line: string) => void,
- *   builderOptions?: Partial<Parameters<typeof createBuilder>[0]> }} options
+ *   builderOptions?: Partial<Parameters<typeof createBuilder>[0]>,
+ *   providersFor?: Parameters<typeof createStatusFor>[0]['providersFor'],
+ *   triggerProvidersFor?: Parameters<typeof createTriggerFor>[0]['providersFor'],
+ *   refreshProviders?: Parameters<typeof createTriggerFor>[0]['refreshProviders'] }} options
+ * The three provider options (provider-sync.js) make each user's status and Sync theirs: `providersFor` = which providers they have
+ * (their status), `triggerProvidersFor` = the pulls their POST /sync starts, `refreshProviders` = look at their credentials again
+ * before their click is answered. Without them another user has no provider.
  */
-export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultTrigger, roots, runCredentials, spawnEnv = process.env, port = 8088, script, log = console.log, builderOptions = {} }) {
+export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultTrigger, roots, runCredentials, spawnEnv = process.env, port = 8088, script, log = console.log, builderOptions = {}, providersFor = null, triggerProvidersFor = null, refreshProviders = null }) {
   const statusFor = createStatusFor({
     pool,
     defaultUserId,
     defaultStatus,
+    providersFor,
     readTriggerSeqFor: roots ? (userId) => () => readPublishedSeq(roots.userRoots(roots.base, userId).siteDir) : null,
     log
   })
@@ -56,6 +63,8 @@ export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultT
     statusFor,
     writeTriggerFor: (userId) => (builder ? builder.writeTriggerFor(userId) : async () => {}),
     perUser: roots !== null,
+    providersFor: triggerProvidersFor,
+    refreshProviders,
     log
   })
 

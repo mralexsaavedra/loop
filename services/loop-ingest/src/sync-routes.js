@@ -33,7 +33,7 @@ const send = (/** @type {Res} */ res, /** @type {number} */ status, /** @type {u
  * passes one that builds a reader per user), so a session never reads another user's status; without it every
  * session would get `status` (a test stand-in for a single user).
  * @param {{ trigger: SyncTrigger, status: SyncStatusReader, statusFor?: (userId: number) => SyncStatusReader,
- *   triggerFor?: ((userId: number) => SyncTrigger) & { ready?: (userId: number) => Promise<void> | undefined } }} deps */
+ *   triggerFor?: ((userId: number) => SyncTrigger) & { ready?: (userId: number) => Promise<unknown> | undefined } }} deps */
 export function createSyncRoutes ({ trigger, status, statusFor, triggerFor }) {
   return {
     /** Answers at once (after loading that user's sequence, when it is not the default user's); returns the background

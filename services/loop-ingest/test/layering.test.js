@@ -33,3 +33,19 @@ test('the login never logs or answers a secret: no password, token, hash or cook
     for (const line of source(f).split('\n').filter((l) => /\blog\(/.test(l))) assert.ok(!/password|token|passwordHash|cookie/i.test(line.replace(/'login_[a-z_]+'|event: '[a-z_]+'/g, '')), `${f}: ${line.trim()}`)
   }
 })
+
+test('the providers per user: credentials are resolved in provider-sync.js only (the env is the owner\'s there), the store holds SQL and no fetch, and no module names the default user or logs a secret field', () => {
+  // the composition layer (server.js) is the only one that names the default user; the credential modules never do
+  for (const f of ['provider-sync.js', 'provider-credentials-db.js', 'sync.js', 'garmin-sync.js', 'strava-annotate.js', 'status.js', 'trigger.js', 'user-sync.js']) assert.ok(!/DEFAULT_USER_ID/.test(source(f)), `${f} never names the default user`)
+  // the env credentials are read only where the owner's resolution happens (provider-sync.js) or as the single-user default inside the sync factories
+  for (const f of readdirSync(SRC).filter((x) => x.endsWith('.js') && !['provider-sync.js', 'sync.js', 'garmin-sync.js', 'garmin.js', 'server.js'].includes(x))) {
+    assert.ok(!/STRAVA_CLIENT_SECRET|STRAVA_REFRESH_TOKEN|GARMIN_API_KEY\b/.test(source(f).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')), `${f} does not read a provider credential from the env`)
+  }
+  assert.deepEqual(['provider-credentials-db.js'].filter((f) => /\bfetch(?:Impl)?\s*\(/.test(source(f))), [])
+  assert.deepEqual(['provider-sync.js'].filter((f) => SQL_CALL.test(source(f))), [])
+  for (const f of ['provider-sync.js', 'provider-credentials-db.js']) {
+    for (const line of source(f).split('\n').filter((l) => /\b(?:log|say)\(/.test(l) && !/^\s*(\*|\/\/)/.test(l))) {
+      assert.ok(!/clientSecret|client_secret|apiKey|api_key|refreshToken|refresh_token|creds\b/.test(line), `${f}: ${line.trim()}`)
+    }
+  }
+})

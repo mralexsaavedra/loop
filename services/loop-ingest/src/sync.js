@@ -3,7 +3,6 @@ import { createAthleteRefresher } from './athlete.js'
 import { createHrBackfill } from './hr-zones.js'
 import { assertUserId } from './tenancy.js'
 
-const DEFAULT_INTERVAL_MINUTES = 30
 // How far back to re-read on every run, so an activity edited after upload
 // (a renamed session, a description added by the coach) is picked up again.
 const OVERLAP_DAYS = 7
@@ -22,7 +21,7 @@ export function isConfigured (env) {
 }
 
 /**
- * Wraps a sync run so every caller (the interval loop, POST /sync, POST
+ * Wraps a sync run so every caller (the scheduler, POST /sync, POST
  * /sync/strava) shares ONE in-flight run instead of overlapping, and records
  * each outcome in the freshness status (status.js) — as a COARSE code only
  * (classifyStravaError); the message is rethrown for the caller's log.
@@ -84,16 +83,21 @@ export function guardSync (run, { status = null, afterOk = null, log = console.l
 
 /**
  * `userId`: whose activities, token and snapshot it syncs (the composition layer passes it; there is no default).
+ * `credentials` (provider-sync.js resolves them per user): the Strava app this user syncs with, plus the bootstrap
+ * refresh token (`refreshToken`, the env's, user 1's only; absent = the stored token or none). Without it the
+ * credentials are the env's (the single-user install, as before).
  * @param {Pool} pool @param {Env} env
- * @param {{ userId: number, status?: SyncStatus | null, fetchImpl?: FetchImpl, log?: Log }} options
+ * @param {{ userId: number, status?: SyncStatus | null, fetchImpl?: FetchImpl, log?: Log,
+ *   credentials?: { clientId: string | undefined, clientSecret: string | undefined, refreshToken?: string | undefined } }} options
  */
-export function createStravaSync (pool, env, { userId, status = null, fetchImpl = fetch, log = console.log }) {
+export function createStravaSync (pool, env, { userId, status = null, fetchImpl = fetch, log = console.log, credentials }) {
   assertUserId(userId)
+  const app = credentials ?? { clientId: env.STRAVA_CLIENT_ID, clientSecret: env.STRAVA_CLIENT_SECRET, refreshToken: env.STRAVA_REFRESH_TOKEN }
   const getAccessToken = createTokenProvider({
-    clientId: env.STRAVA_CLIENT_ID,
-    clientSecret: env.STRAVA_CLIENT_SECRET,
+    clientId: app.clientId,
+    clientSecret: app.clientSecret,
     // bootstrap only: a rotated token persisted in strava_token wins (strava.js)
-    refreshToken: env.STRAVA_REFRESH_TOKEN,
+    refreshToken: app.refreshToken,
     store: createTokenStore(pool, userId),
     onSaveResult: status ? (ok) => status.recordTokenSave(ok) : null,
     fetchImpl
@@ -140,29 +144,4 @@ export function createStravaSync (pool, env, { userId, status = null, fetchImpl 
     // the latest background HR backfill batch; resolves, never rejects
     hrIdle: () => hrRun
   }
-}
-
-/** @param {Pick<StravaSync, 'runOnce'>} sync @param {{ intervalMinutes?: number, log?: Log }} [options] */
-export function startSyncLoop (sync, { intervalMinutes = DEFAULT_INTERVAL_MINUTES, log = console.log } = {}) {
-  let running = false
-
-  async function tick () {
-    if (running) return
-    running = true
-    try {
-      const { count } = await sync.runOnce()
-      log(JSON.stringify({ event: 'strava_sync', activities: count }))
-    } catch (err) {
-      // A failed sync must never take the ingest endpoint down with it.
-      const e = /** @type {StravaError} */ (err)
-      log(JSON.stringify({ event: 'strava_sync_failed', message: e.message, rateLimited: Boolean(e.rateLimited) }))
-    } finally {
-      running = false
-    }
-  }
-
-  tick()
-  const timer = setInterval(tick, intervalMinutes * 60_000)
-  timer.unref?.()
-  return { stop: () => clearInterval(timer), tick }
 }

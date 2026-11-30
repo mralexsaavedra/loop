@@ -5,8 +5,9 @@
  * row, seeded from their own site dir's status.json: status.js createStatusFor) and their own build (builder.js
  * writeTriggerFor), so one user's clicks never coalesce onto, delay or renumber another's.
  *
- * The default user's trigger is the existing one (it also pulls Strava / Garmin); another user's pulls no provider (the
- * providers are per install until their own task): `runStrava` is null for them.
+ * The default user's trigger is the existing one (server.js builds it from the same provider-sync.js lookups); another user's is
+ * built from `providersFor(userId)`: it pulls THAT user's Strava / Garmin with their own credentials (provider-sync.js), or
+ * nothing when they have none. Without `providersFor` another user's pulls no provider.
  */
 import { assertUserId } from './tenancy.js'
 import { createSyncTrigger } from './trigger.js'
@@ -20,11 +21,12 @@ import { createSyncTrigger } from './trigger.js'
 /**
  * @param {{ defaultUserId: number, defaultTrigger: SyncTrigger, statusFor: (userId: number) => SyncStatus,
  *   writeTriggerFor: (userId: number) => (seq: number) => Promise<void>, perUser: boolean, log?: (line: string) => void,
- *   now?: () => number }} options
+ *   now?: () => number, providersFor?: ((userId: number) => Pick<import('./trigger.js').TriggerOptions, 'runStrava' | 'runGarmin' | 'hasStrava' | 'hasGarmin'>) | null,
+ *   refreshProviders?: ((userId: number) => Promise<unknown>) | null }} options
  * `perUser` false (the host trigger file: there is one rebuild for the whole install): another user's Sync answers 409
  * `per_user_build_unsupported` and never triggers the owner's rebuild.
  */
-export function createTriggerFor ({ defaultUserId, defaultTrigger, statusFor, writeTriggerFor, perUser, log = console.log, now }) {
+export function createTriggerFor ({ defaultUserId, defaultTrigger, statusFor, writeTriggerFor, perUser, log = console.log, now, providersFor = null, refreshProviders = null }) {
   /** @type {Map<number, SyncTrigger>} */
   const triggers = new Map()
   /** @type {SyncTrigger} */
@@ -40,19 +42,26 @@ export function createTriggerFor ({ defaultUserId, defaultTrigger, statusFor, wr
     if (!perUser) return unsupported
     let trigger = triggers.get(userId)
     if (!trigger) {
-      trigger = createSyncTrigger({ runStrava: null, writeTrigger: writeTriggerFor(userId), status: statusFor(userId), log, ...(now ? { now } : {}) })
+      trigger = createSyncTrigger({ runStrava: null, ...(providersFor ? providersFor(userId) : {}), writeTrigger: writeTriggerFor(userId), status: statusFor(userId), log, ...(now ? { now } : {}) })
       triggers.set(userId, trigger)
     }
     return trigger
   }
   return Object.assign(triggerFor, {
     /** Before a user's click is numbered: their status is loaded (their stored seq and their site dir's published seq), so
-     * the next number never goes backwards. The default user's was loaded at start-up: nothing to do. Never rejects.
-     * @param {number} userId @returns {Promise<void> | undefined} */
+     * the next number never goes backwards, and their provider credentials are looked at again (they may have been connected
+     * since the last click). The default user's status was loaded at start-up: their credentials are looked at again in the
+     * background and their answer is not delayed. Never rejects.
+     * @param {number} userId @returns {Promise<unknown> | undefined} */
     ready (userId) {
       assertUserId(userId)
-      if (userId === defaultUserId || !perUser) return undefined
-      return statusFor(userId).load()
+      const refresh = () => Promise.resolve(refreshProviders ? refreshProviders(userId) : undefined).catch(() => {})
+      if (userId === defaultUserId) {
+        void refresh()
+        return undefined
+      }
+      if (!perUser) return undefined
+      return Promise.all([statusFor(userId).load(), refresh()])
     },
 
     /** Flushes the default trigger and every user trigger created so far; never rejects. */
