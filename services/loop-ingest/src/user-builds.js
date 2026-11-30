@@ -59,5 +59,18 @@ export function createUserBuilds ({ pool, defaultUserId, defaultStatus, defaultT
     log
   })
 
-  return { statusFor, triggerFor, builder, userEnv }
+  /**
+   * Asks for one user's page build outside a sync (site-routes.js: a signed-in user whose page does not exist yet). The user's
+   * status is loaded FIRST: a status nobody has read yet says sequence 0, and a page published as "processed 0" would look
+   * behind its own data until the next build. A status that cannot be loaded is logged and the build still runs.
+   * A no-op where there is no per-user build.
+   * @param {number} userId @returns {Promise<void>} */
+  const requestBuild = async (userId) => {
+    if (!builder) return
+    const status = statusFor(userId)
+    try { await status.load() } catch (err) { log(JSON.stringify({ event: 'build_status_load_failed', user: userId, message: /** @type {Error} */ (err).message })) }
+    builder.request(status.currentSeq(), userId)
+  }
+
+  return { statusFor, triggerFor, builder, userEnv, requestBuild }
 }

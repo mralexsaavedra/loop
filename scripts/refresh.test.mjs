@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   refresh, imageVersion, readPublished, pageIsSane, tryLock, acquireLock, runNode, main, ERROR_CODES, secondsEnv, realSteps, DEFAULTS, defaultLockFile,
+  publishSignin,
 } from './refresh.mjs';
 import { userRoots, userBuildDir } from '../lib/user-paths.mjs';
 
@@ -437,4 +438,24 @@ test('a failed pass (build error) leaves the sign-in page and the page as they w
     assert.equal(r.ok, false);
     assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN);
   } finally { env.cleanup(); }
+});
+
+test('publishSignin: a copy that cannot be put in place leaves no temp file in the site folder and keeps what was there', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-signin-'));
+  try {
+    const buildDir = path.join(dir, 'build');
+    const siteDir = path.join(dir, 'site');
+    fs.mkdirSync(path.join(buildDir, 'signin'), { recursive: true });
+    fs.writeFileSync(path.join(buildDir, 'signin', 'index.html'), '<html>sign in</html>');
+    // the destination is a folder: the rename onto it fails after the copy succeeded
+    fs.mkdirSync(path.join(siteDir, 'signin.html', 'kept'), { recursive: true });
+    /** @type {string[]} */
+    const lines = [];
+    assert.equal(publishSignin(buildDir, siteDir, (m) => lines.push(m)), false);
+    assert.deepEqual(fs.readdirSync(siteDir), ['signin.html']);
+    assert.equal(fs.existsSync(path.join(siteDir, 'signin.html', 'kept')), true);
+    assert.match(lines.join('\n'), /keeping the previous one/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

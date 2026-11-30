@@ -117,12 +117,14 @@ export function publishSignin(buildDir, siteDir, log) {
     log(`no sign-in page in the build (${from}), keeping the previous one`);
     return false;
   }
+  const tmp = path.join(siteDir, `.signin.html.${process.pid}.tmp`);
   try {
-    const tmp = path.join(siteDir, `.signin.html.${process.pid}.tmp`);
     fs.copyFileSync(from, tmp);
     fs.renameSync(tmp, path.join(siteDir, 'signin.html'));
     return true;
   } catch (err) {
+    // a half-written or un-renamed copy must not pile up in the site folder
+    try { fs.rmSync(tmp, { force: true }); } catch { /* the log line below already says the publish failed */ }
     log(`copying the sign-in page into the site failed (${/** @type {Error} */ (err).message}), keeping the previous one`);
     return false;
   }

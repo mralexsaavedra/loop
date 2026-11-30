@@ -582,7 +582,7 @@ async function main () {
   const siteRoutes = createSiteRoutes({
     identify: (req) => auth.identify(req),
     siteDir: build.siteDir,
-    requestBuild: (userId) => { builder?.request(statusFor(userId).currentSeq(), userId) },
+    requestBuild: (userId) => { void builds.requestBuild(userId) },
     allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
   // the open-mode marker (nginx's fail-closed fallback) is kept only where this service owns the site folder: the container build
   /** @type {ReturnType<typeof createSiteMarker> | null} */

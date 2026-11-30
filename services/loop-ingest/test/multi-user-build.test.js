@@ -21,6 +21,7 @@ import { createUserBuilds } from '../src/user-builds.js'
 import { createRunCredentials, withRunCredential } from '../src/run-credentials.js'
 import { createBearerCheck } from '../src/auth.js'
 import { createFilesExportRoutes } from '../src/files-export.js'
+import { createSiteRoutes } from '../src/site-routes.js'
 import { writeJson } from '../src/http.js'
 import { userRoots, userBuildDir } from '../../../lib/user-paths.mjs'
 import { memoryAuthStore, FAST_SCRYPT } from './auth-helper.js'
@@ -143,6 +144,8 @@ async function setup () {
     foodRoutes: food,
     filesExportRoutes: createFilesExportRoutes({ available: () => true, ...base, rootsFor: (id) => userRoots(base, id), checkBearer, log: () => {} }),
     syncRoutes: createSyncRoutes({ status: defaultStatus, statusFor: builds.statusFor, trigger: defaultTrigger, triggerFor: builds.triggerFor }),
+    // exactly server.js's wiring: the session's identity, and the user's build asked through user-builds.js
+    siteRoutes: createSiteRoutes({ identify: (req) => auth.identify(req), siteDir: base.siteDir, requestBuild: (userId) => { void builds.requestBuild(userId) }, log: () => {} }),
     handleExport: async () => {}, handleStravaExport: async () => {}, handleAthleteExport: async () => {}
   }))
   /** @param {string} username */
@@ -290,5 +293,30 @@ test('a user who is not signed in, or whose cookie is another\'s, never triggers
     assert.equal(withRun.status, 401)
     run.revoke()
     assert.deepEqual(t.events(), [])
+  } finally { await t.close() }
+})
+
+test('a signed-in user whose page was never built: the page request answers "being prepared" and starts THEIR build once; when it ends the same request is served their own file', async () => {
+  const t = await setup()
+  try {
+    /** @param {string} who @param {string} sitePath */
+    const site = (who, sitePath) => fetch(`${t.url}/site`, { headers: { cookie: /** @type {any} */ (t.cookies)[who], 'x-hc-site': '1', 'x-hc-site-path': sitePath } })
+    const first = await site('andrea', '/')
+    assert.equal(first.status, 202)
+    assert.equal(first.headers.get('x-accel-redirect'), null)
+    assert.match(await first.text(), /being prepared/)
+    // reloads while it builds ask for nothing more
+    assert.equal((await site('andrea', '/')).status, 202)
+    assert.equal((await site('andrea', '/index.html')).status, 202)
+    await settle(t, 1)
+    const site2 = userRoots(t.base, 2).siteDir
+    assert.deepEqual(t.events().map((l) => JSON.parse(l).site), [site2], 'one build, user 2\'s')
+    assert.equal(readJson(path.join(site2, 'status.json')).processedSeq, 7, 'at their own current sequence number')
+    assert.equal(fs.readFileSync(path.join(site2, 'index.html'), 'utf8'), '<html>weight of user 2\n</html>')
+    const served = await site('andrea', '/')
+    assert.deepEqual([served.status, served.headers.get('x-accel-redirect')], [200, '/_user/users/2/index.html'])
+    // nobody else's page was built or touched by it
+    assert.equal(fs.existsSync(path.join(t.base.siteDir, 'index.html')), false)
+    assert.equal(fs.existsSync(path.join(userRoots(t.base, 3).siteDir, 'index.html')), false)
   } finally { await t.close() }
 })
