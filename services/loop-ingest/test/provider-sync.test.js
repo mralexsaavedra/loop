@@ -355,3 +355,28 @@ test('nothing secret is logged: failing pulls of both providers log ids, counts 
   for (const secret of ['SECRET-LEAK', 'REFRESH-LEAK', 'gk-LEAK', 'Bearer', 'ApiKey']) assert.ok(!lines.join('\n').includes(secret), secret)
   assert.deepEqual(lines.map((l) => JSON.parse(l).event).sort(), ['garmin_sync_failed', 'strava_sync_failed'])
 })
+
+test('a slow credential read that started before a change never replaces the newer sync object: the late caller gets the current one', async () => {
+  const c = compose({ pool: recordingPool({ 2: 'stored-refresh-2' }) })
+  c.store.setStrava(2, { clientId: 'id-2', clientSecret: 'secret-2' })
+  const read = c.store.get.bind(c.store)
+  const gate = { waiting: false, release: () => {} }
+  let slow = true
+  c.store.get = /** @type {any} */ ((/** @type {number} */ u, /** @type {'strava' | 'garmin'} */ p) => {
+    const answer = Promise.resolve(read(u, p))
+    if (!slow) return answer
+    slow = false
+    return answer.then((row) => new Promise((resolve) => { gate.waiting = true; gate.release = () => resolve(row) }))
+  })
+  const late = c.syncs.strava.get(2) // reads the OLD row, answers last
+  await new Promise((resolve) => setImmediate(resolve))
+  c.store.setStrava(2, { clientId: 'id-2b', clientSecret: 'secret-2b' })
+  const current = await c.syncs.strava.get(2)
+  assert.ok(current)
+  assert.equal(gate.waiting, true, 'the slow read is waiting')
+  gate.release()
+  assert.equal(await late, current, 'the late caller is handed the current object, not one built from the old row')
+  assert.equal(await c.syncs.strava.get(2), current, 'and nothing was rebuilt')
+  await current.runOnce()
+  assert.equal(c.providers.stravaTokenCalls.at(-1)?.clientId, 'id-2b')
+})

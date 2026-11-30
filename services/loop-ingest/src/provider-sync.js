@@ -44,6 +44,11 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
   const entries = new Map()
   /** @type {Map<number, boolean>} what the last resolution said (read synchronously by the trigger's mode and the health check) */
   const configured = new Map([[ownerId, fromEnv() !== null]])
+  /** Reads are numbered per user: the answer of a read that STARTED before one already applied is stale and changes nothing.
+   * @type {Map<number, number>} */
+  const started = new Map()
+  /** @type {Map<number, number>} */
+  const applied = new Map()
   /** @param {string} event @param {unknown} err */
   const say = (event, err) => { try { log(JSON.stringify({ event, provider, message: /** @type {Error} */ (err).message })) } catch { /* the log itself failed */ } }
 
@@ -64,6 +69,8 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
      * Rejects when the credentials cannot be read (the caller decides: a route answers 500, the scheduler logs it).
      * @param {number} userId @returns {Promise<S | null>} */
     async get (userId) {
+      const ticket = (started.get(userId) ?? 0) + 1
+      started.set(userId, ticket)
       let r
       try {
         r = await resolve(userId)
@@ -71,6 +78,9 @@ function createRegistry ({ provider, ownerId, store, fromRow, fromEnv, build, lo
         say('provider_credentials_read_failed', err)
         throw err
       }
+      // a newer read answered first (the credentials changed meanwhile): keep what it decided, never build from the older row
+      if ((applied.get(userId) ?? 0) > ticket) return entries.get(userId)?.sync ?? null
+      applied.set(userId, ticket)
       configured.set(userId, r !== null)
       if (!r) {
         entries.delete(userId)
