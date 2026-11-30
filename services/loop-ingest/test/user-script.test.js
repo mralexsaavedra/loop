@@ -339,3 +339,20 @@ test('set-password removes the open-mode marker of the site folder itself: a ser
     assert.equal(fs.existsSync(path.join(siteDir, 'missing')), false)
   } finally { fs.rmSync(siteDir, { recursive: true, force: true }) }
 })
+
+test('set-password: a marker that cannot be removed is said on stderr (remove it by hand) and the password is still set, exit 0', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const siteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-user-marker-'))
+  try {
+    // a non-empty folder where the marker file would be: rm without `recursive` fails
+    fs.mkdirSync(path.join(siteDir, '.hc-open-mode', 'x'), { recursive: true })
+    const store = memoryAuthStore()
+    const io = { store, stdout: sink(), stderr: sink(), params: FAST_SCRYPT, siteDir, stdin: Readable.from([PW]) }
+    assert.equal(await run(['set-password', 'owner'], io), 0)
+    assert.match(io.stderr.text(), /could not remove .*\.hc-open-mode.*remove it by hand/)
+    assert.match(io.stdout.text(), /password set for owner/)
+    assert.equal(await store.anyPassword(), true)
+  } finally { fs.rmSync(siteDir, { recursive: true, force: true }) }
+})

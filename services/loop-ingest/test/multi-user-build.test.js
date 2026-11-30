@@ -320,3 +320,15 @@ test('a signed-in user whose page was never built: the page request answers "bei
     assert.equal(fs.existsSync(path.join(userRoots(t.base, 3).siteDir, 'index.html')), false)
   } finally { await t.close() }
 })
+
+test('requestBuild never rejects: a status that cannot be loaded and a log that throws are contained, and the build is still asked for', async () => {
+  const t = await setup()
+  try {
+    const status = t.builds.statusFor(2)
+    status.load = async () => { throw new Error('db down') }
+    t.logs.push = () => { throw new Error('log sink closed') }
+    await assert.doesNotReject(t.builds.requestBuild(2))
+    await settle(t, 1)
+    assert.deepEqual(t.events().map((l) => JSON.parse(l).site), [userRoots(t.base, 2).siteDir])
+  } finally { await t.close() }
+})
