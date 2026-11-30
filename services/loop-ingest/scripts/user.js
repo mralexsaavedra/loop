@@ -589,6 +589,19 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
   }
 }
 
+/**
+ * The folder roots `run` gets: only for `delete` (the command is the FIRST argument, exactly as `run` reads it), so no other
+ * command comes to depend on the server's build settings; `config` is not even called for them.
+ * @param {string[]} argv the arguments after the script name @param {string} siteDir
+ * @param {() => { dataDir: string, filesDir: string | null }} config the server's buildConfig
+ * @returns {Roots | null}
+ */
+export function rootsFor (argv, siteDir, config) {
+  if (argv[0] !== 'delete') return null
+  const { dataDir, filesDir } = config()
+  return { dataDir, filesDir, siteDir }
+}
+
 async function main () {
   const { databaseConfig, buildConfig } = await import('../src/server.js')
   const database = databaseConfig(process.env)
@@ -601,12 +614,7 @@ async function main () {
   try {
     // the server's own default (src/builder.js DEFAULT_SITE_DIR); outside the container the folder has no marker and nothing happens
     const siteDir = String(process.env.HC_SITE_DIR ?? '').trim() || '/site'
-    // the folder roots only for `delete`: no other command may come to depend on the server's build settings
-    let roots = null
-    if (process.argv[2] === 'delete') {
-      const { dataDir, filesDir } = buildConfig(process.env)
-      roots = { dataDir, filesDir, siteDir }
-    }
+    const roots = rootsFor(process.argv.slice(2), siteDir, () => buildConfig(process.env))
     return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir, roots })
   } finally {
     await pool.end()

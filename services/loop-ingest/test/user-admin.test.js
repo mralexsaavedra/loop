@@ -11,7 +11,7 @@ import { Readable, Writable } from 'node:stream'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { run } from '../scripts/user.js'
+import { run, rootsFor } from '../scripts/user.js'
 import { removeUserFolders } from '../src/user-delete.js'
 import { memoryAuthStore, hashOfToken } from './auth-helper.js'
 import { newMachineToken } from '../src/machine-tokens.js'
@@ -403,5 +403,24 @@ test('delete: --confirm=<name> is the same confirmation as --confirm <name>', as
   assert.ok(await store.findUserByUsername('maria'))
   const r = await user(['delete', 'maria', '--confirm=maria'])
   assert.equal(r.code, 0, r.err)
+  assert.equal(await store.findUserByUsername('maria'), null)
+})
+
+test('rootsFor: the folder roots exist only for delete (the first argument, as run reads it); no other command asks the build settings at all', () => {
+  let asked = 0
+  const config = () => { asked++; return { dataDir: '/data', filesDir: '/data/files' } }
+  assert.deepEqual(rootsFor(['delete', 'maria', '--confirm', 'maria'], '/site', config), { dataDir: '/data', filesDir: '/data/files', siteDir: '/site' })
+  assert.equal(asked, 1)
+  for (const argv of [['list'], ['add', 'delete'], ['set-password', 'maria'], ['token', 'add', 'maria'], ['rename', 'delete', 'x'], ['--help'], [], ['DELETE', 'maria']]) {
+    assert.equal(rootsFor(argv, '/site', () => { throw new Error('bad build settings') }), null, argv.join(' '))
+  }
+})
+
+test('a delete that reaches run without roots says no folder was touched: it never guesses a folder', async () => {
+  const { store, user } = harness()
+  await user(['add', 'maria'])
+  const r = await user(['delete', 'maria', '--confirm', 'maria'])
+  assert.equal(r.code, 0, r.err)
+  assert.match(r.out + r.err, /no .*folder/i)
   assert.equal(await store.findUserByUsername('maria'), null)
 })
