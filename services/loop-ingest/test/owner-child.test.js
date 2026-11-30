@@ -15,6 +15,7 @@ import { createFoodRoutes } from '../src/food.js'
 import { createJournalRoutes } from '../src/journal.js'
 import { createBuilder, createRefreshSpawner } from '../src/builder.js'
 import { createRunCredentials, withRunCredential } from '../src/run-credentials.js'
+import { withMachineToken, newMachineToken } from '../src/machine-tokens.js'
 import { createBearerCheck } from '../src/auth.js'
 import { userRoots, userBuildDir } from '../../../lib/user-paths.mjs'
 import { memoryAuthStore, FAST_SCRYPT } from './auth-helper.js'
@@ -51,7 +52,9 @@ async function setup (/** @type {{ passwords: boolean }} */ { passwords }) {
   await store.addUser('andrea')
   if (passwords) { await auth.setPassword('owner', 'owner has a long password'); await auth.setPassword('andrea', 'andrea has a long password') }
   const runCredentials = createRunCredentials()
-  const identify = withRunCredential((/** @type {any} */ req) => auth.identify(req), runCredentials)
+  // exactly server.js's order: a run credential first, then a machine token, then the session
+  const machineToken = newMachineToken()
+  const identify = withRunCredential(withMachineToken((/** @type {any} */ req) => auth.identify(req), async (t) => (t === machineToken ? { userId: 2 } : null)), runCredentials)
   const checkBearer = createBearerCheck(ENV_TOKEN, { log: () => {}, resolveRunToken: runCredentials.resolve })
   const { food, journal } = stores({ 1: { goal: 'owner-goal', day: 'owner-day' }, 2: { goal: 'andrea-goal', day: 'andrea-day' } })
   const server = http.createServer()
@@ -89,7 +92,7 @@ fs.writeFileSync(${JSON.stringify(path.join(dir, 'out.json'))} + '.' + process.a
     await builder.idle()
     return JSON.parse(fs.readFileSync(path.join(dir, `out.json.${seq}`), 'utf8'))
   }
-  return { run, runCredentials, url: `http://127.0.0.1:${port}`, close: async () => { builder.stop(); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }) } }
+  return { machineToken, run, runCredentials, url: `http://127.0.0.1:${port}`, close: async () => { builder.stop(); server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
 
 test('with a password set, user 1\'s child reads its own settings, onboarding, food log and journal through the public routes; user 2\'s child reads only theirs; neither carries the env token', async () => {
@@ -129,6 +132,22 @@ test('the env token itself is not an identity on the person routes: 401 once a p
       const r = await fetch(`${t.url}/food/settings`, { headers: { 'x-hc-food': '1', authorization: `Bearer ${ENV_TOKEN}` } })
       assert.equal(r.status, passwords ? 401 : 200)
       if (!passwords) assert.equal(/** @type {any} */ (await r.json()).settings.goal, 'owner-goal')
+    } finally { await t.close() }
+  }
+})
+
+test('a machine token is its user on the person routes (the coach clone logging food for them): with a login, in open mode, and a refused one is 401 in both', async () => {
+  for (const passwords of [true, false]) {
+    const t = await setup({ passwords })
+    try {
+      const get = (/** @type {string} */ token) => fetch(`${t.url}/food/settings`, { headers: { 'x-hc-food': '1', authorization: `Bearer ${token}` } })
+      const mine = await get(t.machineToken)
+      assert.equal(mine.status, 200)
+      assert.equal(/** @type {any} */ (await mine.json()).settings.goal, 'andrea-goal', 'user 2\'s token reads user 2, never the owner')
+      // a token that is not issued (or was revoked) is not signed in, also while the install is still in open mode
+      assert.equal((await get(newMachineToken())).status, 401)
+      // the custom header every person route needs is still required
+      assert.equal((await fetch(`${t.url}/food/settings`, { headers: { authorization: `Bearer ${t.machineToken}` } })).status, 403)
     } finally { await t.close() }
   }
 })

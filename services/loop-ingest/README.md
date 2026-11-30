@@ -102,6 +102,10 @@ that user's id ([`docs/lan-services.md` → Data ownership](../../docs/lan-servi
   or `HEAD` is accepted, anything else is `401`), is the identity of its user on the person routes the syncs read (`/food/*`,
   `/journal/*`) and is revoked when the child exits (6 h backstop). This is why the owner's food, journal, settings and
   onboarding syncs keep working once a password exists, while the env token is no identity on those routes.
+- **A person's machine token on the person routes**: `/food/*`, `/journal/*` and `/sync` also take a user's machine token
+  (`Authorization: Bearer hct_…`) as that user's identity, for reads and writes: it is how a coach clone logs food for the
+  person it is connected as (`node scripts/person-api.mjs`, the `/food-log` skill). A token shaped like one that does not
+  resolve is `401`, also in open mode; the page (`GET /site`) never takes a token.
 
 What a token reaches: ingest, `/export/raw|strava|garmin|athlete`, `/documents/:kind`, `/export/files` and `/export/file` act
 for the token's user only, and so do `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`: they

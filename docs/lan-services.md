@@ -429,7 +429,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `POST /sync` with it is `401`), it is revoked the moment the child exits (also after an error or a failed start) and
     has a 6 h backstop lifetime. The owner's child holds one too (it used the env token before): once any password is set
     the env token is not an identity on `/food` and `/journal` (and must not become one for arbitrary clients), while a run
-    credential is, so the owner's food log, journal, settings and onboarding syncs keep working in login-required mode. The
+    credential and a user's own **machine token** (`hct_`, read and write: a coach clone logging food for the person it is
+    connected as, `scripts/person-api.mjs`; an unknown or revoked one is "not signed in", never open mode's user 1) are, so the owner's food log, journal, settings and onboarding syncs keep working in login-required mode. The
     refresh pass only reads (every request it makes is a `GET`), so a read-only credential is all it needs, and in open mode
     the credential resolves to the same user 1: the owner's build reads and writes exactly what it did. The env token
     itself is never in a child's environment.

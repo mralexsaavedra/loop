@@ -12,14 +12,17 @@ write to it through the page's own address, so what you log appears on the page 
 
 ## Calling the API
 
-- Base URL: the address the user opens the page on, path `/api/food/…`. On a LOOP server (the Docker images) it
-  is `http://<server-ip>:<PLAN_WEB_PORT>` (`PLAN_WEB_PORT` in the server's `.env`, default `8090`): ask the user
-  for it, since the server may be another machine. Host mode (development / legacy): default
-  `http://localhost:8090`; the `PLAN_WEB_PORT` and, when set, the `PLAN_WEB_BIND` address in
-  `services/loop-web/.env` replace the port and `localhost`. Writes
-  also send `Content-Type: application/json`.
-- Every call sends the header `x-hc-food: 1`; without it the service answers `403`. No token is needed for
-  `/food/*` (LAN-only trust model). Never print or echo `INGEST_TOKEN` or any secret.
+- **Call it with `node scripts/person-api.mjs <METHOD> <path> [json-body]`** (or `npm run person-api -- …`). It talks
+  to the server this clone is connected to (`npm run connect`, the same address and token as `npm run sync`), adds the
+  `x-hc-food: 1` header every call needs and, when the clone holds a token, presents it, so the call acts as the user the
+  clone is connected as. The body is printed on stdout, the status on stderr; exit 0 means a 2xx.
+- Paths are the data service's: `/food/…` (the routes below are written as the page calls them, `/api/food/…`: drop
+  the `/api`). Example: `node scripts/person-api.mjs GET '/food/log?date=2026-01-31'`.
+- **A `401`** means the server asks for a sign-in and this clone is not connected as a user: on the server,
+  `user.js token add <username> coach` prints a machine token once; here, `npm run connect -- <url>` saves it. Ask the
+  user to do it (never ask them to paste a token or a password into the chat). The server's first, shared token is not
+  a person's identity once a password exists.
+- Never print or echo a token or any secret, and never call these routes with a hand-written `curl` that carries one.
 - A write carries a fresh `requestId` (a UUID): a retry with the same id is answered with the stored row, so a
   network retry never logs twice.
 - Dates are the user's local `YYYY-MM-DD`. Meals: `breakfast`, `lunch`, `preworkout`, `postworkout`, `dinner`,

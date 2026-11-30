@@ -115,12 +115,13 @@ que sigue los pasos en orden.
 
 5. **Copia la carpeta de datos de la otra instalación** (opcional: el extracto, el perfil, el registro de comidas y la caché
    de la persona; la página no se copia, se construye cuando entra por primera vez). `loop-server-other` es el contenedor de
-   la otra instalación (uno parado sirve); la carpeta debe quedar en `import-staging` dentro del volumen de datos de este servidor (el único sitio dentro de él que la herramienta acepta como origen; lo que copia `docker cp` pertenece a root, así que se entrega al usuario del servidor, `node`):
+   la otra instalación (uno parado sirve); la carpeta debe quedar en `import-staging` dentro del volumen de datos de este servidor (el único sitio dentro de él que la herramienta acepta como origen; lo que copia `docker cp` pertenece a root, así que se entrega al usuario del servidor desde el HOST: el contenedor no puede cambiar propietarios, ni siquiera como root). Si los datos de la otra instalación traen una carpeta `files/`, bórrala antes de `./other-data` (la carpeta de archivos de este servidor es de solo lectura):
 
    ```sh
    docker cp loop-server-other:/data ./other-data
    docker cp ./other-data loop-server:/data/import-staging
-   docker compose exec -u root loop-server chown -R node:node /data/import-staging
+   sudo chown -R "$(docker compose exec -T loop-server id -u)" \
+     "$(docker inspect loop-server --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}')/import-staging"
    ```
 
 6. **Simulacro**: lee las dos bases de datos, lo comprueba todo e imprime las filas por tabla y lo que se copiaría; no
@@ -144,7 +145,7 @@ que sigue los pasos en orden.
 
    ```sh
    docker compose exec loop-db sh -c 'dropdb -U "$POSTGRES_USER" import_scratch'
-   docker compose exec -u root loop-server rm -rf /data/import-staging
+   docker compose exec loop-server rm -rf /data/import-staging
    ```
 
 Qué hace la herramienta y qué no hace nunca:

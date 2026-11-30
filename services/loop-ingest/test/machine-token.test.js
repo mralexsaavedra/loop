@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createBearerCheck } from '../src/auth.js'
 import { DEFAULT_USER_ID, machineUserId, setMachineUser, isInstallOwner } from '../src/tenancy.js'
-import { newMachineToken, hashMachineToken, isMachineToken, createTokenResolver, TOUCH_INTERVAL_MS } from '../src/machine-tokens.js'
+import { newMachineToken, hashMachineToken, isMachineToken, createTokenResolver, withMachineToken, TOUCH_INTERVAL_MS } from '../src/machine-tokens.js'
 
 const ENV = 'e'.repeat(64)
 /** @typedef {import('node:http').IncomingMessage} Req */
@@ -178,4 +178,44 @@ test('the seam fails closed: a request the bearer check never bound is an error,
     assert.equal((await fetch(`${base}/sync/strava`, { method: 'POST' })).status, 500)
     assert.deepEqual(queries, [], 'nothing acted for the owner')
   } finally { console.error = quiet; server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)) }
+})
+
+// ---- a machine token as a person's identity on the session routes (/food, /journal, /sync): the coach clone's calls ----
+
+/** @param {string} [authorization] */
+const reqWith = (authorization) => /** @type {import('node:http').IncomingMessage} */ (/** @type {unknown} */ ({ method: 'POST', headers: authorization === undefined ? {} : { authorization } }))
+
+test('withMachineToken: a live machine token is its user, never the session\'s or open mode\'s; the login is not even asked', async () => {
+  const token = newMachineToken()
+  let asked = 0
+  const identify = withMachineToken(async () => { asked++; return { userId: 1, username: 'owner', open: true } }, async (t) => (t === token ? { userId: 2 } : null))
+  assert.deepEqual(await identify(reqWith(`Bearer ${token}`)), { userId: 2, username: null, open: false })
+  assert.equal(asked, 0)
+})
+
+test('withMachineToken: an unknown, revoked or badly shaped hct_ token is "not signed in" (null) and never falls through to the login', async () => {
+  let asked = 0
+  let looked = 0
+  const identify = withMachineToken(async () => { asked++; return { userId: 1, username: null, open: true } }, async () => { looked++; return null })
+  assert.equal(await identify(reqWith(`Bearer ${newMachineToken()}`)), null)
+  assert.equal(await identify(reqWith('Bearer hct_short')), null)
+  assert.equal(await identify(reqWith('bearer   hct_')), null)
+  assert.equal(asked, 0, 'open mode\'s user 1 is never the answer to a refused token')
+  assert.equal(looked, 1, 'a badly shaped one is refused without a lookup')
+})
+
+test('withMachineToken: no bearer, the env token and a run credential go to the wrapped identify untouched', async () => {
+  /** @type {(string | undefined)[]} */
+  const seen = []
+  const session = { userId: 1, username: 'owner', open: false }
+  const identify = withMachineToken(async (req) => { seen.push(req.headers.authorization); return session }, async () => { throw new Error('never looked up') })
+  for (const header of [undefined, 'Bearer env-token-value', `Bearer hcr_${'a'.repeat(43)}`, 'Basic abc']) assert.equal(await identify(reqWith(header)), session)
+  assert.equal(seen.length, 4)
+})
+
+test('withMachineToken: a lookup that fails rejects (a 500), it is never a pass and never the login', async () => {
+  let asked = 0
+  const identify = withMachineToken(async () => { asked++; return { userId: 1, username: null, open: true } }, async () => { throw new Error('db down') })
+  await assert.rejects(identify(reqWith(`Bearer ${newMachineToken()}`)), /db down/)
+  assert.equal(asked, 0)
 })

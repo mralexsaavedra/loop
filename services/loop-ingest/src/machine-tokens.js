@@ -54,3 +54,25 @@ export function createTokenResolver ({ store, now = Date.now, touchIntervalMs = 
     return { userId: row.userId }
   }
 }
+
+/**
+ * `identify` (sessions.js) that also knows machine tokens: a request carrying a live one acts as its user on the person
+ * routes (/food, /journal, /sync), which is how a coach clone logs food for the person it is connected as. A bearer that
+ * LOOKS like a machine token (`hct_...`) and does not resolve (unknown, revoked, badly shaped) is "not signed in" (null): it
+ * never falls through to the login, whose open mode would answer user 1. Any other request (no bearer, the env token, a run
+ * credential) goes to `identify` untouched. A lookup that fails rejects: a 500, never a pass. The page routes (site-routes.js)
+ * do not use this: a token is no way to a page.
+ * @template {{ userId: number }} I
+ * @param {(req: import('node:http').IncomingMessage) => Promise<I | null>} identify
+ * @param {(token: string) => Promise<{ userId: number } | null>} resolveToken createTokenResolver's
+ * @returns {(req: import('node:http').IncomingMessage) => Promise<I | { userId: number, username: null, open: false } | null>}
+ */
+export function withMachineToken (identify, resolveToken) {
+  return async (req) => {
+    const header = req.headers.authorization
+    const token = typeof header === 'string' ? (/^Bearer\s+(.+)$/i.exec(header.trim())?.[1]?.trim() ?? null) : null
+    if (token === null || !token.startsWith('hct_')) return identify(req)
+    const who = isMachineToken(token) ? await resolveToken(token) : null
+    return who ? { userId: who.userId, username: null, open: false } : null
+  }
+}

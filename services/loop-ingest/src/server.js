@@ -9,7 +9,7 @@ import { createBuildUsersStore } from './build-users-db.js'
 import { createDueUsers } from './user-sync.js'
 import { createUserBuilds } from './user-builds.js'
 import { createMachineTokenStore } from './machine-token-db.js'
-import { createTokenResolver } from './machine-tokens.js'
+import { createTokenResolver, withMachineToken } from './machine-tokens.js'
 import { createProviderCredentialStore } from './provider-credentials-db.js'
 import { createProviderSyncs, startStravaLoop, startGarminLoop } from './provider-sync.js'
 import { createExportHandler, createStravaExportHandler, createGarminExportHandler } from './export.js'
@@ -507,7 +507,8 @@ async function main () {
   // user 1's; any other bearer token is a per-user machine token looked up by its hash (machine-tokens.js)
   // A refresh child of another user holds a short-lived run credential instead (run-credentials.js): checked in memory first.
   const runCredentials = createRunCredentials()
-  const checkBearer = createBearerCheck(INGEST_TOKEN, { resolveToken: createTokenResolver({ store: createMachineTokenStore(pool) }), resolveRunToken: runCredentials.resolve })
+  const resolveMachineToken = createTokenResolver({ store: createMachineTokenStore(pool) })
+  const checkBearer = createBearerCheck(INGEST_TOKEN, { resolveToken: resolveMachineToken, resolveRunToken: runCredentials.resolve })
   const handleExport = createExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleStravaExport = createStravaExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleAthleteExport = createAthleteExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
@@ -561,7 +562,9 @@ async function main () {
   // one has, a session is required. One line at start-up says which mode this is (see start()). A request carrying a
   // run credential (a refresh child's reads of /food and /journal) is that run's user (run-credentials.js).
   const auth = createAuthService({ store: createAuthStore(pool) })
-  const identify = withRunCredential((/** @type {Req} */ req) => auth.identify(req), runCredentials)
+  // who a person-route request is: a run credential (the refresh child), else a machine token (a coach clone acting for its
+  // user), else the browser's session. The env token is NOT an identity here once a password exists.
+  const identify = withRunCredential(withMachineToken((/** @type {Req} */ req) => auth.identify(req), resolveMachineToken), runCredentials)
   const authRoutes = createAuthRoutes({ auth, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
 
   // PER-USER DISK (container mode; lib/user-paths.mjs is the one path rule, loaded here because the plain loop-ingest image
