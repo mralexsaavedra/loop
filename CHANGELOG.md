@@ -4,6 +4,16 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.11.0] - 2026-11-30
+
+- **Rename a person.** `user.js rename <old> <new>` changes only the name they sign in with; their data, their open
+  sessions and their tokens stay as they are.
+- **Remove a person.** `user.js delete <username>` deletes everything of that person (their rows, then their folders) in
+  one go. It asks you to type the name again (or `--confirm <username>` in a script), `--dry-run` shows what it would
+  remove, and the first user of the install can never be deleted. It cannot be undone: back up the database first
+  ([guide](docs/guides/several-people.md)).
+- **Show the password while you type it.** The sign-in screen has a Show / Hide control inside the password field.
+
 ## [1.10.2] - 2026-11-30
 
 - **A sign-in screen that looks like the rest of LOOP.** Full screen on the app's own background, the LOOP mark over a
