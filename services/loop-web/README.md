@@ -288,8 +288,8 @@ older than 20.10 a container cannot bind port 80 without `NET_BIND_SERVICE` (the
 
 **Rate limits** (`limit_req`, per client address, `429` over the burst): the proxied `/api/sync`,
 `/api/sync/status`, `/api/food/*`, `/api/journal/*` and `/api/auth/*` share 10 requests/s with a burst of 60, and
-`/ingest/health-auto-export` gets 60/min with a burst of 20. The page itself, `status.json` and `/manuales/` are
-never limited. Behind an SSO tunnel every request arrives from the tunnel's address, so it is one shared
+`/ingest/health-auto-export` gets 60/min with a burst of 20. The page, `status.json` and `/manuales/` ask the data service
+who is asking (below) in their own budget: 30 requests/s per address with a burst of 100, never the `/api/*` one. Behind an SSO tunnel every request arrives from the tunnel's address, so it is one shared
 budget, still far above one person's use.
 
 `POST /sync` and `GET /sync/status` are **unauthenticated** by design: the page
@@ -354,6 +354,26 @@ bypass rules on the raw path while nginx serves the normalized one
 (`/ingest/%2e%2e/index.html` would otherwise be the page); no path the page,
 the food log or the Shortcut uses contains those.
 
+### Who is served which file (each person only their own page)
+
+nginx no longer serves `./site` as a tree. `/`, `/index.html`, `/status.json` and `/manuales/<name>.pdf` are proxied to the
+data service's `GET /site`, which identifies the session (LOOP's own login) and answers with an `X-Accel-Redirect` that nginx
+follows into an `internal` location over `./site`: `/_open/<file>` in open mode (no user has a password: the owner's file
+for everybody, exactly the old URLs, bodies and headers), `/_user/<file>` for a session (the owner's file, or
+`users/<id>/<file>` for another person), `/_user/signin.html` (the data-free sign-in page) for a visitor without a session.
+Everything else is a `404`: `/users/…`, `/signin.html` and the open-mode marker are not reachable by URL, with or without a
+session. Signed-in responses are `Cache-Control: private, no-store` with `Vary: Cookie`; the open-mode ones keep today's
+values. Full description, the decision table and the caching: [`docs/lan-services.md` → How a page is
+served](../../docs/lan-services.md#how-a-page-is-served).
+
+- **Service down.** nginx fails closed: it falls back to the owner's static files only while the marker
+  `./site/.hc-open-mode` exists (the container-mode service keeps it exactly while no user has a password), else `503`. In
+  THIS host mode the service does not own `./site`, so there is no marker: the page answers `503` while `loop-ingest` is down
+  (before, it kept serving). `refresh.sh` also publishes `site/signin.html`; another user's page is never built here (one
+  rebuild for the whole install), so passwords and several users need the loop-server / loop-web images.
+- **Update both together.** The template asks a route an old `loop-ingest` does not have; after `docker compose up -d` here,
+  restart `loop-ingest` from the same checkout.
+
 ### Device manuals (`/manuales/`)
 
 The profile sheet links a device's manual when `loop-data/cache/profile.json` names
@@ -365,8 +385,8 @@ referenced files into `./site/manuales/` (after `status.json`, under a 30 s
 timeout, `PLAN_WEB_MANUALS_TIMEOUT`) and deletes anything else there:
 a regular file directly in `loop-data/files/manuals/` (a symlink is refused), starting
 with `%PDF-`, at most 50 MB. A missing or refused file is a warning; a failure
-never blocks the page. nginx serves exactly `/manuales/<name>.pdf` (the same
-name pattern) as `application/pdf`, `Content-Disposition: inline`,
+never blocks the page. nginx routes exactly `/manuales/<name>.pdf` (the same
+name pattern; the service decides whose, above) and serves it as `application/pdf`, `Content-Disposition: inline`,
 `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none';
 object-src 'self'` (`sandbox` would block the built-in PDF viewer), GET / HEAD only, no listing; everything
 else under `/manuales/` is a 404, and the Host allowlist and raw-path guard

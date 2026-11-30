@@ -31,8 +31,8 @@ function setup() {
 
 /** Stub steps: `page` is what generate writes (null = nothing), each step's result is configurable, calls are logged.
  * @param {{ buildDir: string }} env
- * @param {{ importOk?: boolean, sync?: boolean, generate?: boolean, manuals?: boolean, page?: string | null, onManuals?: () => void, onImport?: () => Promise<void> }} [opts] */
-function stubSteps(env, { importOk = true, sync = true, generate = true, manuals = true, page = GOOD, onManuals = () => {}, onImport = async () => {} } = {}) {
+ * @param {{ importOk?: boolean, sync?: boolean, generate?: boolean, manuals?: boolean, page?: string | null, signin?: string | null, onManuals?: () => void, onImport?: () => Promise<void> }} [opts] */
+function stubSteps(env, { importOk = true, sync = true, generate = true, manuals = true, page = GOOD, signin = null, onManuals = () => {}, onImport = async () => {} } = {}) {
   /** @type {string[]} */
   const calls = [];
   return {
@@ -43,6 +43,8 @@ function stubSteps(env, { importOk = true, sync = true, generate = true, manuals
       generate: async () => {
         calls.push('generate');
         if (page != null) { fs.mkdirSync(env.buildDir, { recursive: true }); fs.writeFileSync(path.join(env.buildDir, 'index.html'), page); }
+        // the page build's second output (web/pages/signin.astro): <build>/signin/index.html
+        if (signin != null) { fs.mkdirSync(path.join(env.buildDir, 'signin'), { recursive: true }); fs.writeFileSync(path.join(env.buildDir, 'signin', 'index.html'), signin); }
         return generate;
       },
       manuals: async () => { calls.push('manuals'); onManuals(); return manuals; },
@@ -389,5 +391,50 @@ test('an OWNER pass (page, status.json and the manuals mirror, the real manuals 
     assert.ok(fs.existsSync(path.join(env.siteDir, 'users')), 'users/ still there');
     // and user 2's tree is byte- and mtime-identical
     assert.deepEqual(snapshot(), before);
+  } finally { env.cleanup(); }
+});
+
+// ---- the sign-in page (T4b): the page build's second output, published as <site>/signin.html in every pass ----
+const SIGNIN = '<!doctype html><html><body>sign in</body></html>\n';
+
+test('every pass publishes the sign-in page next to the page as signin.html (atomically, no temp file left) and does not change status.json', async () => {
+  const env = setup();
+  try {
+    const { steps } = stubSteps(env, { signin: SIGNIN });
+    const r = await run(env, steps, { seq: 7 });
+    assert.deepEqual(r, { ok: true, processedSeq: 7 });
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'index.html'), 'utf8'), GOOD);
+    assert.deepEqual(status(env), { publishedAt: '2026-10-16T10:00:00Z', commit: '1.2.3', processedSeq: 7 });
+    assert.deepEqual(fs.readdirSync(env.siteDir).sort(), ['index.html', 'signin.html', 'status.json']);
+    // a second pass replaces it
+    await run(env, stubSteps(env, { signin: SIGNIN.replace('sign in', 'sign in again') }).steps, { seq: 8 });
+    assert.match(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), /sign in again/);
+  } finally { env.cleanup(); }
+});
+
+test('a missing or broken sign-in page never fails the pass and never replaces the last good one', async () => {
+  const env = setup();
+  try {
+    await run(env, stubSteps(env, { signin: SIGNIN }).steps, { seq: 1 });
+    /** @type {string[]} */
+    const logs = []
+    for (const signin of [null, '', '<html>half']) {
+      const r = await run(env, stubSteps(env, { signin }).steps, { seq: 2, log: (m) => logs.push(m) });
+      assert.equal(r.ok, true, JSON.stringify(signin));
+      assert.equal(status(env).error, undefined);
+      assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN, 'the last good sign-in page stays');
+    }
+    assert.ok(logs.some((m) => /sign-in page/.test(m)), 'said in the log');
+  } finally { env.cleanup(); }
+});
+
+test('a failed pass (build error) leaves the sign-in page and the page as they were', async () => {
+  const env = setup();
+  try {
+    await run(env, stubSteps(env, { signin: SIGNIN }).steps, { seq: 1 });
+    const r = await run(env, stubSteps(env, { generate: false, signin: '<html>new' }).steps, { seq: 2 });
+    assert.equal(r.ok, false);
+    assert.equal(fs.readFileSync(path.join(env.siteDir, 'signin.html'), 'utf8'), SIGNIN);
   } finally { env.cleanup(); }
 });

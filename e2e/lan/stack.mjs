@@ -8,7 +8,10 @@
  *     migrations, then scripts/refresh.mjs builds the personal page from its own (empty) data into a temporary
  *     HC_SITE_DIR, and POST /sync rebuilds it, exactly like the loop-server image;
  *   - a small front server standing in for loop-web's nginx (services/loop-web/nginx.conf.template): it serves the
- *     published site and proxies EXACTLY the routes nginx proxies, with the same path rewrites, methods and
+ *     published site THE WAY NGINX DOES since T4b (the page, status.json and the manuals are asked of the service's GET /site, whose
+ *     X-Accel-Redirect it follows into the same /_open/ and /_user/ file patterns, with the same headers; /users/... and
+ *     everything else is a 404; with the service down it falls back to the owner's files only while the open-mode marker
+ *     exists, else 503) and proxies EXACTLY the routes nginx proxies, with the same path rewrites, methods and
  *     headers (Host: loop-ingest, X-Forwarded-Host = the browser's Host), so the service's Host / Origin checks
  *     run as in production. Everything else under /api/ is a 404. Each test is its own client, like each phone on a
  *     LAN: the data service rate-limits per client address, so the stand-in connects upstream from a loopback
@@ -193,28 +196,120 @@ export const SECURITY_HEADERS = Object.freeze({
 /** @type {Record<string, string>} */
 const STATIC_TYPES = { '.html': 'text/html; charset=utf-8', '.json': 'application/json', '.pdf': 'application/pdf' };
 
+/** The paths of the site folder a browser may ask for (nginx's `= /`, `= /index.html`, `= /status.json` and the manuals regex). */
+export const SITE_PATH = /^(?:\/|\/index\.html|\/status\.json|\/manuales\/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf)$/;
+/** nginx's internal location patterns (the service's X-Accel-Redirect lands there): scope, then the file. */
+const INTERNAL_FILE = /^\/_(open|user)\/((?:users\/[0-9]+\/)?(?:index\.html|status\.json|signin\.html))$/;
+const INTERNAL_MANUAL = /^\/_(open|user)\/((?:users\/[0-9]+\/)?manuales\/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf)$/;
+/** The open-mode marker the service keeps in the site folder (src/site-routes.js OPEN_MARKER). */
+export const OPEN_MARKER = '.hc-open-mode';
+
+/** What an internal redirect target names, or null (nginx's 404 for an internal location it does not match).
+ * @param {unknown} target @returns {{ scope: 'open' | 'user', file: string, manual: boolean } | null} */
+export function internalFor(target) {
+  if (typeof target !== 'string') return null;
+  const m = INTERNAL_FILE.exec(target);
+  if (m) return { scope: /** @type {'open' | 'user'} */ (m[1]), file: m[2], manual: false };
+  const p = INTERNAL_MANUAL.exec(target);
+  return p ? { scope: /** @type {'open' | 'user'} */ (p[1]), file: p[2], manual: true } : null;
+}
+
+/** nginx's `$hc_cache` map: open mode keeps the old values, everything else is private + no-store.
+ * @param {'open' | 'user'} scope @param {string} file */
+export function cacheControlFor(scope, file) {
+  if (scope === 'open') return file === 'status.json' ? 'no-cache, no-store' : 'no-cache';
+  return 'private, no-store';
+}
+
+/** The headers an internal location sets on a served file (nginx's add_header lines there), on top of SECURITY_HEADERS.
+ * @param {{ scope: 'open' | 'user', file: string, manual: boolean }} target @returns {Record<string, string>} */
+export function internalHeaders({ scope, file, manual }) {
+  /** @type {Record<string, string>} */
+  const h = { 'cache-control': cacheControlFor(scope, file) };
+  if (scope === 'user') h.vary = 'Cookie';
+  if (manual) {
+    h['content-security-policy'] = "default-src 'none'; object-src 'self'; frame-ancestors 'none'";
+    h['content-disposition'] = 'inline';
+  }
+  return h;
+}
+
+/** nginx's `$hc_fallback_uri` map: the open-mode set only. @param {string} pathname */
+export const fallbackUri = (pathname) => (pathname === '/' ? '/_open/index.html' : `/_open${pathname}`);
+
 /**
+ * Serves what an internal location would: the file of the site folder with its headers, 404 when it is not there.
  * @param {string} siteDir
- * @param {string} pathname
+ * @param {unknown} target the internal URI (X-Accel-Redirect value, or the fallback's)
  * @param {http.ServerResponse} res
+ * @param {string} [method]
  */
-function serveStatic(siteDir, pathname, res) {
-  let rel = pathname === '/' ? 'index.html' : pathname.slice(1);
-  const ok = rel === 'index.html' || rel === 'status.json' || /^manuales\/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.pdf$/.test(rel);
-  const file = path.join(siteDir, rel);
-  if (!ok || !fs.existsSync(file)) {
+function serveInternal(siteDir, target, res, method = 'GET') {
+  const where = internalFor(target);
+  const file = where ? path.join(siteDir, where.file) : null;
+  if (!where || !file || !fs.existsSync(file)) {
     res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
     return;
   }
-  res.writeHead(200, {
-    'content-type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream',
-    'cache-control': 'no-cache, no-store',
-  });
+  const headers = internalHeaders(where);
+  // the page and status.json set one Content-Security-Policy (frame-ancestors only), the manuals their own: a header set earlier loses
+  for (const name of Object.keys(headers)) res.removeHeader(name);
+  res.writeHead(200, { 'content-type': where.manual ? 'application/pdf' : STATIC_TYPES[path.extname(file)] || 'application/octet-stream', ...headers });
+  if (method === 'HEAD') return void res.end();
   // a file gone between the check and the open (it should not: refresh.mjs publishes by rename) ends this response,
   // never the server
   fs.createReadStream(file)
     .on('error', () => res.destroy())
     .pipe(res);
+}
+
+/** Asks the service who a page request is for, like nginx's /_hc/site block: GET /site with the cookie and the path, never the
+ * browser's Authorization. Resolves { status, headers, body } or rejects when the service does not answer.
+ * @param {{ ingestPort: number, req: http.IncomingMessage, pathname: string }} opts
+ * @returns {Promise<{ status: number, headers: http.IncomingHttpHeaders, body: Buffer }>} */
+function askService({ ingestPort, req, pathname }) {
+  /** @type {http.OutgoingHttpHeaders} */
+  const headers = { host: 'loop-ingest', 'x-hc-site': '1', 'x-hc-site-path': pathname };
+  if (req.headers.cookie) headers.cookie = req.headers.cookie;
+  const client = req.headers[CLIENT_HEADER];
+  return new Promise((resolve, reject) => {
+    const up = http.request({
+      host: '127.0.0.1', port: ingestPort, method: 'GET', path: '/site', headers, timeout: 15_000,
+      ...(client && PER_CLIENT_ADDRESS ? { localAddress: clientAddress(client) } : {}),
+    }, (upRes) => {
+      /** @type {Buffer[]} */
+      const chunks = [];
+      upRes.on('data', (c) => chunks.push(c));
+      upRes.on('end', () => resolve({ status: /** @type {number} */ (upRes.statusCode), headers: upRes.headers, body: Buffer.concat(chunks) }));
+    });
+    up.on('timeout', () => up.destroy(new Error('upstream timeout')));
+    up.on('error', reject);
+    up.end();
+  });
+}
+
+/** The page, status.json and the manuals, the way nginx serves them (see the header). @param {string} siteDir @param {number} ingestPort
+ * @param {http.IncomingMessage} req @param {http.ServerResponse} res @param {string} pathname */
+async function servePage(siteDir, ingestPort, req, res, pathname) {
+  // nginx's /_hc/site block: limit_except GET (HEAD included)
+  if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(403, { 'content-type': 'text/plain' }).end('forbidden');
+  /** @type {{ status: number, headers: http.IncomingHttpHeaders, body: Buffer } | null} */
+  let answer;
+  try {
+    answer = await askService({ ingestPort, req, pathname });
+  } catch {
+    answer = null;
+  }
+  // down (no answer) or "cannot decide" (502 / 503 / 504): the owner's files only while the open-mode marker exists, else 503
+  if (!answer || [502, 503, 504].includes(answer.status)) {
+    if (!fs.existsSync(path.join(siteDir, OPEN_MARKER))) return void res.writeHead(503, { 'content-type': 'text/plain' }).end('service unavailable');
+    return serveInternal(siteDir, fallbackUri(pathname), res, req.method);
+  }
+  const redirect = answer.headers['x-accel-redirect'];
+  if (answer.status === 200 && redirect) return serveInternal(siteDir, redirect, res, req.method);
+  // anything else (401, 404, 202 "being prepared") goes to the browser as the service said it
+  res.writeHead(answer.status, answer.headers);
+  res.end(req.method === 'HEAD' ? undefined : answer.body);
 }
 
 /** The front server: the published site + nginx's /api proxy rules, upstream = the data service on `ingestPort`.
@@ -224,8 +319,9 @@ export function createFront({ siteDir, ingestPort }) {
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
     const url = new URL(/** @type {string} */ (req.url), 'http://front');
     if (!url.pathname.startsWith('/api/')) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') return res.writeHead(405).end();
-      return serveStatic(siteDir, url.pathname, res);
+      // the four page routes ask the service; everything else is nginx's catch-all 404 (/users/..., /signin.html, /_open/..., ...)
+      if (SITE_PATH.test(url.pathname)) return void servePage(siteDir, ingestPort, req, res, url.pathname);
+      return res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
     }
     const route = upstreamFor(/** @type {string} */ (req.method), url.pathname);
     if (!route) return res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
@@ -276,10 +372,29 @@ export function createFront({ siteDir, ingestPort }) {
   });
 }
 
-/** Start the whole stack; resolves to { baseURL, stop() } once the first page is published. `onStop(stop)` receives the
+/** Runs the operator's user tool (services/loop-ingest/scripts/user.js) against a stack's database: `args` as on its command
+ * line, `input` as the piped password. Resolves { code, stdout, stderr }.
+ * @param {{ databaseUrl: string }} stack @param {string[]} args @param {string} [input]
+ * @returns {Promise<{ code: number | null, stdout: string, stderr: string }>} */
+export function runUserScript({ databaseUrl }, args, input = '') {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(SERVICE, 'scripts', 'user.js'), ...args], {
+      cwd: SERVICE, env: { PATH: process.env.PATH, HOME: process.env.HOME, DATABASE_URL: databaseUrl }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(input);
+  });
+}
+
+/** Start the whole stack; resolves to { baseURL, databaseUrl, stop() } once the first page is published. `onStop(stop)` receives the
  * teardown before anything is created, so a signal during the (long) boot build still cleans up.
  * @param {{ databaseUrl?: string, port?: number, onStop?: (stop: () => Promise<void>) => void }} [opts]
- * @returns {Promise<{ baseURL: string, stop: () => Promise<void> }>} */
+ * @returns {Promise<{ baseURL: string, databaseUrl: string, stop: () => Promise<void> }>} */
 export async function startStack({ databaseUrl = process.env.TEST_DATABASE_URL, port = LAN_PORT, onStop = () => {} } = {}) {
   if (!databaseUrl) throw new Error('TEST_DATABASE_URL is not set: the LAN E2E stack needs a Postgres it may CREATE DATABASE on');
   // every piece is created after the teardown that removes it exists
@@ -296,6 +411,8 @@ export async function startStack({ databaseUrl = process.env.TEST_DATABASE_URL, 
   let front = null;
   /** @type {Promise<void> | null} */
   let stopping = null;
+  /** @type {string} */
+  let stackDatabaseUrl;
   const stop = () => (stopping ??= (async () => {
     const server = front;
     if (server) await new Promise((r) => server.close(() => r(undefined)));
@@ -329,6 +446,7 @@ export async function startStack({ databaseUrl = process.env.TEST_DATABASE_URL, 
     if (stopping) throw new Error('stopped during startup');
     const dbUrl = new URL(databaseUrl);
     dbUrl.pathname = `/${dbName}`;
+    stackDatabaseUrl = dbUrl.toString();
 
     const ingestPort = await freePort();
     if (stopping) throw new Error('stopped during startup');
@@ -379,7 +497,7 @@ export async function startStack({ databaseUrl = process.env.TEST_DATABASE_URL, 
     await stop();
     throw err;
   }
-  return { baseURL: `http://127.0.0.1:${port}`, stop };
+  return { baseURL: `http://127.0.0.1:${port}`, databaseUrl: stackDatabaseUrl, stop };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -26,6 +26,7 @@ parses it into the extract CSVs. A parsing fix later is a re-sync, not a re-impo
 | GET    | `/healthz`                    | none   | `200` `{ok, strava, garmin?, degraded}` when the database answers (`strava`: `enabled` or `disabled`; `garmin: enabled` only when Garmin is configured); `degraded: true, reason: "strava_stale"` when Strava is configured and its last PERSISTED success is older than 6 h (or it never succeeded); Garmin never degrades it |
 | POST   | `/sync`                       | none   | `202` `{ok, seq, coalesced, deferred?, strava?, garmin?}` (`garmin` only when Garmin is configured); never refuses (repeated clicks coalesce or defer) |
 | GET    | `/sync/status`                | none   | `200` `{lastShortcutAt, lastStravaOkAt, lastStravaError, lastTriggerAt, lastTriggerError, lastTriggerErrorSeq, triggerSeq, stravaConfigured, garminConfigured, lastGarminOkAt, lastGarminError, garminKeyExpires}` (coarse codes only, cached 5 s) |
+| GET    | `/site`                       | session | loop-web's page decision, internal: with `X-HC-Site: 1` and the matched path in `X-HC-Site-Path` it answers `200` with only an `X-Accel-Redirect` (`/_open/<file>` in open mode, `/_user/<file>` or `/_user/users/<id>/<file>` for a session, `/_user/signin.html` for a visitor without one), `401` for `status.json` / a manual without a session, `202` + a data-free "being prepared" page (and one build request for that user) while a user's page is not built, `404` for a path outside the allowlist, `503` when the database cannot say; never a page of anybody's (see "Who is served which file" below) |
 | POST   | `/ingest/health-auto-export`  | bearer | `202` with the stored row id; `400` on an empty body, invalid JSON or a `\u0000` anywhere in it (`code: "nul_character"`: Postgres cannot store it, so it is refused rather than a `500` the client retries forever); `413` over `MAX_BODY_BYTES` |
 | POST   | `/sync/strava`                | bearer | `200` with the activity count; `409` when unconfigured |
 | POST   | `/sync/garmin`                | bearer | `200` `{ok, activities}`; `409` when Garmin is not configured; `503 garmin_unavailable` while its migration group is unavailable |
@@ -80,6 +81,14 @@ that user's id ([`docs/lan-services.md` → Data ownership](../../docs/lan-servi
   rate-limited (30 attempts per client address and 8 per username per 15 minutes, `429`); the details and residual risks are in
   [`docs/lan-services.md` → Login](../../docs/lan-services.md#login-loops-own-accounts). Users are created, and passwords set,
   with the user script (no self sign-up).
+- **Who is served which file** (`GET /site`, `src/site-routes.js`): loop-web's nginx proxies `/`, `/index.html`, `/status.json` and
+  `/manuales/<file>.pdf` here, with the browser's cookie, and obeys the `X-Accel-Redirect` in the answer (the owner's file in open
+  mode, a session's own tree, the data-free sign-in page `signin.html` without a session; `users/…` and every other path is a
+  `404`). In container mode the service also keeps the **open-mode marker** `<HC_SITE_DIR>/.hc-open-mode` (it exists exactly while no
+  user has a password; rewritten at start-up and every 2 s) that lets nginx fall back to the owner's static files while this service
+  is down, and only then. It asks the session's identity only (a refresh child's run credential is no way to a page). The
+  full table, the caching and the fail-closed rule: [`docs/lan-services.md` → How a page is
+  served](../../docs/lan-services.md#how-a-page-is-served).
 - **A machine** (`bearer` routes): the user of its token. The env `INGEST_TOKEN` is user 1's token: it is not stored, never needs
   the database and works across the upgrade unchanged. A **machine token** is `hct_` plus 43 characters (32 random bytes),
   issued per user with the user script, stored only as its SHA-256 (`machine_token`, `sql/024`), shown once, revocable at

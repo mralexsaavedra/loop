@@ -151,6 +151,15 @@ refresh_once() {
     return 1
   fi
 
+  # The data-free sign-in page (web/pages/signin.astro, the build's second output) as site/signin.html: the data service shows it to a
+  # visitor with no session once a password exists. Never fatal: a missing one is logged and the last good one stays.
+  SIGNIN="web/dist/personal/signin/index.html"
+  if [ -s "$SIGNIN" ] && grep -q '</html>' "$SIGNIN" && cp "$SIGNIN" "$SITE/.signin.html.tmp" && mv "$SITE/.signin.html.tmp" "$SITE/signin.html"; then
+    :
+  else
+    log "no sign-in page published (missing or invalid $SIGNIN), keeping the previous one"
+  fi
+
   prev=$(processed_seq)
   processed=$start
   if [ "$prev" -gt "$processed" ]; then processed=$prev; fi

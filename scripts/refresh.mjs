@@ -3,7 +3,7 @@
  * part of services/loop-web/refresh.sh, which keeps serving the host installs unchanged. One pass:
  *
  *   Health import (non-fatal) -> sync (non-fatal) -> generate (validate the plan + build the page, under a timeout) -> sanity check of the built
- *   page -> atomic publish into HC_SITE_DIR -> status.json -> device manuals (best effort)
+ *   page -> atomic publish into HC_SITE_DIR (+ the data-free sign-in page as signin.html, non-fatal) -> status.json -> device manuals (best effort)
  *
  * Sequence protocol (the page's Sync button waits on it, web/src/client/freshness.js): the ingest service runs
  * `node scripts/refresh.mjs --seq N --wait-lock` for the sync sequence N it handed out (services/loop-ingest
@@ -103,6 +103,27 @@ export function pageIsSane(file) {
     if (!st.isFile() || st.size === 0) return false;
     return fs.readFileSync(file, 'utf8').includes('</html>');
   } catch {
+    return false;
+  }
+}
+
+/** The sign-in page (the page build's second output, web/pages/signin.astro: <build>/signin/index.html) as <site>/signin.html, which
+ * the data service shows a visitor with no session (services/loop-ingest/src/site-routes.js). Data-free, the same in every pass and
+ * for every user. Never fatal: a missing or broken one is logged and the last good one stays (nothing is removed).
+ * @param {string} buildDir @param {string} siteDir @param {(m: string) => void} log */
+export function publishSignin(buildDir, siteDir, log) {
+  const from = path.join(buildDir, 'signin', 'index.html');
+  if (!pageIsSane(from)) {
+    log(`no sign-in page in the build (${from}), keeping the previous one`);
+    return false;
+  }
+  try {
+    const tmp = path.join(siteDir, `.signin.html.${process.pid}.tmp`);
+    fs.copyFileSync(from, tmp);
+    fs.renameSync(tmp, path.join(siteDir, 'signin.html'));
+    return true;
+  } catch (err) {
+    log(`copying the sign-in page into the site failed (${/** @type {Error} */ (err).message}), keeping the previous one`);
     return false;
   }
 }
@@ -270,6 +291,8 @@ export async function refresh({
     } catch (err) {
       return fail('sanity', start, `copy to site failed (${/** @type {Error} */ (err).message}), keeping previous page`);
     }
+
+    publishSignin(buildDir, siteDir, log);
 
     const processedSeq = Math.max(readPublished(siteDir)?.processedSeq ?? 0, start);
     const publishedAt = now().toISOString().replace(/\.\d{3}Z$/, 'Z');

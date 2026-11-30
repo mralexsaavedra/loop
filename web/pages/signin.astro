@@ -1,0 +1,79 @@
+---
+/* The sign-in page: a SECOND output of the page build (docs/plan-page.md -> The sign-in page), written next to index.html as
+ * signin/index.html and published by scripts/refresh.mjs / services/loop-web/refresh.sh as <site>/signin.html. loop-web serves it
+ * (through the data service's decision, services/loop-ingest/src/site-routes.js) to a visitor with NO session once a password
+ * exists, instead of anybody's page.
+ *
+ * DATA-FREE BY CONSTRUCTION: this file imports no env, no bake, no data file, no plan, no profile, no tab and no avatar: only
+ * the design tokens, the sign-in client script (client/signin.ts, the SAME sheet the page opens on a 401) and the copy of both
+ * locales (i18n/signin-templates.mjs). Nothing here can carry the data of any user, so one build serves every visitor
+ * (web/test/signin-page.test.mjs seeds a personal build and greps this output for the seeds).
+ *
+ * Which language: there is no user yet, so both copies are baked and the browser's language picks one (`es*` -> es, else en).
+ * Scripts: lib-globals.ts + util.ts + signin.ts, each inline and hashed by the CSP (web/astro.config.mjs); signin.ts opens the sheet
+ * on the 401 of GET /api/auth/session and, after a successful login, reloads: the next request for `/` is that user's page.
+ */
+import '../src/styles/tokens.css';
+import '../src/styles/base.css';
+import '../src/styles/layout.css';
+import '../src/styles/detail.css';
+import '../src/styles/food.css';
+import '../src/styles/profile.css';
+import clientModules from 'virtual:client-modules';
+import tokensCss from '../src/styles/tokens.css?raw';
+import { es as esSignin, en as enSignin } from '../src/i18n/signin-templates.mjs';
+import { es as esDate, en as enDate } from '../src/i18n/date-templates.mjs';
+import numFontUrl from '../src/fonts/hc-num-bold.woff2?inline';
+import textFontUrl from '../src/fonts/hc-text.woff2?inline';
+import { unicodeRange as textUnicodeRange } from '../src/fonts/text-font-ranges.mjs';
+import faviconSvg from '../src/assets/loop-favicon.svg?raw';
+import { jsonForScript } from '../../lib/serialize.mjs';
+import { hcConst } from '../../lib/stale.mjs';
+import { slimScript } from '../src/slim-script.mjs';
+
+const SCRIPTS = ['lib-globals.ts', 'util.ts', 'signin.ts'];
+const faviconUrl = `data:image/svg+xml,${encodeURIComponent(faviconSvg)}`;
+const themeColor = /--ground-top:\s*(#[0-9a-fA-F]{6})\s*;/.exec(tokensCss)?.[1];
+if (!themeColor) throw new Error('tokens.css: --ground-top must be a #rrggbb colour (theme-color meta)');
+// the globals the scripts read, baked like Plan.astro's navSource; LOCALE and the copy follow the browser's language
+const bootSource = `var LOCALE = (typeof navigator !== 'undefined' && /^es/i.test(navigator.language || '')) ? 'es' : 'en';
+if (typeof document !== 'undefined') document.documentElement.lang = LOCALE;
+var HC_CONST = ${jsonForScript(hcConst())};
+var I18N_SIGNIN = LOCALE === 'es' ? ${jsonForScript(esSignin)} : ${jsonForScript(enSignin)};
+var I18N_DATE = LOCALE === 'es' ? ${jsonForScript(esDate)} : ${jsonForScript(enDate)};`;
+// After the scripts: this page is only for a visitor with NO session. When the session check says the visitor is signed in, or that the
+// install is in open mode (a sign-in in another tab, a password removed), the page they want is one reload away. At most once per 15 s
+// (sessionStorage when there is one), so two answers that ever disagreed could never loop.
+const tailSource = `(function () {
+  if (typeof HCAuth === 'undefined' || typeof location === 'undefined') return;
+  HCAuth.onChange(function (s) {
+    if (s.status !== 'signedin' && s.status !== 'open') return;
+    var now = Date.now(), last = 0;
+    try { last = Number(sessionStorage.getItem('hc-signin-reload')) || 0; } catch (e) {}
+    if (now - last < 15000) return;
+    try { sessionStorage.setItem('hc-signin-reload', String(now)); } catch (e) {}
+    location.reload();
+  });
+})();`;
+const numFontFace = `@font-face{font-family:"HC Num";src:url(${numFontUrl}) format("woff2");font-weight:100 900;font-style:normal;font-display:swap;unicode-range:U+20,U+25,U+2B-2E,U+30-39,U+68,U+D7}`;
+const textFontFace = `@font-face{font-family:"HC Text";src:url(${textFontUrl}) format("woff2");font-weight:400 800;font-style:normal;font-display:swap;unicode-range:${textUnicodeRange()}}`;
+---
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content={themeColor} />
+    <title>LOOP</title>
+    <link rel="icon" type="image/svg+xml" href={faviconUrl} />
+    <style is:inline set:html={numFontFace + textFontFace}></style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1 class="sr-only">LOOP</h1>
+    </div>
+    <script is:inline set:html={bootSource} />
+    {SCRIPTS.map((file) => <script is:inline set:html={slimScript(clientModules[file])} />)}<script is:inline set:html={tailSource} /></body>
+</html>

@@ -29,7 +29,7 @@ ONE Astro project in `web/` builds to a single self-contained HTML file: no exte
 node scripts/build-web.mjs [--mode personal|example] [--locale es|en]   # or DATA_MODE/LOCALE env vars
 ```
 
-It writes `web/dist/<mode>/index.html`. Builds started at the same time run their Astro step one after another
+It writes `web/dist/<mode>/index.html` and, next to it, the data-free [sign-in page](#the-sign-in-page) `signin/index.html`. Builds started at the same time run their Astro step one after another
 (lock `.astro/build.lock`): Astro keeps its prerender chunks in one shared `.astro/.prerender`, so two concurrent builds
 would delete each other's chunks.
 
@@ -331,8 +331,31 @@ case but `401` the page is exactly as it was before the login existed.
   the field the moment the form is submitted and lives only in one local variable: never in storage, the state or a
   global. On success the page reloads, which loads the live data exactly as a normal load does.
 - **Sign-out** lives in the profile sheet (`HCAuth.signOut()`, `POST /api/auth/logout`), then the sheet opens.
-- Until the per-user page build (the multi-user work) the baked page itself is still served without a session; the login
-  protects the data APIs, not the static page.
+- The static page is not served without a session either: a visitor with no session gets the data-free
+  [sign-in page](#the-sign-in-page) instead ([`lan-services.md` → How a page is served](lan-services.md#how-a-page-is-served)).
+
+### The sign-in page
+
+The build has a SECOND output: `web/pages/signin.astro` → `signin/index.html` next to `index.html` (`--outdir` and every
+mode, the fixtures included). `scripts/refresh.mjs` (and `services/loop-web/refresh.sh`) publish it in every pass as
+`<site>/signin.html`; the data service shows it, through loop-web, to a visitor with NO session once a password exists
+(`services/loop-ingest/src/site-routes.js`). Why a second page of the same build and not a hand-written file: it is the same
+sign-in sheet as the page opens on a `401` (`client/signin.ts`, copy `I18N_SIGNIN`), bundled and hashed by the same CSP
+machinery, so there is one copy of the strings and one set of tests.
+
+- **Data-free by construction.** The file imports no env, bake, plan, profile, tab or avatar: only the design tokens and base
+  styles, the three client scripts (`lib-globals.ts`, `util.ts`, `signin.ts`), the sign-in and date copy, the fonts and the
+  favicon. One build serves every visitor: `web/test/signin-page.test.mjs` builds a personal page seeded with markers and
+  requires the sign-in page to be byte-for-byte the example build's.
+- **Language.** There is no user yet, so both copies are baked and the browser's language picks one (`es*` → Spanish, else
+  English; `<html lang>` follows) in a small boot script that defines `LOCALE`, `HC_CONST`, `I18N_SIGNIN` and `I18N_DATE`.
+- **Behaviour.** The sheet opens on the `401` of `GET /api/auth/session`; after a successful sign-in the page reloads and
+  loop-web serves that person's own page. A last inline script reloads once more (at most once every 15 s, so it can never
+  loop) if the session check says signed in or open mode (a sign-in in another tab, a password removed).
+- **Same rules as the page:** self-contained, no external reference, every script inline and in the CSP's `script-src` hashes
+  (`web/astro.config.mjs` post-processes every built `.html`), `connect-src 'self'`; no `unsafe-inline` for scripts.
+- Opened as a local file, or the example / demo build: nothing asks anything (`HC.lan()` is false), so the page is blank dark
+  with no sheet; it is not linked from anywhere.
 
 ## Page copy, brand & header
 

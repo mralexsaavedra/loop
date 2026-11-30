@@ -34,6 +34,7 @@ import { DEFAULT_USER_ID, machineUserId, isInstallOwner, USER_SCOPE_UNSUPPORTED 
 import { createAuthStore } from './auth-db.js'
 import { createAuthService } from './sessions.js'
 import { createAuthRoutes } from './auth-routes.js'
+import { createSiteRoutes, createSiteMarker } from './site-routes.js'
 
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 /** The environment (process.env, or a test's object). @typedef {Record<string, string | undefined>} Env */
@@ -174,7 +175,7 @@ const NO_ROUTES = { handle: async () => false }
  *   garminEnabled?: boolean, garminSync?: { runOnce: () => Promise<{ count: number }> } | null, garminAvailable?: () => boolean,
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
  *   foodRoutes: RouteModule, journalRoutes?: RouteModule, documentRoutes?: RouteModule, filesExportRoutes?: RouteModule,
- *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule,
+ *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule, siteRoutes?: RouteModule,
  *   identify: (req: Req) => Promise<{ userId: number } | null>,
  *   syncRoutes: { handleSync: (req: Req, res: Res, userId: number) => unknown, handleStatus: (req: Req, res: Res, userId: number) => Promise<void> },
  *   handleExport: (req: Req, res: Res, url: URL) => Promise<void>, handleStravaExport: (req: Req, res: Res, url: URL) => Promise<void>,
@@ -203,6 +204,8 @@ export function createHandler ({
   stravaAnnotateRoutes = NO_ROUTES,
   // POST /auth/login, /auth/logout, GET /auth/session (auth-routes.js)
   authRoutes = NO_ROUTES,
+  // GET /site: which file of the site folder a request is served (site-routes.js); loop-web's nginx obeys its X-Accel-Redirect
+  siteRoutes = NO_ROUTES,
   // who a PERSON's request acts for (sessions.js): an identity, or null = not signed in (401); every route a person
   // uses (/food, /journal, POST /sync, GET /sync/status) asks it; the bearer-token routes never do
   identify,
@@ -283,6 +286,7 @@ export function createHandler ({
       }
 
       if (await authRoutes.handle(req, res, url)) return
+      if (await siteRoutes.handle(req, res, url)) return
       if (await foodRoutes.handle(req, res, url)) return
       if (await journalRoutes.handle(req, res, url)) return
       if (await documentRoutes.handle(req, res, url)) return
@@ -538,7 +542,7 @@ async function main () {
   const { userRoots, userBuildDir } = container ? await import('../../../lib/user-paths.mjs') : { userRoots: null, userBuildDir: null }
   // the page build's output folder default, as scripts/refresh.mjs resolves it when HC_BUILD_DIR is unset
   const buildDirBase = path.resolve(String(process.env.HC_BUILD_DIR ?? '').trim() || path.join(os.tmpdir(), 'loop-build', 'personal'))
-  const roots = userRoots && userBuildDir ? { base: baseRoots, userRoots, userBuildDir, buildDirBase } : null
+  const roots = userRoots ? { base: baseRoots, userRoots, userBuildDir, buildDirBase } : null
 
   // On-demand refresh, sequence protocol: POST /sync assigns a sequence number,
   // kicks the (shared, never overlapping) Strava pull unless one succeeded in the
@@ -572,6 +576,19 @@ async function main () {
   })
   const { builder, statusFor, triggerFor } = builds
   const syncRoutes = createSyncRoutes({ status: syncStatus, statusFor, trigger: syncTrigger, triggerFor })
+  // Which file of the site folder a request is served (site-routes.js): loop-web's nginx proxies the page, status.json and the
+  // manuals here and obeys the answer. It asks the SESSION's identity only (never the run-credential-aware identify); a user whose
+  // page is not there yet gets their own build requested (none in the host's trigger-file mode: there is no per-user build there).
+  const siteRoutes = createSiteRoutes({
+    identify: (req) => auth.identify(req),
+    siteDir: build.siteDir,
+    requestBuild: (userId) => { builder?.request(statusFor(userId).currentSeq(), userId) },
+    allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
+  // the open-mode marker (nginx's fail-closed fallback) is kept only where this service owns the site folder: the container build
+  /** @type {ReturnType<typeof createSiteMarker> | null} */
+  const siteMarker = container ? createSiteMarker({ siteDir: build.siteDir, isOpen: () => auth.isOpen() }) : null
+  /** @type {{ stop: () => void } | null} */
+  let siteMarkerTimer = null
 
   // Food log (docs/nutrition-food-log.md): products, recipes, the daily log and a server-side Open Food Facts
   // lookup under /food/*. Unauthenticated and LAN-only like /sync (a static page cannot hold a
@@ -645,6 +662,7 @@ async function main () {
     syncRoutes,
     identify,
     authRoutes,
+    siteRoutes,
     handleExport,
     handleStravaExport,
     handleAthleteExport,
@@ -681,6 +699,11 @@ async function main () {
         : { event: 'auth_mode', mode: 'login_required' }))
     } catch (err) {
       console.error(JSON.stringify({ event: 'auth_mode_check_failed', message: /** @type {Error} */ (err).message }))
+    }
+    // the marker is decided BEFORE the first request: a stale one left by a crash is removed here, then kept in step (every 2 s)
+    if (siteMarker) {
+      await siteMarker.sync()
+      siteMarkerTimer = siteMarker.start({ intervalMs: 2000 })
     }
     await syncStatus.load() // never throws: a failed load is retried on the next status read
     // A seq handed out but never written (crash before the write) leaves the DB
@@ -727,7 +750,7 @@ async function main () {
   const shutdown = createShutdown({
     server,
     pool,
-    stop: () => { stravaLoop?.stop(); garminLoop?.stop(); builder?.stop() },
+    stop: () => { stravaLoop?.stop(); garminLoop?.stop(); builder?.stop(); siteMarkerTimer?.stop() },
     flush: () => Promise.race([triggerFor.flushAll(), new Promise((resolve) => setTimeout(resolve, 3_000).unref())])
   })
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, shutdown)

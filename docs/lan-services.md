@@ -132,7 +132,8 @@ the proxied routes answer `502` / `504` and the page itself is still served.
 ## The page and its data routes
 
 Both modes serve the same page with the same nginx configuration (`services/loop-web/nginx.conf.template`, copied
-unchanged into the `loop-web` image): gzipped (server level: the page, CSS / JS / JSON, ≥ 1 KB, level 5, `Vary`;
+unchanged into the `loop-web` image), and the page is served to a person only through the service's session check
+([how a page is served](#how-a-page-is-served)): gzipped (server level: the page, CSS / JS / JSON, ≥ 1 KB, level 5, `Vary`;
 the six proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`,
 `/ingest/health-auto-export`) are `gzip off` — their responses reflect request input next to stored data, a
 BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is rebuilt hourly AND on demand under a
@@ -314,12 +315,11 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     never a hash), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
-  - **Not safe yet to add a second user.** The server now builds and keeps a separate page per user
-    ([below](#per-user-data)), but the pages of ALL users are still served by `loop-web`'s nginx WITHOUT a session until the
-    next task (T4b: nginx serves each person only their own page): `/` is the owner's page and `/users/<id>/…` is reachable
-    by anyone who can reach the server, and the page has no signed-out screen of its own. Creating a second user, or
-    setting any password, does not protect any page yet, and the page's own calls (`/api/food/*` …) answer `401` from the
-    first password on. Use passwords and several users only to try the login routes and the per-user builds until T4b ships.
+  - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
+    `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
+    is still **per install** (not per user): the provider accounts (Strava, Garmin) and the install defaults (`HC_LOCALE`,
+    `HC_VERSION`); see [per-user data](#per-user-data). Only the page of the SESSION's user is ever sent; the API routes
+    behind it answer `401` without a session as before.
 - <a id="machine-tokens"></a>**Machine tokens (per user).** The clients that are not a person at the page (the iPhone Shortcut or
   Health Auto Export upload, a coach clone, the server's own refresh child) send `Authorization: Bearer <token>` and act
   for the user the token belongs to. Two kinds of token exist:
@@ -448,8 +448,79 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `files/users/…` and a symlink pointing into another user's tree are all refused (`400` / `404`). `npm run connect` and a
     client-mode `npm run sync` therefore work with any user's machine token and mirror that user's data only
     ([`data-pipeline.md` → Coach as a client](data-pipeline.md#coach-as-a-client-of-a-loop-server)).
-  - **Not done in this step** (the next task, T4b): the pages of all users are still served by `loop-web`'s nginx without a
-    session, so a second user is still not safe to add (see above).
+- <a id="how-a-page-is-served"></a>**How a page is served (each person only their own).** The pages contain health data, so
+  nginx no longer serves the site folder: the four paths a browser can ask for (`/` and `/index.html`, `/status.json`,
+  `/manuales/<file>.pdf`) are **proxied to the data service**, which decides who gets which file and answers with an
+  `X-Accel-Redirect`; nginx follows it into an **internal** location over the static site tree. The decision is in the
+  service (`services/loop-ingest/src/site-routes.js`, `GET /site` with `X-HC-Site: 1` and the matched path in
+  `X-HC-Site-Path`), so it is tested there; nginx only obeys.
+  - **The decision** (the session's identity, [login](#login-loops-own-accounts); the run credentials of the refresh children
+    are NOT a way to a page):
+    - open mode (no user has a password): the owner's file for everybody, `X-Accel-Redirect: /_open/<file>`, as before
+      logins existed;
+    - a session: `/_user/<file>` for user 1 (the site folder's root) and `/_user/users/<id>/<file>` for user `<id>` (their
+      own folder, the id from the database); the id of one user can never name another's tree;
+    - no session: the **sign-in page** (`/_user/signin.html`, below) for the page request, `401 {"error":"unauthenticated"}`
+      for `status.json` and a manual (never the owner's);
+    - a user whose page is not built yet (just created): a small constant HTML, `202`, "Your page is being prepared" in
+      English and Spanish, that reloads itself every 10 s, and ONE build request for that user (at most one a minute); never
+      the owner's page. The same small page is shown to a signed-out visitor while the sign-in page has not been
+      published yet. It holds no data and no script;
+    - the path is checked against an **allowlist** (`/`, `/index.html`, `/status.json`, a manual with the publisher's own
+      file-name pattern): `..`, encoded or absolute paths, double slashes, `users/…`, `signin.html`, the marker and
+      anything else is `404`, never a path the client chose into the tree;
+    - the database cannot answer: `503 {"error":"unavailable"}` (nginx then falls back only as below). Layers like the
+      other page routes: the Host allowlist (`421`), `X-HC-Site` (`403`), `GET` / `HEAD` only (`405`).
+    The service never sends a page itself, only the redirect header (no body, no type, no cache header): the one HTML it
+    writes is the constant "being prepared" text.
+  - **nginx** (`services/loop-web/nginx.conf.template`, pinned by `scripts/loop-web-config.test.mjs`): `= /`, `= /index.html`,
+    `= /status.json` and the manuals regex set `$hc_site_path` and `rewrite … last` into ONE internal proxy block,
+    `= /_hc/site` (GET only, the browser's cookie forwarded, its `Authorization` dropped, no body, its own rate budget
+    `hc_site`, 30 requests per second per address with a burst of 100, `gzip off`), which proxies to the service. Two
+    **internal** regex locations receive the redirect (`/_(open|user)/` + `index.html`, `status.json`, `signin.html`, or a
+    manual, optionally under `users/<digits>/`) and serve the file from the site folder with the seven security headers every
+    served file had, plus the cache headers below. `location /` is a `404`, so `/users/…`, `/signin.html`, the open-mode marker
+    and half-written temp files are not reachable by URL, with or without a session, and a request for `/_open/…` or
+    `/_user/…` itself is a `404` (internal). The `/api/*` routes, their headers and their rate limits are unchanged.
+  - **Open mode shows no difference to a browser:** the same URLs, bodies and response headers (`Cache-Control: no-cache`, or
+    `no-cache, no-store` for `status.json`, the same security headers, no `Vary` of ours); the template's header set is
+    checked against the previous one by the test. `/index.html` and the manuals keep working; a `POST` to the page is now
+    `403` (it was `405`), and files that happened to sit in the site folder without being the page (a half-written temp
+    file) are no longer served.
+  - **The sign-in page for a visitor without a session** is the page build's second output, `web/pages/signin.astro` →
+    `signin/index.html`, published by every refresh pass as `<site>/signin.html` ([`plan-page.md` → The sign-in
+    page](plan-page.md#the-sign-in-page)). It holds no data of anybody (a build seeded with markers gives the same bytes) and
+    shows the same sign-in sheet as the page does on a `401`; after a successful sign-in the browser reloads `/` and gets
+    that person's own page. It must exist before a password can: every pass writes it, including the boot pass; until the
+    first one has published it, a signed-out visitor gets the "being prepared" page.
+  - **Caching.** A response that is anybody's own is `Cache-Control: private, no-store` and `Vary: Cookie`: the page, status.json
+    and manuals of a signed-in person, and the sign-in page. No shared cache keeps them and the browser does not either, so a
+    sign-out followed by another person's sign-in in the same browser cannot show the first person's page. The open-mode set
+    keeps the old values (the page and manuals `no-cache`, status.json `no-cache, no-store`).
+  - <a id="when-the-service-is-down"></a>**When the service is down** nginx cannot tell who is asking, so it **fails closed**. The service keeps a marker file,
+    `<site>/.hc-open-mode`, that exists exactly while no user has a password (it writes it at start-up, after removing a stale
+    one, and checks every 2 s). nginx (`@hc_open_fallback`, after a `502` / `503` / `504` from the service) serves the owner's static files
+    only while the marker exists (so a single-user install keeps serving its page while the service restarts, as before), else
+    answers `503`. A login-required install never has the marker, so a service that is down never opens the owner's page.
+    **Residual risk:** if the service dies in the 2 seconds after the FIRST password is set from another process and before it
+    removes the marker, the marker stays until the service is back; and a password set while the service is not running
+    (for example `docker compose run`) leaves it until the service's next start. Set the first password while the server is
+    up, and check that `.hc-open-mode` is gone (`docker compose exec loop-server ls -a /site`). Only the container mode keeps the marker; in
+    host mode (below) there is none, so the page answers `503` whenever the service is down.
+  - **Upgrading:** `loop-web` and `loop-server` must be updated **together** (the compose file does): the new nginx asks a service
+    route that an old `loop-server` does not have, so the page would answer `404`. See
+    [`guides/upgrading.md`](guides/upgrading.md).
+  - **Host mode** (`services/loop-web` + `refresh.sh`): the same template and decision, but the service does not own the site
+    folder there, so there is no marker (`503` when the service is down), no per-user build (another user's page is never
+    built: its person gets the "being prepared" page; `POST /sync` answers `409 per_user_build_unsupported`) and the sign-in
+    page is published by `refresh.sh`. Passwords and several users need the container mode.
+  - Tests: `services/loop-ingest/test/site-routes.test.js` (the decision table, path validation, the marker),
+    `test/pg/site.pg.test.js` (real users and sessions, the operator script), `scripts/loop-web-config.test.mjs` (the template
+    and the e2e stand-in), `web/test/signin-page.test.mjs`, and `e2e/lan/multi-user.spec.mjs` (an isolated login-required stack).
+    **Not verifiable without nginx and a browser:** the template has only been checked statically; the CI Docker job must
+    start the `loop-web` image against `loop-server` with a password set and check the table above with `curl` (a visitor gets
+    the sign-in page, `/users/2/` and `/_open/index.html` are `404`, `status.json` `401`, each person's cookie their own page,
+    the service stopped gives `503`, and with no password `200`).
 
 
 ## Development / legacy host mode — `services/loop-web` + `services/loop-ingest`

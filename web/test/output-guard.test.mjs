@@ -41,10 +41,11 @@ test('example build is a single self-contained file with no external references'
   assert.equal(scan.hasAstroCidAttr, false, 'expected no data-astro-cid-* attributes (scoped <style> is banned)');
 });
 
-test('no _astro/ output directory sits alongside the built file', () => {
+test('no _astro/ output directory sits alongside the built files (the page and the sign-in page, signin/index.html)', () => {
   assert.ok(fs.existsSync(distDir), `missing build output directory ${distDir}`);
-  const entries = fs.readdirSync(distDir);
-  assert.deepEqual(entries, ['index.html'], `expected only index.html in ${distDir}, found: ${entries.join(', ')}`);
+  const entries = fs.readdirSync(distDir).sort();
+  assert.deepEqual(entries, ['index.html', 'signin'], `expected only index.html and signin/ in ${distDir}, found: ${entries.join(', ')}`);
+  assert.deepEqual(fs.readdirSync(path.join(distDir, 'signin')), ['index.html']);
 });
 
 // both subsets ship inline: "HC Num" (D-DIN Bold numerals, ~1.5 KB) and "HC Text" (Inter variable,
