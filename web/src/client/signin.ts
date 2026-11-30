@@ -70,7 +70,8 @@ type AuthState = { status: Status; username: string | null };
       '<div class="food-field"><label class="food-lbl" for="signin-user">' + esc(T.username) + '</label>' +
       '<input class="food-in" id="signin-user" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></div>' +
       '<div class="food-field"><label class="food-lbl" for="signin-pass">' + esc(T.password) + '</label>' +
-      '<input class="food-in" id="signin-pass" name="password" type="password" autocomplete="current-password" required></div>' +
+      '<div class="signin-pass"><input class="food-in" id="signin-pass" name="password" type="password" autocomplete="current-password" required>' +
+      '<button type="button" class="signin-eye" id="signin-eye" aria-pressed="false" aria-controls="signin-pass">' + esc(T.show) + '</button></div></div>' +
       '<small class="food-err signin-err" id="signin-err" role="alert"></small>' +
       '<div class="signin-go"><button type="submit" class="save-btn" id="signin-go">' + esc(T.submit) + '</button></div>' +
       '<p class="signin-foot">' + esc(T.help) + '</p></form></div>';
@@ -100,12 +101,23 @@ type AuthState = { status: Status; username: string | null };
       el.innerHTML = markup();
       sheet = el;
       part('signin-form').addEventListener('submit', submit);
+      part('signin-eye').addEventListener('click', function () { reveal(!shown, true); });
       document.body.appendChild(el);
     }
     sheet.hidden = false;
     lockPage();
     var u = part('signin-user');
     if (u && typeof u.focus === 'function') u.focus();
+  }
+  // show or hide what is typed in the password field; the text and the focus stay where they are
+  var shown = false;
+  function reveal(on: boolean, refocus: boolean) {
+    var pass = part('signin-pass'), eye = part('signin-eye');
+    shown = on;
+    pass.setAttribute('type', on ? 'text' : 'password');
+    eye.setAttribute('aria-pressed', on ? 'true' : 'false');
+    eye.textContent = on ? T.hide : T.show;
+    if (refocus && typeof pass.focus === 'function') pass.focus();
   }
   function reason(e: { code?: string } | null): string {
     var code = e && e.code && Object.prototype.hasOwnProperty.call(T.errors, e.code) ? e.code : 'generic';
@@ -116,6 +128,8 @@ type AuthState = { status: Status; username: string | null };
     if (busy) return;
     var user = part('signin-user'), pass = part('signin-pass'), err = part('signin-err'), go = part('signin-go');
     var name = String(user.value || ''), pw = String(pass.value || '');
+    // a shown password is hidden again before anything else happens (and stays hidden on the next attempt)
+    if (shown) reveal(false, false);
     pass.value = '';
     err.textContent = '';
     if (!name.trim() || !pw) {

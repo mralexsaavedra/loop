@@ -83,6 +83,15 @@ test('a signed-out visitor gets the sign-in page and no data of anybody', async 
   await page.locator('#signin-go').click();
   await expect(page.locator('#signin-err')).toHaveText(siEn.errors.invalid_credentials);
   await page.screenshot({ path: 'e2e/.results/shots/signin-phone-error.png' });
+  // the password can be shown while typing, and hidden again
+  await page.locator('#signin-pass').fill('a typed password');
+  await page.locator('#signin-eye').click();
+  await expect(page.locator('#signin-pass')).toHaveAttribute('type', 'text');
+  await expect(page.locator('#signin-eye')).toHaveText(siEn.hide);
+  await expect(page.locator('#signin-pass')).toBeFocused();
+  await page.screenshot({ path: 'e2e/.results/shots/signin-phone-shown.png' });
+  await page.locator('#signin-eye').click();
+  await expect(page.locator('#signin-pass')).toHaveAttribute('type', 'password');
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.screenshot({ path: 'e2e/.results/shots/signin-desktop.png' });
 });

@@ -38,6 +38,14 @@ export function memoryAuthStore () {
       const u = users.find((x) => x.username === username)
       return u ? { id: u.id, username: u.username, passwordHash: u.passwordHash } : null
     },
+    /** @param {number} userId @param {string} username */
+    async renameUser (userId, username) {
+      const u = users.find((x) => x.id === userId)
+      if (!u) return 'missing'
+      if (users.some((x) => x.username === username)) return 'taken'
+      u.username = username
+      return 'ok'
+    },
     async anyPassword () { calls.anyPassword++; return users.some((u) => u.passwordHash != null) },
     /** @param {number} userId @param {string} hash */
     async setPassword (userId, hash) {

@@ -24,6 +24,19 @@ export function createAuthStore (pool) {
       return rows[0] ? { id: Number(rows[0].id), username: rows[0].username, passwordHash: rows[0].password_hash } : null
     },
 
+    /** Changes ONLY the username of the user (sessions, tokens, credentials and data are keyed by the id, so nothing else moves).
+     * `taken` when another user has the name (the UNIQUE index decides, so two renames cannot both win), `missing` when there is no such user.
+     * @param {number} userId @param {string} username already folded by the caller @returns {Promise<'ok' | 'taken' | 'missing'>} */
+    async renameUser (userId, username) {
+      try {
+        const { rowCount } = await pool.query('UPDATE app_user SET username = $2 WHERE id = $1', [assertUserId(userId), username])
+        return (rowCount ?? 0) === 1 ? 'ok' : 'missing'
+      } catch (err) {
+        if (/** @type {{ code?: string }} */ (err).code === '23505') return 'taken'
+        throw err
+      }
+    },
+
     /** Whether any user can sign in (open mode is the opposite). @returns {Promise<boolean>} */
     async anyPassword () {
       const { rows } = await pool.query('SELECT EXISTS (SELECT 1 FROM app_user WHERE password_hash IS NOT NULL) AS any')

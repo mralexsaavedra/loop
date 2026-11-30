@@ -521,7 +521,6 @@
   margin: 0;
   border: 0;
   border-radius: 0;
-  box-shadow: none;
   background-image: linear-gradient(180deg, var(--ground-top) 0, var(--ground) 55%);
 }
 @media (min-width: 900px) {
@@ -566,7 +565,6 @@
   font-size: var(--fs-3xl);
   font-weight: 800;
   letter-spacing: calc(var(--label-track) * 5);
-  line-height: 1;
 }
 .signin-title {
   font-size: var(--fs-title-lg);
@@ -590,8 +588,10 @@
   background: var(--surface);
   font-size: var(--fs-input);
 }
-/* one ring, not a border and an outline: the shared focus outline sits on the field's own edge */
-.signin-form .food-in:focus-visible {
+/* one ring, not a border and an outline: the focus outline sits on the control's own edge */
+.signin-form .food-in:focus-visible,
+.signin-eye:focus-visible {
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .signin-form .food-in[aria-invalid="true"] {
@@ -612,4 +612,26 @@
   font-size: var(--fs-xs);
   line-height: 1.5;
   text-align: center;
+}
+/* the show / hide control sits inside the password field, on its right edge */
+.signin-pass {
+  position: relative;
+}
+.signin-pass .food-in {
+  padding-right: 108px;
+}
+.signin-eye {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  padding: 0 var(--sp-7);
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-label);
+  font-weight: var(--label-weight);
+  letter-spacing: var(--label-track);
+  text-transform: uppercase;
 }

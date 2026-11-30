@@ -184,12 +184,33 @@ person gets the same layout one level down, in `users/<id>/` under each of the t
 - After their Strava or Garmin step, press **Sync** in their page: [troubleshooting](troubleshooting.md) if a source
   stays empty.
 
+## Renaming or removing a person
+
+```sh
+docker compose exec loop-server node services/loop-ingest/scripts/user.js rename maria maria2
+docker compose exec -T loop-db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > backups/before-delete.dump
+docker compose exec loop-server node services/loop-ingest/scripts/user.js delete maria --dry-run
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js delete maria
+```
+
+- `rename` changes only the username. Their sessions, tokens, Strava and Garmin connections and data stay as they are, so a
+  person who is signed in is simply shown under the new name. A name that is already taken is refused.
+- `delete` removes the person and **everything** of theirs: every row in the database, then their folders `users/<id>/`
+  under the data root, the site folder and the files folder. **A delete cannot be undone.** Dump the database first (the
+  second command above) and keep the dump until you are sure.
+- `delete --dry-run` prints how many rows each table holds for that person and which folders it would remove, and deletes
+  nothing. Look at it first.
+- On a terminal, `delete` asks you to type the username again. With no terminal, add `--confirm maria` (the exact
+  username); without it, or with a different name, nothing is deleted.
+- The files folder is read-only in the default install, so its `users/<id>/` folder may not be removable: the tool
+  prints its path, you remove it by hand, and the exit code is still 0.
+- The first user (the owner of the install) is never deleted, and an unknown username is refused.
+- If the database part fails, nothing is deleted at all: the rows come back and no folder is touched.
+
 ## What is not there
 
 - **No self sign-up**, and no password reset from the page: the operator does it with the tool.
 - **No "connect Strava" button** in the page: the operator connects it with `strava` and `garmin` above.
-- **No command to delete a user** in this tool (it has `add`, `set-password`, `list`, `token` and the provider
-  commands only). To stop somebody signing in, reset their password to one nobody knows and revoke their tokens.
 - A host-mode install (the services run from a clone) does not support passwords or several people: use the images.
 
 ## Security notes
