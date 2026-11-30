@@ -8,6 +8,10 @@
  *   node scripts/user.js token add <username> [label]  issues a machine token for that user (shown ONCE, on stdout)
  *   node scripts/user.js token list <username>    id, label, created, last used, revoked (never a token or a hash)
  *   node scripts/user.js token revoke <id>        revokes a token at once (the next request with it is a 401)
+ *   node scripts/user.js strava <username> --client-id <id>   connects that user's own Strava API app and account (see below)
+ *   node scripts/user.js strava <username> --remove           removes their Strava credentials (the stored refresh token too)
+ *   node scripts/user.js garmin <username> [--expires YYYY-MM-DD]   stores that user's Garmin API key (read without echo)
+ *   node scripts/user.js garmin <username> --remove           removes their Garmin key
  *
  * In the loop-server image (docker/.env gives it the database settings):
  *     docker compose exec loop-server node services/loop-ingest/scripts/user.js list
@@ -20,6 +24,13 @@
  * bytes the database keeps only as a SHA-256: `token add` prints it once, alone, on stdout (everything else it says goes
  * to stderr, so `TOKEN=$(... token add andrea phone)` captures just the token); nothing can show it again, a lost one is
  * revoked and replaced. 12 to 256 characters; usernames are lowercase [a-z0-9._-], 1 to 64.
+ * Providers per user (docs/lan-services.md -> Strava and Garmin per user): `strava` prints the authorize URL of the given
+ * client id (the user's OWN Strava API app: an app may be limited to one athlete), reads the client secret and then the code
+ * Strava's redirect carries (or the whole redirected address) the same way a password is read, exchanges the code and stores the
+ * app and the refresh token for THAT user; `garmin` reads the key the same way. Neither secret nor code is ever an argument,
+ * printed or logged; piped, `strava` takes two lines (the client secret, then the code or redirected address) and `garmin` the
+ * key. A running server picks the change up at that user's next Sync or its next scheduled pull. The env values
+ * (STRAVA_CLIENT_ID / _CLIENT_SECRET / _REFRESH_TOKEN, GARMIN_API_KEY) stay the OWNER's (user 1) and are used only by them.
  * Setting the first password ends the open single-user mode: from then on the page needs a login (the running
  * server notices within a couple of seconds). Exit 0 = done, 1 = failed, 2 = bad usage.
  */
@@ -28,6 +39,10 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createAuthStore } from '../src/auth-db.js'
 import { createMachineTokenStore } from '../src/machine-token-db.js'
+import { createProviderCredentialStore } from '../src/provider-credentials-db.js'
+import { createTokenStore } from '../src/strava-db.js'
+import { garminKeyExpires } from '../src/garmin.js'
+import { authorizeUrl, extractCode, exchangeCode } from './strava-auth.js'
 import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
 import { createAuthService } from '../src/sessions.js'
 import { OPEN_MARKER } from '../src/site-routes.js'
@@ -41,9 +56,14 @@ export const USAGE = `Usage: node scripts/user.js <command>
   token add <username> [label]   issue a machine token for that user: printed once, alone, on stdout (label: up to 64 characters)
   token list <username>          the user's tokens: id, label, created, last used, revoked (never a token or a hash)
   token revoke <id>              revoke a token at once
+  strava <username> --client-id <id>   connect the user's OWN Strava API app: prints the authorize URL, then asks (without echo)
+                                       the client secret and the code (or the whole redirected address); piped: two lines
+  strava <username> --remove           remove the user's Strava credentials and refresh token
+  garmin <username> [--expires YYYY-MM-DD]   store the user's Garmin API key (asked without echo; piped: the whole input)
+  garmin <username> --remove           remove the user's Garmin key
   -h, --help                this help
 
-Usernames: lowercase letters, digits, dot, underscore, dash (1-64). Passwords: ${PASSWORD_MIN}-${PASSWORD_MAX} characters, never an argument.`
+Usernames: lowercase letters, digits, dot, underscore, dash (1-64). Passwords: ${PASSWORD_MIN}-${PASSWORD_MAX} characters, never an argument; neither is a client secret, an authorization code or a Garmin key.`
 
 const LABEL_MAX = 64
 
@@ -156,16 +176,134 @@ async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
   return 0
 }
 
+const SECRET_MAX = 4096
+
+/** A pasted secret value: trimmed, then non-blank, bounded, no whitespace or control character inside. @param {string} value @returns {string | null} */
+function cleanSecret (value) {
+  const v = value.trim()
+  return v.length >= 1 && v.length <= SECRET_MAX && !/[\s\u0000-\u001f\u007f]/.test(v) ? v : null
+}
+
+/**
+ * `strava | garmin <username> ...` (see the header). Secrets are read from the terminal without echo or from the piped stdin,
+ * never from an argument; nothing secret is printed. Messages never hold an argument.
+ * @param {'strava' | 'garmin'} provider @param {string[]} args after the command
+ * @param {import('../src/auth-db.js').AuthStore} store
+ * @param {{ credentials: Pick<ReturnType<typeof createProviderCredentialStore>, 'setStrava' | 'setGarmin' | 'remove'>,
+ *   tokenStoreFor: (userId: number) => import('../src/strava-db.js').TokenStore, fetchImpl: typeof fetch,
+ *   stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stderr: NodeJS.WritableStream, out: (line: string) => void }} io
+ * @returns {Promise<number>}
+ */
+async function providerCommand (provider, args, store, { credentials, tokenStoreFor, fetchImpl, stdin, stderr, out }) {
+  let remove = false
+  /** @type {string | null} */
+  let clientId = null
+  /** @type {string | null} */
+  let expiresArg = null
+  /** @type {string[]} */
+  const positional = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--remove') remove = true
+    else if (provider === 'strava' && a === '--client-id') {
+      const v = args[++i]
+      if (v === undefined) throw new UsageError('--client-id needs a value')
+      clientId = v
+    } else if (provider === 'strava' && a.startsWith('--client-id=')) clientId = a.slice('--client-id='.length)
+    else if (provider === 'garmin' && a === '--expires') {
+      const v = args[++i]
+      if (v === undefined) throw new UsageError('--expires needs a date')
+      expiresArg = v
+    } else if (provider === 'garmin' && a.startsWith('--expires=')) expiresArg = a.slice('--expires='.length)
+    else if (a.startsWith('-')) throw new UsageError(`${provider}: unknown option`)
+    else positional.push(a)
+  }
+  if (positional.length !== 1) throw new UsageError(`${provider} takes one argument: the username (a secret is never an argument)`)
+  const username = normalizeUsername(positional[0])
+  if (username == null) throw new UsageError('a username is lowercase letters, digits, dot, underscore or dash, 1 to 64 characters')
+  if (remove && (clientId !== null || expiresArg !== null)) throw new UsageError(`${provider} --remove takes no other option`)
+  if (!remove && provider === 'strava' && (clientId === null || !/^[A-Za-z0-9_-]{1,64}$/.test(clientId))) throw new UsageError('strava needs --client-id <id>: the id of the Strava API app (letters, digits, dash, underscore)')
+  /** @type {string | null} */
+  let expires = null
+  if (expiresArg !== null) {
+    expires = garminKeyExpires({ GARMIN_API_KEY_EXPIRES: expiresArg })
+    if (!expires) throw new UsageError('--expires is a calendar date, YYYY-MM-DD')
+  }
+
+  const user = await store.findUserByUsername(username)
+  if (!user) {
+    stderr.write(`no user ${username}: create it first with add ${username}\n`)
+    return 1
+  }
+  const label = provider === 'strava' ? 'Strava' : 'Garmin'
+  if (remove) {
+    const had = await credentials.remove(user.id, provider)
+    out(had ? `${label} ${provider === 'strava' ? 'removed' : 'key removed'} for ${username}` : `${username} had no ${label} ${provider === 'strava' ? 'credentials' : 'key'} stored`)
+    return 0
+  }
+
+  const tty = /** @type {import('node:tty').ReadStream} */ (/** @type {unknown} */ (stdin))
+  if (provider === 'garmin') {
+    const raw = stdin.isTTY ? await hiddenPrompter(tty, stderr)('Garmin API key: ') : await readPiped(stdin)
+    const apiKey = cleanSecret(raw)
+    if (!apiKey) throw new UsageError('the Garmin key is blank, too long or contains whitespace')
+    await credentials.setGarmin(user.id, { apiKey, expires })
+    out(`Garmin key stored for ${username}${expires ? ` (expires ${expires})` : ''}`)
+    return 0
+  }
+
+  // strava: the URL first (the secret is not needed to open it), then the two secrets
+  out(`1. Signed in to the Strava account of ${username}, open this URL and authorize:`)
+  out(authorizeUrl(/** @type {string} */ (clientId)))
+  out('2. The browser lands on a localhost page that will NOT load: that is expected. Copy the "code" value from its address bar (or the whole address).')
+  /** @type {string} */
+  let secretRaw
+  /** @type {string} */
+  let pasted
+  if (stdin.isTTY) {
+    const ask = hiddenPrompter(tty, stderr)
+    secretRaw = await ask('Client secret: ')
+    pasted = await ask('Paste the code (or the whole redirected URL): ')
+  } else {
+    const lines = (await readPiped(stdin)).split(/\r?\n/)
+    if (lines.length !== 2) throw new UsageError('piped input is two lines: the client secret, then the authorization code (or the whole redirected URL)')
+    ;[secretRaw, pasted] = lines
+  }
+  const clientSecret = cleanSecret(secretRaw)
+  if (!clientSecret) throw new UsageError('the client secret is blank, too long or contains whitespace')
+  const code = extractCode(pasted)
+  if (!code) {
+    stderr.write('no authorization code found in that input; nothing stored\n')
+    return 1
+  }
+  const exchanged = await exchangeCode({ clientId: /** @type {string} */ (clientId), clientSecret, code, fetchImpl })
+  if (!exchanged.ok) {
+    stderr.write(exchanged.noRefreshToken
+      ? 'Strava answered without a refresh token; nothing stored: run this again with a fresh code\n'
+      : `Strava refused the code (${exchanged.status}); nothing stored. A code is single-use and short-lived: run this again with a fresh one\n`)
+    return 1
+  }
+  // the refresh token first: a credential row without it would be a connected account that cannot pull; an orphan token is harmless
+  await tokenStoreFor(user.id).save(exchanged.refreshToken)
+  await credentials.setStrava(user.id, { clientId: /** @type {string} */ (clientId), clientSecret })
+  const athlete = [exchanged.athlete?.firstname, exchanged.athlete?.lastname].filter(Boolean).join(' ')
+  out(`Strava connected for ${username}${athlete ? ` (Strava athlete ${athlete})` : ''}; granted scopes: ${exchanged.scope ?? '(not reported)'}`)
+  out('A running server picks it up at that user\'s next Sync or its next scheduled pull.')
+  return 0
+}
+
 /**
  * Runs one command. `io` is injectable for the tests (`store` replaces the database one, so they need no database);
  * the entry point passes the real pool.
  * @param {string[]} argv the arguments after the script name
  * @param {{ pool?: import('../src/db.js').Queryable, store?: import('../src/auth-db.js').AuthStore, tokenStore?: import('../src/machine-token-db.js').MachineTokenStore, stdin: NodeJS.ReadableStream & { isTTY?: boolean }, stdout: NodeJS.WritableStream, stderr: NodeJS.WritableStream,
- *   params?: import('../src/password.js').ScryptParams, siteDir?: string | null }} io
+ *   params?: import('../src/password.js').ScryptParams, siteDir?: string | null,
+ *   credentialStore?: Pick<ReturnType<typeof createProviderCredentialStore>, 'setStrava' | 'setGarmin' | 'remove'>,
+ *   tokenStoreFor?: (userId: number) => import('../src/strava-db.js').TokenStore, fetchImpl?: typeof fetch }} io
  * `siteDir`: the site folder (container mode); `set-password` removes its open-mode marker (src/site-routes.js).
  * @returns {Promise<number>} the exit code
  */
-export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null }) {
+export async function run (argv, { pool, store: injected, tokenStore: injectedTokens, stdin, stdout, stderr, params, siteDir = null, credentialStore, tokenStoreFor, fetchImpl = fetch }) {
   const out = (/** @type {string} */ line) => stdout.write(line + '\n')
   try {
     const [command, ...rest] = argv
@@ -183,6 +321,15 @@ export async function run (argv, { pool, store: injected, tokenStore: injectedTo
       return 0
     }
     if (command === 'token') return await tokenCommand(rest, store, injectedTokens ?? (pool ? createMachineTokenStore(pool) : null), { out, stderr })
+    if (command === 'strava' || command === 'garmin') {
+      const db = /** @type {import('../src/db.js').Queryable | undefined} */ (pool)
+      if (!credentialStore && !db) throw new Error('run needs a pool or a credential store')
+      return await providerCommand(command, rest, store, {
+        credentials: credentialStore ?? createProviderCredentialStore(/** @type {import('../src/db.js').Queryable} */ (db)),
+        tokenStoreFor: tokenStoreFor ?? ((userId) => createTokenStore(/** @type {import('../src/db.js').Queryable} */ (db), userId)),
+        fetchImpl, stdin, stderr, out
+      })
+    }
     if (command !== 'add' && command !== 'set-password') throw new UsageError('unknown command')
     // exactly one argument, the username: a password given here is refused without being echoed
     if (rest.length !== 1) throw new UsageError(`${command} takes one argument: the username (the password is never an argument)`)

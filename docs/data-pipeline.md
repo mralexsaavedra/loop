@@ -476,7 +476,8 @@ token, base URL and keyset paging as `/export/strava`; the server side, the key 
 [`lan-services.md`](lan-services.md)) and rebuilds `workout-plans.csv`: what was planned vs what was done, per
 session (shown in the day sheet, [`detail-views.md`](detail-views.md)).
 
-- **Optional:** with no `GARMIN_API_KEY` on the server, `/export/garmin` answers `[]` and the sync keeps the
+- **Optional:** with no Garmin key for the token's user (the env `GARMIN_API_KEY` is the owner's; another user's is stored with
+  `scripts/user.js garmin <username>`), `/export/garmin` answers `[]` and the sync keeps the
   file as it is (none is created). No ingest token, an older ingest image (`404`), a `503` or a refused
   connection is a one-line note and exit 0, never a failed `npm run sync`, and the file is left untouched:
   stored plans stay.
@@ -592,7 +593,11 @@ owner documents, the annotate call) then acts for that person only. **A non-defa
 token saves it and `npm run sync` mirrors that user's `extract/`, `profile/`, `foodlog/`, `files/documents/` and
 `files/manuals/` into the clone's own flat data root (the clone never sees `users/`, and never another user's file: the
 server picks the root from the token, nothing in the request does). The owner's clone (the env `INGEST_TOKEN`) is unchanged.
-`POST /sync/strava|garmin` are still refused to another user's token (`403`, `user_scope_unsupported`) until providers are per user.
+**Providers are per user** ([`lan-services.md` → Strava and Garmin per user](lan-services.md#providers-per-user)): `POST /sync/strava|garmin`
+and the annotate call run that token user's own Strava / Garmin (`409 … not configured` when they have none). To set a person up, the operator
+runs `scripts/user.js strava <username> --client-id <their Strava app's id>` (it prints the authorize URL and asks for the client secret and
+the code without echo) and `scripts/user.js garmin <username> [--expires YYYY-MM-DD]` on the server; their data then syncs into their own rows
+and their own clone mirrors it.
 
 | `GET /export/files` answers | `npm run connect` |
 | --- | --- |

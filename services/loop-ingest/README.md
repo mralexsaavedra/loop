@@ -104,8 +104,9 @@ that user's id ([`docs/lan-services.md` → Data ownership](../../docs/lan-servi
   onboarding syncs keep working once a password exists, while the env token is no identity on those routes.
 
 What a token reaches: ingest, `/export/raw|strava|garmin|athlete`, `/documents/:kind`, `/export/files` and `/export/file` act
-for the token's user only. `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate` are install-wide
-(one provider account) and answer `403 {"error":"user_scope_unsupported"}` to every user but user 1.
+for the token's user only, and so do `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`: they
+run the token user's own Strava / Garmin (their own credentials, [below](#providers-per-user)) and answer the existing
+`409 {"error":"strava not configured"}` / `"garmin not configured"` to a user who has none.
 
 **The user script** (`scripts/user.js`; in the loop-server image, which carries the database settings:
 `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`):
@@ -661,10 +662,12 @@ payloads already in the local cache are re-parsed; send `waist` in centimetres (
 
 ## Strava
 
-Optional. Without `STRAVA_*` credentials the service runs Apple Health ingestion
+Optional. Without Strava credentials (the `STRAVA_*` values, which are **user 1's**, or a user's own, see
+[Providers per user](#providers-per-user)) the service runs Apple Health ingestion
 alone and `/sync/strava` answers `409`.
 
-When configured, activities are pulled every `STRAVA_SYNC_MINUTES` and upserted
+When configured, activities are pulled every `STRAVA_SYNC_MINUTES` (one scheduler walks every user that has Strava, one after
+the other) and upserted
 into `strava_activity` by id, read from Strava's `id_str` (ids can pass 2^53 from 2027-06-01, beyond what a
 JavaScript number holds exactly). Each run re-reads a seven-day overlap window, so an
 activity edited after upload — renamed, or given a description by the coach — is
@@ -684,10 +687,11 @@ still answers with its own error.
 Access tokens are refreshed in memory with a 60-second slack; callers that need one while a refresh is
 running (the activity pull, the athlete refresh, the HR backfill) wait for that same refresh. The refresh token
 is the durable credential, and Strava may **rotate** it on any refresh: the
-service stores the rotated value in the single-row `strava_token` table and
-prefers it over `STRAVA_REFRESH_TOKEN`, which stays the bootstrap for a fresh
+service stores the rotated value in the user's row of the `strava_token` table and
+prefers it over `STRAVA_REFRESH_TOKEN`, which stays the owner's bootstrap for a fresh
 database. If the stored token is rejected (for example after you re-authorized
-and put a new token in `.env`), the env token is tried once. A failing store
+and put a new token in `.env`), the env token is tried once (the owner's only: a user without
+the env bootstrap has none to fall back to). A failing store
 never blocks a refresh. The token is never returned by any endpoint or logged.
 A failed or rate-limited sync is logged and never takes the ingest endpoint
 down with it. Every Strava request times out after 15 s and one run stops after 200 pages (20,000 activities;
@@ -740,16 +744,54 @@ statement after 30 s.
 A `401` / `invalid_grant` in step 3 means the code was used or expired: repeat step 2. Revoke access any
 time at <https://www.strava.com/settings/apps>.
 
+### Providers per user
+
+One install serves several people, each with their OWN Strava and Garmin. A user's credentials are resolved in one place
+(`src/provider-sync.js`):
+
+1. **The user's own row** in `provider_credential` (`sql/025_provider_credential.sql`) wins. A Strava row holds that user's OWN
+   Strava API app (client id + secret: an app may be limited to one athlete, so nothing assumes a shared app); their rotating refresh
+   token keeps living in `strava_token`. A Garmin row holds their API key and, optionally, the expiry date.
+2. **The env values** (`STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REFRESH_TOKEN`, `GARMIN_API_KEY`,
+   `GARMIN_API_KEY_EXPIRES`) are the **owner's (user 1) only**: an install with just env values behaves exactly as before, and a
+   user other than 1 NEVER uses them. When a row wins for the owner, the env refresh token is not used either (it belongs to the env's
+   app).
+3. No row and not the owner: that user has no provider (`409 … not configured`, `stravaConfigured: false` in their status).
+
+There is no in-page OAuth callback (no new public route): the operator connects a user with the user script, which prints the
+authorize URL of the user's Strava app, reads the client secret and the pasted code **without echo** (or from a piped stdin), exchanges
+it and stores the app and the refresh token for THAT user:
+
+```bash
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js strava andrea --client-id 123456
+printf '%s\n%s\n' "$CLIENT_SECRET" "$CODE_OR_REDIRECT_URL" | docker compose exec -T loop-server node services/loop-ingest/scripts/user.js strava andrea --client-id 123456
+docker compose exec -it loop-server node services/loop-ingest/scripts/user.js garmin andrea --expires 2031-06-30
+docker compose exec loop-server node services/loop-ingest/scripts/user.js strava andrea --remove    # also garmin andrea --remove
+```
+
+The Strava app must list `localhost` as its authorization callback domain, as for the owner. Secrets are never an argument and never
+printed or logged. `strava <user> --remove` also deletes that user's stored refresh token (for the owner it returns them to the env
+values; re-run `strava-auth.js` if the env refresh token is stale). The server notices a changed row at that user's next Sync or its
+next scheduled pull (the sync object of a user is built lazily and rebuilt when their row changes). The secrets sit in the database
+in clear (like the rotated refresh token always did): protect backups like the rest of the database. They are never sent to the page
+build, a log, an error or `/sync/status` (which carries only `stravaConfigured`, `garminConfigured` and the Garmin expiry date, per user).
+
+Schedulers: ONE per provider (Strava every `STRAVA_SYNC_MINUTES`, Garmin every `GARMIN_SYNC_MINUTES`) walks the users that have
+credentials, one after the other (never two pulls of one provider at once); one user's failure is logged (`strava_sync_failed` /
+`garmin_sync_failed`, with the user id and a coarse code or message, never a credential) and the next user still runs. `POST /sync`
+pulls the **session user's** providers (each user's own 5-minute cooldown); the HR-stream backfill budget and the athlete refresh are
+per user.
+
 ## Garmin
 
-Optional. Without `GARMIN_API_KEY` nothing changes: no Garmin loop, `/sync/status` says `garminConfigured: false`,
+Optional. Without a Garmin key (`GARMIN_API_KEY`, the owner's, or a user's own, [Providers per user](#providers-per-user)) nothing changes: no Garmin loop, `/sync/status` says `garminConfigured: false`,
 `GET /export/garmin` answers `200 []` and `POST /sync/garmin` `409`. It feeds the plan page's **planned workout vs
 what was done** per session (Garmin Connect Personal API; the client side is `docs/data-pipeline.md`).
 
 - **The key.** Create a personal API key at <https://connect.garmin.com/app/settings/personalApiToken> and put it in
-  `GARMIN_API_KEY` (`docker/.env` on a loop-server install, then `docker compose up -d`). It lives in the server's
-  environment only: never logged, never stored in the database, never in an error (it is scrubbed), never passed
-  to the page build (not in `builder.js`'s child allowlist). The service exchanges it for a short-lived access token
+  `GARMIN_API_KEY` (`docker/.env` on a loop-server install, then `docker compose up -d`; the owner's) or, for any user, store it with
+  `scripts/user.js garmin <username>` ([Providers per user](#providers-per-user)). It is never logged, never in an error (it is
+  scrubbed), never passed to the page build (not in `builder.js`'s child allowlist), never in `/sync/status`. The service exchanges it for a short-lived access token
   (`POST /personalapitoken-service/personal-api/personal-api-key/token`, `Authorization: ApiKey <key>`), kept in
   memory and re-obtained 60 s before it runs out (23 h when Garmin does not say); a data call answered `401` gets
   one fresh token and one retry.
@@ -759,7 +801,8 @@ what was done** per session (Garmin Connect Personal API; the client side is `do
   data call still refused with a fresh token) is recorded as `lastGarminError: "garmin_auth"` and the page shows
   the Garmin item as failing: create a new key, replace both values, `docker compose up -d`. Other failures are
   `garmin_network` (Garmin unreachable, a 15 s timeout) or `garmin_other`.
-- **The loop.** Every `GARMIN_SYNC_MINUTES` (default 60, 1-10080; checked only when the key is set), plus `POST /sync`
+- **The loop.** Every `GARMIN_SYNC_MINUTES` (default 60, 1-10080; checked only when the env key is set; one scheduler walks every user
+  with a key), plus `POST /sync`
   (under the same 5 min cooldown as Strava, its own last success) and `POST /sync/garmin`, all sharing ONE in-flight
   run. A run walks the activity list newest first (pages of 100, at most 100 pages) and upserts every page into
   `garmin_activity` as it arrives. Until one full walk of the history has finished, every run walks it all (so a

@@ -89,10 +89,14 @@ published).
   `docker compose up -d`, then `docker compose exec loop-server node services/loop-ingest/scripts/strava-auth.js --print`:
   it asks for the code and prints the `STRAVA_REFRESH_TOKEN=...` line for `docker/.env` (the image writes no file);
   `docker compose up -d` again ([`services/loop-ingest/README.md` → Getting the Strava credentials](../services/loop-ingest/README.md#getting-the-strava-credentials-once-5-minutes)).
+- **Another person's Strava and Garmin** (multi-user): each person has their own, stored per user with the user script, no env
+  values: `docker compose exec -it loop-server node services/loop-ingest/scripts/user.js strava <username> --client-id <their Strava
+  app's id>` (prints the authorize URL, asks for the client secret and the code without echo) and `... garmin <username> [--expires
+  YYYY-MM-DD]`; `--remove` ends one. The env values below are the owner's only ([Strava and Garmin per user](#providers-per-user)).
 - **Garmin (optional).** Create a personal API key at <https://connect.garmin.com/app/settings/personalApiToken>, put
   it in `docker/.env` as `GARMIN_API_KEY` with the expiry date Garmin shows as `GARMIN_API_KEY_EXPIRES` (`YYYY-MM-DD`;
   a key lasts at most a year), optionally `GARMIN_SYNC_MINUTES` (default 60), then `docker compose up -d`. The key stays
-  in `loop-server`'s environment only (never in the database, a log, an error or the page build's environment);
+  in `loop-server`'s environment (the owner's; another user's is stored with the user script) and never in a log, an error or the page build's environment;
   `curl -s localhost:8088/sync/status` then shows `"garminConfigured":true` and, after the first pull, `lastGarminOkAt`
   ([Garmin](#garmin) below). Without the key nothing changes.
 - **Same-host rule.** The container names (`loop-db`, `loop-web`), the database volume (`loop-db-data`) and `loop-net`
@@ -234,7 +238,19 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   activity can not block the rest. Rollout: `docker compose up -d --build loop-ingest` (runs the
   idempotent `sql/008_strava_hr.sql` and `sql/009_strava_hr_retry.sql`), then `npm run sync` once the
   backfill has run.
-- <a id="garmin"></a>**Garmin.** Optional (`GARMIN_API_KEY`), apart from Strava in every way: its own loop
+- <a id="providers-per-user"></a>**Strava and Garmin per user.** Each user syncs with their OWN credentials. A user's row in
+  `provider_credential` (`sql/025`: their own Strava API app, client id + secret, or their Garmin key and expiry; written only by
+  `scripts/user.js strava|garmin <username>`) wins; the env values (`STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`,
+  `STRAVA_REFRESH_TOKEN`, `GARMIN_API_KEY`, `GARMIN_API_KEY_EXPIRES`) are the **owner's (user 1) only**, so an install with env
+  values alone changes nothing and a non-owner never uses them; a user with neither has no provider. One sync object per user with
+  credentials (built on first use, rebuilt when their row changes) and ONE scheduler per provider that walks those users in turn
+  (never two pulls of one provider at once; one user's failure never stops the next). `POST /sync` pulls the session user's providers;
+  `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate` act for the token's user (`409 … not configured`
+  when they have none); `/sync/status` reports `stravaConfigured`, `garminConfigured` and `garminKeyExpires` per user; `/healthz`'s
+  `degraded` and `strava` / `garmin` flags describe the owner's. The secrets are never in an argument, a log, an error, a status or
+  the page build; they sit in the database in clear, so protect backups like the rest of it. Setup and `--remove`:
+  [`services/loop-ingest/README.md` → Providers per user](../services/loop-ingest/README.md#providers-per-user).
+- <a id="garmin"></a>**Garmin.** Optional (`GARMIN_API_KEY` for the owner, or a user's own key, [above](#providers-per-user)), apart from Strava in every way: its own loop
   (`GARMIN_SYNC_MINUTES`, default 60), its own guard (the timer, `POST /sync` under the same 5 min cooldown, and the
   bearer `POST /sync/garmin` share one run), its own status row (`garmin_sync_state`) and its own optional migration
   group (`sql/015_garmin.sql`; a failure leaves Garmin off and its routes at `503`). A run pulls the activity list
@@ -258,7 +274,7 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   (`{"event":"auth_mode","mode":"open",…}`). As soon as any user has a password, those routes need a session
   everywhere (`401 {"error":"unauthenticated"}` without one) and act on the session's user, so a user's session never
   reads or writes another user's food log, journal, settings or sync status (`GET /sync/status` answers the session's own
-  freshness; `POST /sync` is still one shared page rebuild per install, it returns only a sequence number). The answer
+  freshness; `POST /sync` is that user's own page rebuild and pull of THEIR providers, it returns only a sequence number). The answer
   is cached so a request is not a second query: an "open" answer for at most 2 s (so a password set by the script, a
   separate process, ends open mode within 2 s; setting one inside the server's own process drops it at once), a
   "login required" answer for the life of the process; a failing check is a `500`, never an open door. Bearer-token
@@ -317,8 +333,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
     `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
-    is still **per install** (not per user): the provider accounts (Strava, Garmin) and the install defaults (`HC_LOCALE`,
-    `HC_VERSION`); see [per-user data](#per-user-data). Only the page of the SESSION's user is ever sent; the API routes
+    is still **per install** (not per user): the install defaults (`HC_LOCALE`, `HC_VERSION`); the provider accounts are per user
+    ([Strava and Garmin per user](#providers-per-user)); see [per-user data](#per-user-data). Only the page of the SESSION's user is ever sent; the API routes
     behind it answer `401` without a session as before.
 - <a id="machine-tokens"></a>**Machine tokens (per user).** The clients that are not a person at the page (the iPhone Shortcut or
   Health Auto Export upload, a coach clone, the server's own refresh child) send `Authorization: Bearer <token>` and act
@@ -353,11 +369,11 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   - **What a token can reach.** `POST /ingest/health-auto-export`, `GET /export/raw`, `/export/strava`, `/export/garmin`,
     `/export/athlete`, `GET` / `PUT /documents/:kind` act for the token's user only (the same automation name, activity id or
     document kind of two users never meets), and so do `GET /export/files` and `GET /export/file` (the token user's own
-    data root and files folder, [below](#per-user-data)). **Still user 1 only**, because the provider accounts are per install
-    until per-user providers: `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`. Another
-    user's token on these answers `403 {"error":"user_scope_unsupported"}` after the token itself is accepted, and touches
-    nothing: no sync runs, nothing is written to Strava. User 1's database tokens and the env token behave as before. The
-    server's own refresh child holds a run credential, user 1's too ([below](#per-user-data)).
+    data root and files folder, [below](#per-user-data)). `POST /sync/strava`, `POST /sync/garmin` and `POST /strava/activities/:id/annotate`
+    act for the token's user too: their own Strava / Garmin credentials ([above](#providers-per-user)), their own activity rows; a token
+    whose user has no such provider gets `409 {"error":"strava not configured"}` (`"garmin not configured"`) and nothing runs or is
+    written to Strava. User 1's database tokens and the env token behave as before. The server's own refresh child holds a run
+    credential, user 1's too ([below](#per-user-data)); a run credential is `GET` / `HEAD` only, so it never starts a sync.
 - <a id="tenancy"></a>**Data ownership (tenancy).** The database is multi-tenant, although an install still serves one
   person (`HC_INSTANCE` is unchanged, and so is every route in open mode). `app_user` (`id`, `username`, `created_at`) lists the
   people; user 1 (`owner`) is created by `sql/016_tenancy_core.sql` and owns everything stored before it. Every
@@ -435,9 +451,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `refresh.mjs`'s own step timeouts, so a slow build delays the others by at most that. The `refresh.mjs` lock is keyed by
     the site dir, so it is per user (two users never wait on each other's lock; the single builder serialises them).
   - **Per user:** `trigger_seq`, the click coalescing, `GET /sync/status` (the session's user), `status.json` (`processedSeq`
-    of that user's last publish), the Health import (`<files>/import`), the device manuals (`<files>/manuals` into
-    `<site>/manuales`) and `import-state.json`. **Still install-wide:** the provider accounts (Strava, Garmin: `POST /sync/strava`,
-    `/sync/garmin`, annotate answer 403 to another user's token; a user other than 1 pulls no provider) and the install's
+    of that user's last publish), the Strava / Garmin credentials and syncs, the Health import (`<files>/import`), the device manuals (`<files>/manuals` into
+    `<site>/manuales`) and `import-state.json`. **Still install-wide:** the install's
     defaults (`HC_LOCALE`, `HC_VERSION`). Without container mode (the host's trigger file) there is one rebuild for the whole
     install, so another user's `POST /sync` answers `409 {"error":"per_user_build_unsupported"}`.
   - **`GET /export/files` and `GET /export/file`** serve the **token user's own** data root and files folder (the env token
