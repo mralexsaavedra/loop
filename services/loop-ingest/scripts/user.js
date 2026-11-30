@@ -601,8 +601,13 @@ async function main () {
   try {
     // the server's own default (src/builder.js DEFAULT_SITE_DIR); outside the container the folder has no marker and nothing happens
     const siteDir = String(process.env.HC_SITE_DIR ?? '').trim() || '/site'
-    const { dataDir, filesDir } = buildConfig(process.env)
-    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir, roots: { dataDir, filesDir, siteDir } })
+    // the folder roots only for `delete`: no other command may come to depend on the server's build settings
+    let roots = null
+    if (process.argv[2] === 'delete') {
+      const { dataDir, filesDir } = buildConfig(process.env)
+      roots = { dataDir, filesDir, siteDir }
+    }
+    return await run(process.argv.slice(2), { pool, stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, siteDir, roots })
   } finally {
     await pool.end()
   }

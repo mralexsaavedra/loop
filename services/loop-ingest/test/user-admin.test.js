@@ -394,3 +394,14 @@ test('delete: a root that is not an absolute path is refused BEFORE anything is 
   assert.ok(await store.findUserByUsername('maria'), 'the user is still there')
   assert.ok(fs.existsSync(path.join(roots.dataDir, 'users', '2')), 'and so are their folders')
 })
+
+test('delete: --confirm=<name> is the same confirmation as --confirm <name>', async (t) => {
+  const roots = installRoots(scratch(t))
+  const { store, user } = harness({ roots })
+  await user(['add', 'maria'])
+  assert.equal((await user(['delete', 'maria', '--confirm=mario'])).code, 2)
+  assert.ok(await store.findUserByUsername('maria'))
+  const r = await user(['delete', 'maria', '--confirm=maria'])
+  assert.equal(r.code, 0, r.err)
+  assert.equal(await store.findUserByUsername('maria'), null)
+})

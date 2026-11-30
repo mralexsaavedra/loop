@@ -4418,7 +4418,7 @@
   "|||.signin-form .food-in:focus-visible, .signin-eye:focus-visible|||outline": "2px solid var(--accent)",
   "|||.signin-form .food-in:focus-visible, .signin-eye:focus-visible|||outline-offset": "-2px",
   "|||.signin-pass|||position": "relative",
-  "|||.signin-pass .food-in|||padding-right": "92px",
+  "|||.signin-pass .food-in|||padding-right": "108px",
   "|||.signin-eye|||position": "absolute",
   "|||.signin-eye|||top": "0",
   "|||.signin-eye|||right": "0",
