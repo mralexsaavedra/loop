@@ -6,6 +6,7 @@ import { machineUserId } from '../src/tenancy.js'
 
 const ENV = 'e'.repeat(64)
 /** @param {string | undefined} authorization @param {string} [method] @param {string} [url] @returns {import('node:http').IncomingMessage} */
+/** @param {string} [authorization] @param {string} [method] @param {string} [url] */
 const req = (authorization, method = 'GET', url = '/export/raw') => /** @type {import('node:http').IncomingMessage} */ (/** @type {unknown} */ ({ method, url, headers: authorization === undefined ? {} : { authorization }, socket: { remoteAddress: '127.0.0.1' } }))
 
 test('a run credential is hcr_ + 43 base64url characters, different every time, and the store keeps only a hash', () => {

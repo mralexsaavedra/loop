@@ -195,8 +195,8 @@ test('two users click: each builds ONLY their own site dir from ONLY their own d
     assert.equal(readJson(path.join(t.base.siteDir, 'status.json')).processedSeq, 42)
 
     // GET /sync/status: each session reads its own sequence
-    const s1 = await (await t.call('owner', '/sync/status')).json()
-    const s2 = await (await t.call('andrea', '/sync/status')).json()
+    const s1 = /** @type {any} */ (await (await t.call('owner', '/sync/status')).json())
+    const s2 = /** @type {any} */ (await (await t.call('andrea', '/sync/status')).json())
     assert.equal(s1.triggerSeq, 42)
     assert.equal(s2.triggerSeq, 8)
     assert.equal(s1.lastTriggerError, null)
@@ -238,7 +238,7 @@ test('the child\'s calls back into the server act for ITS user: the owner\'s chi
     assert.equal(t.runCredentials.size(), 0)
     const dead = await fetch(`${t.url}/export/files`, { headers: { authorization: `Bearer ${token}` } })
     assert.equal(dead.status, 401)
-    const who = await (await fetch(`${t.url}/food/whoami`, { headers: { authorization: `Bearer ${token}` } })).json()
+    const who = /** @type {any} */ (await (await fetch(`${t.url}/food/whoami`, { headers: { authorization: `Bearer ${token}` } })).json())
     assert.equal(who.userId, null, 'not signed in, and never open mode\'s user 1')
     // and no log line carries it
     assert.ok(t.logs.every((l) => !l.includes(token)))
@@ -256,7 +256,7 @@ test('everybody clicks at once: builds never overlap, each user is built once fo
     assert.equal(events.length, 3)
     assert.deepEqual(events.map((l) => JSON.parse(l).seq).sort((a, b) => a - b), [1, 8, 42])
     // dad's build failed: their status says so, nobody else's does, and the others published
-    const dad = await (await t.call('dad', '/sync/status')).json()
+    const dad = /** @type {any} */ (await (await t.call('dad', '/sync/status')).json())
     assert.equal(dad.lastTriggerError, 'build')
     assert.equal(dad.lastTriggerErrorSeq, 1)
     assert.equal(dad.triggerSeq, 1)
@@ -264,14 +264,14 @@ test('everybody clicks at once: builds never overlap, each user is built once fo
     assert.equal(readJson(path.join(siteDad, 'status.json')).error, 'build')
     assert.equal(fs.existsSync(path.join(siteDad, 'index.html')), false)
     for (const [who, id, seq] of /** @type {[string, number, number][]} */ ([['owner', 1, 42], ['andrea', 2, 8]])) {
-      const st = await (await t.call(who, '/sync/status')).json()
+      const st = /** @type {any} */ (await (await t.call(who, '/sync/status')).json())
       assert.equal(st.lastTriggerError, null, who)
       assert.equal(st.triggerSeq, seq, who)
       assert.equal(readJson(path.join(userRoots(t.base, id).siteDir, 'status.json')).processedSeq, seq, who)
       assert.equal(fs.readFileSync(path.join(userRoots(t.base, id).siteDir, 'index.html'), 'utf8'), `<html>weight of user ${id}\n</html>`)
     }
     // a later click of dad is their own next number
-    assert.equal((await (await t.call('dad', '/sync', 'POST')).json()).seq, 2)
+    assert.equal((/** @type {any} */ (await (await t.call('dad', '/sync', 'POST')).json())).seq, 2)
     await settle(t, 3) // inside the one-write-per-minute window the click is only numbered (deferred): no fourth build starts here
   } finally { await t.close() }
 })

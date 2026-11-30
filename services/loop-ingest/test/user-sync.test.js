@@ -56,7 +56,8 @@ test('two users click: each gets the next number of THEIR OWN sequence, the buil
   assert.deepEqual(b.body, { ok: true, seq: 8, coalesced: false, strava: 'disabled' })
   // a second click of user 2 coalesces onto user 2's pending seq (user 1's click has nothing to do with it)
   const c = triggerFor(2).handle()
-  assert.equal(c.body.seq === 8 || c.body.deferred === true, true)
+  const body = /** @type {{ seq: number, deferred?: boolean }} */ (c.body)
+  assert.equal(body.seq === 8 || body.deferred === true, true)
   await Promise.all([a.done, b.done])
   assert.deepEqual(written.sort(), [[1, 42], [2, 8]])
   // each user's number is persisted on their own row
@@ -97,6 +98,7 @@ test('without per-user builds (the host trigger file) another user\'s Sync is re
 test('flush: flushes every trigger that was created (the owner\'s and each user\'s), never throws', async () => {
   const { triggerFor, defaultTrigger, statusFor } = compose()
   await statusFor(2).load()
+  /** @type {number[]} */
   const flushed = []
   const t2 = triggerFor(2)
   t2.flush = async () => { flushed.push(2) }

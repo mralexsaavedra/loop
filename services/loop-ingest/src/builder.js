@@ -112,6 +112,7 @@ export function createRefreshSpawner ({ script = DEFAULT_REFRESH_SCRIPT, env = p
   return function spawnRefresh (seq, userId) {
     const forUser = userId ?? ownerId
     const extra = forUser !== undefined && userEnv ? userEnv(forUser) : null
+    /** @type {NodeJS.ProcessEnv} */
     let runEnv = childEnv
     let revoke = () => {}
     if (extra && !credentials) throw new Error('a per-user build needs a run credential store')

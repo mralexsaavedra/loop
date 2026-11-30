@@ -128,7 +128,7 @@ test('the env token itself is not an identity on the person routes: 401 once a p
     try {
       const r = await fetch(`${t.url}/food/settings`, { headers: { 'x-hc-food': '1', authorization: `Bearer ${ENV_TOKEN}` } })
       assert.equal(r.status, passwords ? 401 : 200)
-      if (!passwords) assert.equal((await r.json()).settings.goal, 'owner-goal')
+      if (!passwords) assert.equal(/** @type {any} */ (await r.json()).settings.goal, 'owner-goal')
     } finally { await t.close() }
   }
 })
