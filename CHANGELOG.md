@@ -4,6 +4,12 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.11.1] - 2026-11-30
+
+- **Deleting a person while the server is busy leaves nothing behind.** A page build that was already waiting for that
+  person could run after `user.js delete` and put an (empty) data folder back. The server now skips a waiting build of
+  a person who no longer exists, and removes what a build in progress leaves.
+
 ## [1.11.0] - 2026-11-30
 
 - **Rename a person.** `user.js rename <old> <new>` changes only the name they sign in with; their data, their open
