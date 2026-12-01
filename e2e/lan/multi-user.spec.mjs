@@ -162,6 +162,8 @@ async function openPeople(page) {
 test('the admin adds a person and makes a one-time password link; the person chooses a password with it and signs in', async ({ page, pageErrors }) => {
   await postponeOnboarding(page);
   pageErrors.allow(/status of 401/);
+  // the spent link, used again on purpose below
+  pageErrors.allow(/status of 410/);
   await page.goto(`${base}/`);
   await signIn(page, 'owner', OWNER_PW);
   await expect(page.locator('#act-btn')).toBeVisible({ timeout: 240_000 });
