@@ -218,11 +218,31 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js de
 - Puedes borrar a una persona con el servidor en marcha, también mientras se construye su página: el servidor no arranca
   una construcción que la estuviera esperando y elimina lo que deje una construcción en curso.
 
+## Desde la página: Personas, enlaces de contraseña y el modo entrenador
+
+Desde la 1.12.0 el primer usuario de la instalación es su **administrador**, y casi todo lo anterior se puede hacer
+desde la página en vez de con una terminal.
+
+- **Personas.** El administrador abre su perfil → **Personas** → **Gestionar**. Ahí añade a una persona, la renombra o
+  la borra, crea tokens de máquina (se muestran una vez: cópialo en ese momento) y conecta el Strava propio de esa
+  persona (su id de cliente, luego el enlace de autorización, luego el secreto de cliente y el código) y su clave de
+  Garmin.
+- **Enlace de contraseña.** En el panel de una persona, **Enlace de contraseña** crea un enlace que sirve una vez y
+  durante 48 horas. Se lo envías; lo abre y elige su propia contraseña. Un enlace nuevo anula el anterior.
+- **Modo entrenador.** Cada persona puede activar **Compartir con mi entrenador** en su perfil (apagado por defecto).
+  El administrador ve entonces **Ver su página** en el panel de esa persona: la página se abre en solo lectura bajo una
+  barra con el botón **Volver a mi página**. Mientras se mira no se puede cambiar nada, y la persona puede dejar de
+  compartir cuando quiera, lo que termina la vista.
+- Otro administrador: `user.js admin <username> on` (y `off`; al único administrador no se le puede quitar). Compartir
+  en nombre de alguien que te lo ha pedido: `user.js share <username> on`.
+
+Quien administra la instalación siempre puede leer la base de datos: el interruptor de compartir trata de lo que la
+página enseña y a quién, no es una barrera frente al operador.
+
 ## Lo que no existe
 
-- **No hay registro propio**, ni restablecimiento de contraseña desde la página: lo hace el operador con la
-  herramienta.
-- **No hay botón "conectar Strava"** en la página: el operador lo conecta con `strava` y `garmin`, como arriba.
+- **No hay registro propio**: un administrador añade a cada persona. Una contraseña olvidada se resuelve con un enlace
+  de contraseña nuevo del administrador (o con `set-password`).
 - Una instalación en modo host (los servicios se ejecutan desde un clon) no admite contraseñas ni varias personas: usa
   las imágenes.
 
