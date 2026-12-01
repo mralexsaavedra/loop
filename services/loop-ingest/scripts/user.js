@@ -52,11 +52,11 @@ import { createMachineTokenStore } from '../src/machine-token-db.js'
 import { createProviderCredentialStore } from '../src/provider-credentials-db.js'
 import { garminKeyExpires } from '../src/garmin.js'
 import { authorizeUrl, extractCode, exchangeCode } from './strava-auth.js'
-import { newMachineToken, hashMachineToken } from '../src/machine-tokens.js'
+import { TOKEN_LABEL_MAX, validTokenLabel, issueMachineToken, deleteUserEverywhere } from '../src/user-admin.js'
 import { createAuthService } from '../src/sessions.js'
 import { OPEN_MARKER } from '../src/site-routes.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
-import { createUserEraser, removeUserFolders, assertRoots } from '../src/user-delete.js'
+import { createUserEraser, assertRoots } from '../src/user-delete.js'
 import { userRoots, OWNER_USER_ID } from '../../../lib/user-paths.mjs'
 
 export const USAGE = `Usage: node scripts/user.js <command>
@@ -84,7 +84,6 @@ export const USAGE = `Usage: node scripts/user.js <command>
 
 Usernames: lowercase letters, digits, dot, underscore, dash (1-64). Passwords: ${PASSWORD_MIN}-${PASSWORD_MAX} characters, never an argument; neither is a client secret, an authorization code or a Garmin key.`
 
-const LABEL_MAX = 64
 
 /** A usage failure: exit 2, the message is safe to print (it never holds an argument). */
 class UsageError extends Error {}
@@ -215,9 +214,8 @@ async function tokenCommand ([sub, ...args], store, tokens, { out, stderr }) {
   }
   const label = args[1] ?? ''
   // a label is shown in `token list`, one line per token: printable, no tab or newline
-  if (label.length > LABEL_MAX || /[\u0000-\u001f\u007f]/.test(label)) throw new UsageError(`a label is at most ${LABEL_MAX} characters, without control characters`)
-  const token = newMachineToken()
-  const { id } = await tokens.add({ userId: user.id, tokenHash: hashMachineToken(token), label })
+  if (!validTokenLabel(label)) throw new UsageError(`a label is at most ${TOKEN_LABEL_MAX} characters, without control characters`)
+  const { id, token } = await issueMachineToken(tokens, user.id, label)
   stderr.write(`token ${id} for ${username}${label ? ` (${label})` : ''}: shown once below, store it now (it cannot be shown again; revoke it with token revoke ${id})\n`)
   out(token)
   return 0
@@ -334,6 +332,11 @@ async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, o
     stderr.write(`user ${username} is the owner of the install (user 1): it is never deleted\n`)
     return 1
   }
+  // an install always keeps an admin (sql/026): the page's user management would have nobody left to use it
+  if (user.admin && (await store.listUsers()).filter((u) => u.admin).length === 1) {
+    stderr.write(`user ${username} is the only admin: make another user an admin first (admin <username> on); nothing changed\n`)
+    return 1
+  }
   if (roots) {
     try {
       assertRoots(roots)
@@ -369,7 +372,8 @@ async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, o
     return 2
   }
 
-  const removed = await eraser.erase(user.id)
+  // the rows in one transaction, then (only after it committed) the folders: the one order user-admin.js keeps
+  const { rows: removed, folders: folderResults } = await deleteUserEverywhere({ eraser, roots, rm }, user.id)
   if (removed === null) {
     stderr.write(`no user ${username}\n`)
     return 1
@@ -381,7 +385,7 @@ async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, o
     return 0
   }
   let code = 0
-  for (const f of await removeUserFolders(roots, user.id, rm ? { rm } : {})) {
+  for (const f of folderResults) {
     if (f.status === 'removed') out(`removed ${f.path}`)
     else if (f.status !== 'absent') {
       stderr.write(`could not remove the ${f.kind} folder (${f.status === 'refused' ? 'refused' : f.error}): remove it by hand: ${f.path}\n`)

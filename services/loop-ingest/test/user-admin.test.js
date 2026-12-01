@@ -424,3 +424,18 @@ test('a delete that reaches run without roots says no folder was touched: it nev
   assert.match(r.out + r.err, /no .*folder/i)
   assert.equal(await store.findUserByUsername('maria'), null)
 })
+
+test('delete refuses the only admin (exit 1, nothing erased); with another admin it goes through', async () => {
+  const { store, eraser, user } = harness()
+  await user(['add', 'andrea'])
+  await user(['admin', 'andrea', 'on'])
+  await user(['admin', 'owner', 'off'])
+  const only = await user(['delete', 'andrea', '--confirm', 'andrea'])
+  assert.deepEqual([only.code, only.out], [1, ''])
+  assert.match(only.err, /^user andrea is the only admin: make another user an admin first \(admin <username> on\); nothing changed\n$/)
+  assert.deepEqual(eraser.calls, [])
+  assert.equal(store.users.length, 2)
+  await user(['admin', 'owner', 'on'])
+  assert.equal((await user(['delete', 'andrea', '--confirm', 'andrea'])).code, 0)
+  assert.deepEqual(eraser.calls, [['erase', 2]])
+})

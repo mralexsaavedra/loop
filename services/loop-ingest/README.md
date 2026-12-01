@@ -128,6 +128,10 @@ run the token user's own Strava / Garmin (their own credentials, [below](#provid
 | `token list <username>` | id, label, created, last used, revoked (never a token or a hash) |
 | `token revoke <id>` | revokes a token at once; the id is a positive safe integer (anything else is a usage error, exit 2) |
 
+The same user management is available to a signed-in admin from the page through `/admin/*` (`src/admin-routes.js`;
+routes and refusals in [`docs/lan-services.md`](../../docs/lan-services.md) → Security → Admin routes); both use the rules in
+`src/user-admin.js`. `delete` also refuses the only admin (exit 1): make another user an admin first.
+
 **The import script** (`scripts/import-install.js`, `src/import-install.js`; guide: [Moving another install in as a person](../../docs/guides/several-people.md#moving-another-install-in-as-a-person)).
 It moves another LOOP install into this one as an existing, empty user (`--as <username>`):
 `SOURCE_DATABASE_URL=<url> node services/loop-ingest/scripts/import-install.js --as andrea [--source-data <dir>] [--with-providers] [--dry-run]`.

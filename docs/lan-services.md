@@ -138,7 +138,7 @@ the proxied routes answer `502` / `504` and the page itself is still served.
 Both modes serve the same page with the same nginx configuration (`services/loop-web/nginx.conf.template`, copied
 unchanged into the `loop-web` image), and the page is served to a person only through the service's session check
 ([how a page is served](#how-a-page-is-served)): gzipped (server level: the page, CSS / JS / JSON, ≥ 1 KB, level 5, `Vary`;
-the six proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`,
+the seven proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`, `/api/admin/`,
 `/ingest/health-auto-export`) are `gzip off` — their responses reflect request input next to stored data, a
 BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is rebuilt hourly AND on demand under a
 **sequence protocol** (no clock comparison anywhere):
@@ -178,7 +178,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   plus the food log prefix `/api/food/*` → ingest `/food/*` (GET / POST / PUT / DELETE, 16 KB, the
   `X-HC-Food` header forwarded; see [`nutrition-food-log.md` → Security](nutrition-food-log.md#security)), the journal prefix `/api/journal/*` →
   ingest `/journal/*` (GET / PUT, 16 KB, the `X-HC-Journal` header forwarded; `docs/journal.md`), the login prefix `/api/auth/*` →
-  ingest `/auth/*` (GET / POST, 16 KB, the `X-HC-Auth` header and `X-Forwarded-Proto` forwarded; cookies pass through untouched) and EXACTLY `POST /ingest/health-auto-export`
+  ingest `/auth/*` (GET / POST, 16 KB, the `X-HC-Auth` header and `X-Forwarded-Proto` forwarded; cookies pass through untouched), the admin prefix `/api/admin/*` →
+  ingest `/admin/*` (GET / POST / PUT / DELETE, 16 KB, the `X-HC-Admin` header forwarded) and EXACTLY `POST /ingest/health-auto-export`
   → the same ingest route (the iOS Shortcut upload when loop-web is the public entry and ingest is not
   exposed: `Authorization` / `Automation-Name` / `Content-Type` forwarded, no `Bearer` token → `401`
   before the body is read, ingest checks the bearer, `client_max_body_size 8m` = ingest's
@@ -214,8 +215,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   `SETGID`; `loop-web`: `CHOWN`, `SETUID`, `SETGID`; `loop-server` / host-mode `loop-ingest`: none), `no-new-privileges`, memory / CPU /
   process limits and json-file logs rotated at 3 x 10 MB; `loop-web` has a healthcheck on `/nginx-health`
   (nginx answers it, no proxy). Details: each service's README; pinned by `scripts/loop-web-config.test.mjs`.
-- **Rate limits.** nginx `limit_req` on the six proxied locations only (`429` over the burst, per client
-  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*`, `/api/auth/*` share 10 r/s, burst 60;
+- **Rate limits.** nginx `limit_req` on the seven proxied locations only (`429` over the burst, per client
+  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*`, `/api/auth/*`, `/api/admin/*` share 10 r/s, burst 60;
   `/ingest/health-auto-export` 60 r/min, burst 20. The page, `status.json` and `/manuales/` are never limited
   (pinned by `scripts/loop-web-config.test.mjs`).
 - **Health + tokens.** `/healthz` stays 200 but adds `degraded: true` when Strava is configured and its
@@ -339,6 +340,20 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `--dry-run` lists the rows per table and the folders and deletes nothing), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
+  - **Admin routes** (`src/admin-routes.js`, `/admin/*`, from the page `/api/admin/*`): the user management of the
+    script, for a signed-in **admin** (`app_user.is_admin`, `sql/026`: the install's first user after the migration;
+    `user.js admin <username> on|off` for anybody else). Only a session counts: open mode is `403 login_required`, no
+    session `401`, a session that is not an admin `403 forbidden`, and a machine token or a run credential is never an
+    admin. The role is read with the session on every request. `GET /admin/users` (username, whether a password is set,
+    admin, sharing, created, `owner`, `self`; never a hash), `POST /admin/users {username}` (`201`; `409
+    username_taken`, `400 invalid_username`), `PUT /admin/users/<name> {username}` (rename), `DELETE /admin/users/<name>
+    {confirm: <name>}` (everything of that user, **never undoable**; `403 owner_never_deleted` for user 1, `403
+    cannot_delete_self`, `400 confirmation_mismatch`; answers `{deleted, manual}` where `manual` lists a folder it could
+    not remove, the read-only files folder of the default install), `GET` / `POST /admin/users/<name>/tokens` (`POST
+    {label}` answers `{id, token}`: the token is in that one answer and nowhere else, only its hash is stored) and
+    `DELETE /admin/tokens/<id>` (`204`). Same layers as the login routes with the header `X-HC-Admin: 1`; every change is
+    one log event with the admin's and the target's username, never a token. The rules shared with the script (token
+    label, token issue, the order of a delete) live once in `src/user-admin.js`.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
     `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
     is still **per install** (not per user): the install defaults (`HC_LOCALE`, `HC_VERSION`); the provider accounts are per user
