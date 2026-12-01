@@ -4453,5 +4453,6 @@
   "|||.pp-fold summary|||color": "inherit",
   "|||.pp-fold summary|||font-weight": "600",
   "|||.pp-fold[open]|||padding-bottom": "var(--sp-5)",
-  "|||.pp-danger summary|||color": "var(--mid)"
+  "|||.pp-danger summary|||color": "var(--mid)",
+  "|||.pf-row-mid|||align-items": "center"
 }
