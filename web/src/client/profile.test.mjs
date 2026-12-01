@@ -1253,3 +1253,36 @@ test('people sheet in es: the copy is Spanish', async () => {
   assert.match(p.els['pp-panel'].innerHTML, /Enlace de contraseña/);
   assert.match(p.els['pp-panel'].innerHTML, /Eliminar a ana b/);
 });
+
+test('people sheet layout: two cards; the open person\'s panel sits under THEIR row, whose button becomes Close; the rest waits in folds', async () => {
+  const p = peopleSetup({ answers: withList(() => aRes(200, { tokens: [], strava: false, garmin: false })) });
+  const body = p.people().render().body;
+  assert.equal((body.match(/<section class="pf-sec">/g) || []).length, 2, 'the list card and the add card');
+  assert.ok(body.indexOf('id="pp-msg"') < body.indexOf('id="pp-list"'), 'the status line is at the top, above the list');
+  assert.match(body, /<h3 class="pf-h">Add a person<\/h3><form data-pp-form="add"[^>]*><div class="food-field"><label class="food-lbl" for="pp-new">Username<\/label>/);
+  await pause();
+  let list = p.els['pp-list'].innerHTML;
+  assert.match(list, /<li class="pp-slot"><div id="pp-panel"><\/div><\/li><\/ul>$/, 'nobody open: one empty slot at the end');
+  assert.doesNotMatch(list, /pp-on|aria-expanded="true"/);
+
+  await openPanel(p, 'ben');
+  list = p.els['pp-list'].innerHTML;
+  assert.equal((list.match(/id="pp-panel"/g) || []).length, 1, 'one slot only');
+  const row = list.indexOf('<li class="pf-item pp-on">');
+  const slot = list.indexOf('<li class="pp-slot">');
+  const next = list.indexOf('<li class="pf-item">', row);
+  assert.ok(row >= 0 && slot > row && (next < 0 || slot < next), 'the slot follows the open row, before the next person');
+  assert.match(list.slice(row, slot), /data-pp-act="manage" data-name="ben" aria-expanded="true" aria-label="Close ben">Close<\/button>/);
+  assert.match(list.slice(slot), /^<li class="pp-slot"><div id="pp-panel"><div class="pp-panel"/);
+
+  const panel = p.els['pp-panel'].innerHTML;
+  assert.match(panel, /^<div class="pp-panel"[^>]*><div class="food-btns"><button[^>]*data-pp-act="link"/, 'the everyday action first');
+  const folds = [...panel.matchAll(/<details class="pf-retired pp-fold([^"]*)"><summary>([^<]*)<\/summary>/g)].map((m) => [m[2], m[1].trim()]);
+  assert.deepEqual(folds, [['Rename', ''], ['Machine tokens', ''], ['Strava and Garmin', ''], ['Delete ben', 'pp-danger']]);
+  assert.doesNotMatch(panel, /<details[^>]* open/, 'every fold starts closed');
+  for (const [id, label] of [['pp-rename', 'Rename'], ['pp-tokens', 'Machine tokens'], ['pp-prov', 'Strava and Garmin'], ['pp-confirm', 'Delete ben']]) {
+    const at = panel.indexOf(`<summary>${label}</summary>`);
+    const end = panel.indexOf('</details>', at);
+    assert.ok(panel.indexOf(`id="${id}"`) > at && panel.indexOf(`id="${id}"`) < end, `${id} is inside its fold`);
+  }
+});

@@ -548,11 +548,18 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
       return PS.listErr ? note(PS.listErr, 'pf-note-warn') + btn('reload', P2.retry) : note(P2.loading);
     }
     if (!PS.list.length) return note(P2.none);
-    return '<ul class="pf-list">' + PS.list.map(function (p) {
-      return '<li class="pf-item"><div class="pf-item-main"><span class="pf-item-name">' + esc(p.username) + '</span>' + badges(p) + '</div>' +
+    // the open person's panel sits right under THEIR row (#pp-panel: one slot, after the open row, else empty at the end)
+    var slot = function (inner: string) { return '<li class="pp-slot"><div id="pp-panel">' + inner + '</div></li>'; };
+    var open = PS.open, found = false;
+    var rows = PS.list.map(function (p) {
+      var on = open === p.username;
+      if (on) found = true;
+      return '<li class="pf-item' + (on ? ' pp-on' : '') + '"><div class="pf-item-main"><span class="pf-item-name">' + esc(p.username) + '</span>' + badges(p) + '</div>' +
         '<button type="button" class="food-btn food-btn-ghost" data-pp-act="manage" data-name="' + esc(p.username) + '"' +
-        ' aria-expanded="' + (PS.open === p.username ? 'true' : 'false') + '" aria-label="' + esc(format(P2.manageOf, { name: p.username })) + '">' + esc(P2.manage) + '</button></li>';
-    }).join('') + '</ul>';
+        ' aria-expanded="' + (on ? 'true' : 'false') + '" aria-label="' + esc(format(on ? P2.closeOf : P2.manageOf, { name: p.username })) + '">' + esc(on ? P2.close : P2.manage) + '</button></li>' +
+        (on ? slot(panelHtml()) : '');
+    }).join('');
+    return '<ul class="pf-list">' + rows + (found ? '' : slot('')) + '</ul>';
   }
   function dateOf(iso: string | null | undefined) {
     var d = HC.isoDate(typeof iso === 'string' ? iso.slice(0, 10) : null);
@@ -576,7 +583,7 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
         '<small class="pf-item-sub">' + esc(bits.join(' · ')) + '</small></div>' +
         (t.revoked ? '' : '<button type="button" class="food-btn food-btn-ghost" data-pp-act="token-revoke" data-id="' + esc(String(t.id)) + '">' + esc(P2.tokenRevoke) + '</button>') + '</li>';
     }).join('') + '</ul>';
-    return '<h4 class="pf-sub-h">' + esc(P2.tokens) + '</h4>' + inner +
+    return inner +
       form('token-add', field('pp-tlabel', P2.tokenName, 'type="text" maxlength="60"') + '<div class="food-btns">' + btn('token-add', P2.tokenAdd, name, 'food-btn-ghost', 'submit') + '</div>');
   }
   function providersHtml(name: string) {
@@ -597,29 +604,34 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
         '<div class="food-btns">' + btn('garmin-save', P2.garminSave, name, 'food-btn-ghost', 'submit') + '</div>');
     return strava + garmin;
   }
+  // one fold of the person's panel: closed until asked for, so the panel opens calm (the actions first, the rest by name)
+  function fold(label: string, inner: string, cls?: string) {
+    return '<details class="pf-retired pp-fold' + (cls ? ' ' + cls : '') + '"><summary>' + esc(label) + '</summary>' + inner + '</details>';
+  }
   function panelHtml() {
     var P2 = PT(), name = PS.open, p = name && PS.list ? PS.list.filter(function (x) { return x.username === name; })[0] : null;
     if (!name || !p) return '';
     return '<div class="pp-panel" role="group" aria-label="' + esc(format(P2.manageOf, { name: name })) + '">' +
-      '<h4 class="pf-h">' + esc(format(P2.manageOf, { name: name })) + '</h4>' +
       '<div class="food-btns">' +
-      (p.sharing && !p.self ? btn('view', P2.view, name, 'food-btn') : '') + btn('link', P2.link, name) + btn('close', P2.close) + '</div>' +
+      (p.sharing && !p.self ? btn('view', P2.view, name, 'food-btn') : '') + btn('link', P2.link, name) + '</div>' +
       (p.sharing && !p.self ? note(P2.viewHint) : '') +
       '<div id="pp-secret-box">' + secretHtml() + '</div>' +
-      form('rename', field('pp-rename', P2.renameLabel, 'type="text"', name) + '<div class="food-btns">' + btn('rename', P2.rename, name, 'food-btn-ghost', 'submit') + '</div>') +
-      '<div id="pp-tokens">' + tokensHtml(name) + '</div>' +
-      '<div id="pp-prov">' + providersHtml(name) + '</div>' +
-      (p.owner || p.self ? '' : '<h4 class="pf-sub-h">' + esc(format(P2.deleteHead, { name: name })) + '</h4>' + note(P2.deleteHint) +
-        form('delete', field('pp-confirm', P2.deleteLabel, 'type="text"') + '<div class="food-btns">' + btn('delete', P2.delete, name, 'food-btn-warn', 'submit') + '</div>')) +
+      fold(P2.rename, form('rename', field('pp-rename', P2.renameLabel, 'type="text"', name) + '<div class="food-btns">' + btn('rename', P2.rename, name, 'food-btn-ghost', 'submit') + '</div>')) +
+      fold(P2.tokens, '<div id="pp-tokens">' + tokensHtml(name) + '</div>') +
+      fold(P2.providers, '<div id="pp-prov">' + providersHtml(name) + '</div>') +
+      (p.owner || p.self ? '' : fold(format(P2.deleteHead, { name: name }), note(P2.deleteHint) +
+        form('delete', field('pp-confirm', P2.deleteLabel, 'type="text"') + '<div class="food-btns">' + btn('delete', P2.delete, name, 'food-btn-warn', 'submit') + '</div>'), 'pp-danger')) +
       '</div>';
   }
   function peopleBody() {
     var P2 = PT();
     if (!isAdmin()) return note(P2.denied);
-    return '<section class="pf-sec"><h3 class="pf-h">' + esc(P2.list) + '</h3><div id="pp-list">' + listHtml() + '</div>' +
-      form('add', field('pp-new', P2.addLabel, 'type="text"') + '<small class="pf-goal-desc">' + esc(P2.addHint) + '</small>' +
-        '<div class="food-btns">' + btn('add', P2.add, undefined, 'food-btn-ghost', 'submit') + '</div>') +
-      '<p class="pf-note pf-status" id="pp-msg" role="status" aria-live="polite"></p><div id="pp-panel">' + panelHtml() + '</div></section>';
+    // two cards, as the profile's own sections: who has an account (each person's panel opens under their row), then adding one
+    return '<section class="pf-sec"><h3 class="pf-h">' + esc(P2.list) + '</h3>' +
+      '<p class="pf-note pf-status" id="pp-msg" role="status" aria-live="polite"></p><div id="pp-list">' + listHtml() + '</div></section>' +
+      '<section class="pf-sec"><h3 class="pf-h">' + esc(P2.addLabel) + '</h3>' +
+      form('add', field('pp-new', P2.addName, 'type="text"') + '<small class="pf-goal-desc">' + esc(P2.addHint) + '</small>' +
+        '<div class="food-btns">' + btn('add', P2.add, undefined, 'food-btn', 'submit') + '</div>') + '</section>';
   }
   function drawList() { setHtml('pp-list', listHtml()); }
   function drawPanel() { setHtml('pp-panel', panelHtml()); }
@@ -656,11 +668,13 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
     PS.stravaUrl = '';
     PS.stravaId = '';
     ppMsg('');
+    // the list too: the panel's slot moves under the opened row and that row's button becomes its Close
+    drawList();
     drawPanel();
     if (name) {
       loadPerson(name);
       var x = el('pp-panel');
-      if (x && typeof x.scrollIntoView === 'function') x.scrollIntoView({ block: 'start' });
+      if (x && typeof x.scrollIntoView === 'function') x.scrollIntoView({ block: 'nearest' });
     }
   }
   // one request at a time: `go` runs it, `ok(result)` says what came of it; a failure is one readable line

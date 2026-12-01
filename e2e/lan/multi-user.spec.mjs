@@ -185,6 +185,10 @@ test('the admin adds a person and makes a one-time password link; the person cho
   expect(carlaLink).toMatch(new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/#set-password=hcp_[A-Za-z0-9_-]{43}$`));
   await expect(page.locator('#pp-secret-box')).toContainText('send it to carla');
   await page.screenshot({ path: 'e2e/.results/shots/people-person-phone.png' });
+  // what is not an everyday action waits in folds: one opens on a tap
+  await page.locator('.pp-fold summary', { hasText: pfEn.people.providers }).click();
+  await expect(page.locator('#pp-sid')).toBeVisible();
+  await page.screenshot({ path: 'e2e/.results/shots/people-fold-phone.png', fullPage: true });
 
   // the person opens the link signed out: the "choose your password" form, not the sign-in form
   await page.evaluate(() => /** @type {any} */ (window).HCAuth.signOut());

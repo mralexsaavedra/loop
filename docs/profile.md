@@ -109,6 +109,12 @@ would need the manifest and the baked copy). It does what `/api/admin/*` offers 
 routes, password links), through `HC.jsonApi('/api/admin', 'X-HC-Admin', …)`; usernames go into paths with
 `encodeURIComponent`, a non-admin (or a viewing admin) sees "Only an admin can manage people." and the page makes no request.
 
+Layout: two cards, like the profile's own sections. The first lists everybody; a person's **Manage** opens their panel
+right under THEIR row (`#pp-panel`, one slot that follows the open row; that row's button becomes **Close**), as an inset
+card (`.pp-panel`). The panel starts with the everyday actions (View their page when they share, Password link); what is
+rare (Rename, Machine tokens, Strava and Garmin, Delete) waits in closed folds (`details.pp-fold`), so opening a person
+shows a few lines, not every form. The second card adds a person. The status line (`#pp-msg`) is at the top of the list.
+
 - **List** (`GET /users`): the username with small badges (Owner, You, Admin, No password yet, Shares) and **Manage**; **Add a
   person** (`POST /users {username}`) opens that person's panel.
 - **A person's panel** (one at a time, under the list):

@@ -4441,5 +4441,17 @@
   "|||.pf-foot|||font-size": "var(--fs-xs)",
   "|||.pf-foot|||color": "var(--faint)",
   "|||.pf-status:empty|||display": "none",
-  "|||.onb-top .lnk|||color": "var(--muted)"
+  "|||.onb-top .lnk|||color": "var(--muted)",
+  "|||.pp-slot:empty, .pp-slot>:empty|||display": "none",
+  "|||.pp-on .pf-item-name|||color": "var(--accent)",
+  "|||.pp-panel|||margin": "var(--sp-2) 0 var(--sp-5)",
+  "|||.pp-panel|||padding": "var(--sp-5)",
+  "|||.pp-panel|||border-radius": "var(--card-radius)",
+  "|||.pp-panel|||background": "var(--ground)",
+  "|||.pp-panel form, .pp-panel .pf-note|||margin-top": "var(--sp-4)",
+  "|||.pp-fold|||border-top": "1px solid var(--line-soft)",
+  "|||.pp-fold summary|||color": "inherit",
+  "|||.pp-fold summary|||font-weight": "600",
+  "|||.pp-fold[open]|||padding-bottom": "var(--sp-5)",
+  "|||.pp-danger summary|||color": "var(--mid)"
 }
