@@ -280,14 +280,18 @@ test('a rate-limited attempt does no password work (nothing to time)', async () 
   } finally { await t.close() }
 })
 
-test('GET /auth/session: 401 without a session, {open:false, username} with one, 401 for junk or expired cookies', async () => {
+test('GET /auth/session: 401 without a session, {open:false, username, admin, sharing} with one, 401 for junk or expired cookies', async () => {
   const t = await setup()
   try {
     const none = await t.call('GET', '/auth/session')
     assert.deepEqual([none.status, none.body], [401, { error: 'unauthenticated' }])
     const token = t.tokenOf(await t.login('andrea', 'andrea has a long password'))
     const ok = await t.call('GET', '/auth/session', { headers: { cookie: `x=1; hc_session=${token}; y=2` } })
-    assert.deepEqual([ok.status, ok.body], [200, { open: false, username: 'andrea' }])
+    assert.deepEqual([ok.status, ok.body], [200, { open: false, username: 'andrea', admin: false, sharing: false }])
+    const andrea = t.store.users.find((u) => u.username === 'andrea')
+    Object.assign(/** @type {object} */ (andrea), { admin: true, sharing: true })
+    const now = await t.call('GET', '/auth/session', { headers: { cookie: `hc_session=${token}` } })
+    assert.deepEqual(now.body, { open: false, username: 'andrea', admin: true, sharing: true }, 'read with the session on every request: a change holds at once')
     for (const junk of ['hc_session=', 'hc_session=abc', `hc_session=${'A'.repeat(43)}`, `hc_session=${'A'.repeat(100)}`, `hc_session=${token}x`, `other=${token}`, 'hc_session=%00']) {
       assert.equal((await t.call('GET', '/auth/session', { headers: { cookie: junk } })).status, 401, junk)
     }

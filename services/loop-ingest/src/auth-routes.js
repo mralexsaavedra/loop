@@ -5,7 +5,8 @@
  *   POST /auth/login    {username, password} -> 200 {username} + the session cookie; any failure 401 invalid_credentials
  *   POST /auth/logout   ends the session the cookie names, clears the cookie -> 204 (also without a session)
  *   GET  /auth/session  200 {open: true} while no user has a password (open single-user mode: no login needed),
- *                       200 {open: false, username} with a session, 401 unauthenticated without one
+ *                       200 {open: false, username, admin, sharing} with a session (admin: may manage users and use the
+ *                       coach view; sharing: this user's consent to be viewed), 401 unauthenticated without one
  *
  * Cookie `hc_session`: HttpOnly (the page's scripts never see it), SameSite=Lax, Path=/, Max-Age 30 days, and
  * Secure when the request arrived over HTTPS. HTTPS is read from X-Forwarded-Proto === 'https' only, the way
@@ -135,7 +136,7 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
     if (await auth.isOpen()) return send(res, 200, { open: true })
     const who = await auth.sessionOf(req)
     if (!who) throw httpError(401, 'unauthenticated')
-    return send(res, 200, { open: false, username: who.username })
+    return send(res, 200, { open: false, username: who.username, admin: who.admin, sharing: who.sharing })
   }
 
   return {

@@ -80,7 +80,8 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
   }
 
   /** The user of the session a request carries, refreshing its last-seen; null for none, junk or expired.
-   * @param {import('node:http').IncomingMessage} req @returns {Promise<{ userId: number, username: string } | null>} */
+   * `admin` and `sharing` are read with the session on every request, so a role or a consent that changes holds at once.
+   * @param {import('node:http').IncomingMessage} req @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean } | null>} */
   async function sessionOf (req) {
     const presented = sessionTokenOf(req)
     if (!presented) return null
@@ -97,7 +98,7 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
       // bookkeeping only: a failed refresh never fails the request
       await store.touchSession(presented.hash, at).catch((err) => log(JSON.stringify({ event: 'session_touch_failed', message: err.message })))
     }
-    return { userId: found.userId, username: found.username }
+    return { userId: found.userId, username: found.username, admin: found.admin, sharing: found.sharing }
   }
 
   return {

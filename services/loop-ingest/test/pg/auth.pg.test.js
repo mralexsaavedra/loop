@@ -73,7 +73,7 @@ test('session store: only the SHA-256 is stored, expiry is honoured, last-seen m
   assert.equal(new Date(row.expires_at).getTime() - new Date(row.created_at).getTime(), 30 * DAY)
   assert.equal(new Date(row.last_seen_at).getTime(), now.getTime())
 
-  assert.deepEqual(await store.findSession(tokenHash, new Date(now.getTime() + DAY)), { userId: 2, username: 'andrea', lastSeenAt: now })
+  assert.deepEqual(await store.findSession(tokenHash, new Date(now.getTime() + DAY)), { userId: 2, username: 'andrea', admin: false, sharing: false, lastSeenAt: now })
   assert.equal(await store.findSession(hashToken(Buffer.alloc(32, 8).toString('base64url')), now), null, 'an unknown token')
   assert.equal(await store.findSession(tokenHash, new Date(now.getTime() + 30 * DAY)), null, 'expired at its end')
   const later = new Date(now.getTime() + 2 * DAY)
@@ -153,7 +153,7 @@ test('login over real rows: sign in, session, wrong password, logout, and a pass
     assert.equal((await s.call('POST', '/auth/login', { body: { username: 'owner', password: 'wrong password here!' } })).status, 401)
     const ok = await s.call('POST', '/auth/login', { body: { username: 'Owner', password: 'owner has a long password' } })
     assert.deepEqual([ok.status, ok.body], [200, { username: 'owner' }])
-    assert.deepEqual((await s.call('GET', '/auth/session', { cookie: ok.cookie })).body, { open: false, username: 'owner' })
+    assert.deepEqual((await s.call('GET', '/auth/session', { cookie: ok.cookie })).body, { open: false, username: 'owner', admin: true, sharing: false })
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM app_session')).rows[0].n, 1)
     assert.equal((await s.call('POST', '/auth/logout', { cookie: ok.cookie })).status, 204)
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM app_session')).rows[0].n, 0)
@@ -189,7 +189,7 @@ test('scripts/user.js: add, list, set-password (piped, never echoed, sessions re
 
   let list = await user(['list'])
   assert.equal(list.code, 0)
-  assert.match(list.out, /^username\tpassword\tcreated\nowner\tnot set\t\d{4}-\d\d-\d\d\nandrea\tnot set\t\d{4}-\d\d-\d\d\n$/)
+  assert.match(list.out, /^username\tpassword\tcreated\tadmin\tshares\nowner\tnot set\t\d{4}-\d\d-\d\d\tyes\tno\nandrea\tnot set\t\d{4}-\d\d-\d\d\tno\tno\n$/)
 
   // a password as an argument is refused without being echoed
   const asArg = await user(['set-password', 'andrea', PW])

@@ -18,10 +18,41 @@ export function createAuthStore (pool) {
       return rows[0] ? { id: Number(rows[0].id) } : null
     },
 
-    /** @param {string} username @returns {Promise<{ id: number, username: string, passwordHash: string | null } | null>} */
+    /** @param {string} username @returns {Promise<{ id: number, username: string, passwordHash: string | null, admin: boolean, sharing: boolean } | null>} */
     async findUserByUsername (username) {
-      const { rows } = await pool.query('SELECT id, username, password_hash FROM app_user WHERE username = $1', [username])
-      return rows[0] ? { id: Number(rows[0].id), username: rows[0].username, passwordHash: rows[0].password_hash } : null
+      const { rows } = await pool.query('SELECT id, username, password_hash, is_admin, share_with_coach FROM app_user WHERE username = $1', [username])
+      return rows[0] ? { id: Number(rows[0].id), username: rows[0].username, passwordHash: rows[0].password_hash, admin: rows[0].is_admin === true, sharing: rows[0].share_with_coach === true } : null
+    },
+
+    /** Makes the user an admin, or stops them being one. `last` when they are the only admin (an install always keeps one:
+     * the admins are locked while they are counted, so two removals cannot both win), `missing` when there is no such user.
+     * @param {number} userId @param {boolean} admin @returns {Promise<'ok' | 'last' | 'missing'>} */
+    async setAdmin (userId, admin) {
+      const id = assertUserId(userId)
+      if (admin) {
+        const { rowCount } = await pool.query('UPDATE app_user SET is_admin = true WHERE id = $1', [id])
+        return (rowCount ?? 0) === 1 ? 'ok' : 'missing'
+      }
+      const { rows } = await pool.query('SELECT is_admin FROM app_user WHERE id = $1', [id])
+      if (!rows[0]) return 'missing'
+      if (rows[0].is_admin !== true) return 'ok'
+      const { rowCount } = await pool.query(
+        `UPDATE app_user SET is_admin = false
+          WHERE id = $1 AND (SELECT count(*) FROM (SELECT id FROM app_user WHERE is_admin FOR UPDATE) admins) > 1`,
+        [id]
+      )
+      if ((rowCount ?? 0) === 1) return 'ok'
+      // nothing changed: either the last admin, or somebody else removed this one meanwhile (then it is done)
+      const after = await pool.query('SELECT is_admin FROM app_user WHERE id = $1', [id])
+      if (!after.rows[0]) return 'missing'
+      return after.rows[0].is_admin === true ? 'last' : 'ok'
+    },
+
+    /** The user's consent to be viewed by an admin (the coach view). false when there is no such user.
+     * @param {number} userId @param {boolean} sharing @returns {Promise<boolean>} */
+    async setSharing (userId, sharing) {
+      const { rowCount } = await pool.query('UPDATE app_user SET share_with_coach = $2 WHERE id = $1', [assertUserId(userId), sharing === true])
+      return (rowCount ?? 0) === 1
     },
 
     /** Changes ONLY the username of the user (sessions, tokens, credentials and data are keyed by the id, so nothing else moves).
@@ -55,10 +86,11 @@ export function createAuthStore (pool) {
       return rows.length === 1
     },
 
-    /** Usernames, whether a password is set, creation date: never a hash. @returns {Promise<{ id: number, username: string, hasPassword: boolean, createdAt: Date }[]>} */
+    /** Usernames, whether a password is set, role, sharing, creation date: never a hash.
+     * @returns {Promise<{ id: number, username: string, hasPassword: boolean, admin: boolean, sharing: boolean, createdAt: Date }[]>} */
     async listUsers () {
-      const { rows } = await pool.query('SELECT id, username, password_hash IS NOT NULL AS has_password, created_at FROM app_user ORDER BY id')
-      return rows.map((r) => ({ id: Number(r.id), username: r.username, hasPassword: r.has_password === true, createdAt: r.created_at }))
+      const { rows } = await pool.query('SELECT id, username, password_hash IS NOT NULL AS has_password, is_admin, share_with_coach, created_at FROM app_user ORDER BY id')
+      return rows.map((r) => ({ id: Number(r.id), username: r.username, hasPassword: r.has_password === true, admin: r.is_admin === true, sharing: r.share_with_coach === true, createdAt: r.created_at }))
     },
 
     /** @param {{ tokenHash: Buffer, userId: number, now: Date, expiresAt: Date }} session */
@@ -70,15 +102,15 @@ export function createAuthStore (pool) {
     },
 
     /** The live session (not expired at `now`) and its user, or null. @param {Buffer} tokenHash @param {Date} now
-     * @returns {Promise<{ userId: number, username: string, lastSeenAt: Date } | null>} */
+     * @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean, lastSeenAt: Date } | null>} */
     async findSession (tokenHash, now) {
       const { rows } = await pool.query(
-        `SELECT s.user_id, u.username, s.last_seen_at
+        `SELECT s.user_id, u.username, u.is_admin, u.share_with_coach, s.last_seen_at
            FROM app_session s JOIN app_user u ON u.id = s.user_id
           WHERE s.token_hash = $1 AND s.expires_at > $2`,
         [tokenHash, now]
       )
-      return rows[0] ? { userId: Number(rows[0].user_id), username: rows[0].username, lastSeenAt: rows[0].last_seen_at } : null
+      return rows[0] ? { userId: Number(rows[0].user_id), username: rows[0].username, admin: rows[0].is_admin === true, sharing: rows[0].share_with_coach === true, lastSeenAt: rows[0].last_seen_at } : null
     },
 
     /** @param {Buffer} tokenHash @param {Date} now */

@@ -288,8 +288,9 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `400 bad_request`; EVERY credential failure (unknown user, a user without a password, a wrong password, a username or
     password no user could have) is the same `401 {"error":"invalid_credentials"}`. `POST /auth/logout` → `204`, the
     session row deleted and the cookie cleared (`Max-Age=0`), also without a session. `GET /auth/session` → `200
-    {"open":true}` in open mode, `200 {"open":false,"username":…}` with a session, `401 {"error":"unauthenticated"}`
-    without one. Unknown `/auth/*` path `404`, wrong method `405`.
+    {"open":true}` in open mode, `200 {"open":false,"username":…,"admin":…,"sharing":…}` with a session (`admin`: this user may
+    manage users and view the people who share; `sharing`: this user's consent to be viewed; both are read with the
+    session on every request, so a change holds at once), `401 {"error":"unauthenticated"}` without one. Unknown `/auth/*` path `404`, wrong method `405`.
   - **Session cookie** `hc_session`: 32 random bytes (base64url), `HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
     and `Secure` when the browser used HTTPS. HTTPS is read from `X-Forwarded-Proto: https` only, which loop-web's
     nginx sets (`$hc_forwarded_proto`: the tunnel's own `https`, else the scheme nginx saw); a client reaching the
@@ -327,8 +328,10 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
     input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
-    never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
-    never a hash), `rename <old> <new>` (only the name changes: sessions, tokens and data keep working; a taken name is
+    never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date,
+    admin, shares; never a hash), `admin <username> on|off` (the admin flag of `sql/026`: the install's first user is the
+    admin after the migration; the only admin is never turned off) and `share <username> on|off` (that user's consent to
+    be viewed read-only by the admins, off for every new user), `rename <old> <new>` (only the name changes: sessions, tokens and data keep working; a taken name is
     refused), `delete <username>` (the user and **every** row and folder of theirs, **never undoable**: dump the database
     first; one transaction over every table of `IMPORT_TABLES`, then the folders `users/<id>/` under the data root, the site
     folder and the files folder, whose path is printed to remove by hand when it is read-only; the owner, user 1, is never

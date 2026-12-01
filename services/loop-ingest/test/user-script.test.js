@@ -82,7 +82,7 @@ test('add, list and the usage errors run without a database (injected store)', a
   assert.deepEqual([again.code, again.err], [1, 'user andrea already exists\n'])
   assert.equal(store.users.length, 2)
   const list = await user(['list'])
-  assert.match(list.out, /^username\tpassword\tcreated\nowner\tnot set\t\d{4}-\d\d-\d\d\nandrea\tnot set\t\d{4}-\d\d-\d\d\n$/)
+  assert.match(list.out, /^username\tpassword\tcreated\tadmin\tshares\nowner\tnot set\t\d{4}-\d\d-\d\d\tyes\tno\nandrea\tnot set\t\d{4}-\d\d-\d\d\tno\tno\n$/)
 })
 
 test('set-password with a piped stdin: the whole input minus one line ending; a password as an argument is refused unechoed', async () => {
@@ -355,4 +355,40 @@ test('set-password: a marker that cannot be removed is said on stderr (remove it
     assert.match(io.stdout.text(), /password set for owner/)
     assert.equal(await store.anyPassword(), true)
   } finally { fs.rmSync(siteDir, { recursive: true, force: true }) }
+})
+
+test('admin and share: on / off per user, the only admin is never turned off, unknown users and bad arguments are refused', async () => {
+  const { store, user } = harness()
+  await user(['add', 'andrea'])
+  for (const argv of [['admin'], ['admin', 'andrea'], ['admin', 'andrea', 'yes'], ['share', 'andrea', 'on', 'x'], ['share', 'bad name', 'on']]) {
+    assert.equal((await user(argv)).code, 2, argv.join(' '))
+  }
+  assert.deepEqual(await user(['admin', 'nobody', 'on']), { code: 1, out: '', err: 'no user nobody\n' })
+  assert.deepEqual(await user(['share', 'nobody', 'on']), { code: 1, out: '', err: 'no user nobody\n' })
+
+  const last = await user(['admin', 'owner', 'off'])
+  assert.deepEqual([last.code, last.out], [1, ''])
+  assert.match(last.err, /^owner is the only admin; make another user an admin first\. Nothing changed\n$/)
+  assert.equal(store.users[0].admin, true)
+
+  const on = await user(['admin', 'Andrea', 'on'])
+  assert.deepEqual([on.code, on.err], [0, ''])
+  assert.match(on.out, /^andrea is now an admin/)
+  assert.equal(store.users[1].admin, true)
+  const off = await user(['admin', 'owner', 'off'])
+  assert.deepEqual([off.code, off.err, off.out], [0, '', 'owner is no longer an admin\n'])
+  assert.equal(store.users[0].admin, false)
+  assert.equal((await user(['admin', 'andrea', 'off'])).code, 1, 'andrea is the only admin now')
+
+  assert.equal(store.users[1].sharing, false, 'a new user does not share')
+  const share = await user(['share', 'andrea', 'on'])
+  assert.deepEqual([share.code, share.err], [0, ''])
+  assert.match(share.out, /^andrea now shares their page with the admins/)
+  assert.equal(store.users[1].sharing, true)
+  assert.equal(store.users[0].sharing, false, 'only the named user changes')
+  const unshare = await user(['share', 'andrea', 'off'])
+  assert.match(unshare.out, /^andrea no longer shares their page/)
+  assert.equal(store.users[1].sharing, false)
+  const list = await user(['list'])
+  assert.match(list.out, /\nowner\tnot set\t[\d-]+\tno\tno\nandrea\tnot set\t[\d-]+\tyes\tno\n$/)
 })

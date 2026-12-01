@@ -119,7 +119,9 @@ run the token user's own Strava / Garmin (their own credentials, [below](#provid
 | --- | --- |
 | `add <username>` | creates a user (lowercase `[a-z0-9._-]`, 1 to 64 characters) with no password: it cannot sign in yet |
 | `set-password <username>` | sets the password (12 to 256 characters; asked twice without echo on a terminal, or the whole piped stdin minus one trailing newline); ends every session of that user |
-| `list` | usernames, whether a password is set, created date (never a hash) |
+| `list` | usernames, whether a password is set, created date, admin, shares (never a hash) |
+| `admin <username> on\|off` | makes a user an admin, or stops it. The install's first user is the admin after `sql/026`; the only admin is never turned off (exit 1, nothing changed) |
+| `share <username> on\|off` | that user's consent to be viewed, read-only, by the admins; off for every new user |
 | `rename <old> <new>` | renames a user (both names folded like every username): only `app_user.username` changes, so their sessions, tokens, provider credentials and data keep working; a taken name is refused (exit 1), an invalid one is a usage error (exit 2) |
 | `delete <username> [--confirm <username>] [--dry-run]` | deletes a user and **every** row and folder of theirs; **it cannot be undone: dump the database first**. One transaction over every table of `IMPORT_TABLES` (children first) and then the user, rolled back entirely on any failure; only after it commits, their `users/<id>/` folders under the data root, the site folder and the files folder (read-only in the default install: its path is printed to remove by hand, exit 0). The owner (user 1) and an unknown user are refused (exit 1); the confirmation is the username typed again on a terminal, or `--confirm <username>` (the exact name) when scripted, and a missing or wrong one is exit 2 with nothing changed; `--dry-run` prints the rows per table and the folders and deletes nothing |
 | `token add <username> [label]` | issues a machine token and prints it once, alone, on stdout (the confirmation goes to stderr) |

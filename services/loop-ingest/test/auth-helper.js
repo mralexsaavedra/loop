@@ -11,13 +11,13 @@ export const FAST_SCRYPT = { N: 1024, r: 8, p: 1, keylen: 32, saltLen: 16 }
 /** What `identify` answers in open mode: the routes act as user 1 without a session (the pre-login behaviour). */
 export const openIdentify = async () => ({ userId: DEFAULT_USER_ID, username: null, open: true })
 
-/** @typedef {{ id: number, username: string, passwordHash: string | null, createdAt: Date }} MemUser */
+/** @typedef {{ id: number, username: string, passwordHash: string | null, createdAt: Date, admin: boolean, sharing: boolean }} MemUser */
 /** @typedef {{ userId: number, createdAt: Date, lastSeenAt: Date, expiresAt: Date }} MemSession */
 
 /** In-memory auth store. `users` / `sessions` (keyed by the hex of the token hash) are exposed for assertions. */
 export function memoryAuthStore () {
   /** @type {MemUser[]} */
-  const users = [{ id: 1, username: 'owner', passwordHash: null, createdAt: new Date('2030-01-01T00:00:00Z') }]
+  const users = [{ id: 1, username: 'owner', passwordHash: null, createdAt: new Date('2030-01-01T00:00:00Z'), admin: true, sharing: false }]
   /** @type {Map<string, MemSession>} */
   const sessions = new Map()
   const key = (/** @type {Buffer} */ h) => h.toString('hex')
@@ -29,14 +29,28 @@ export function memoryAuthStore () {
     /** @param {string} username */
     async addUser (username) {
       if (users.some((u) => u.username === username)) return null
-      const user = { id: Math.max(...users.map((u) => u.id)) + 1, username, passwordHash: null, createdAt: new Date() }
+      const user = { id: Math.max(...users.map((u) => u.id)) + 1, username, passwordHash: null, createdAt: new Date(), admin: false, sharing: false }
       users.push(user)
       return { id: user.id }
     },
     /** @param {string} username */
     async findUserByUsername (username) {
       const u = users.find((x) => x.username === username)
-      return u ? { id: u.id, username: u.username, passwordHash: u.passwordHash } : null
+      return u ? { id: u.id, username: u.username, passwordHash: u.passwordHash, admin: u.admin, sharing: u.sharing } : null
+    },
+    /** @param {number} userId @param {boolean} admin @returns {Promise<'ok' | 'last' | 'missing'>} */
+    async setAdmin (userId, admin) {
+      const u = users.find((x) => x.id === userId)
+      if (!u) return 'missing'
+      if (!admin && u.admin && users.filter((x) => x.admin).length === 1) return 'last'
+      u.admin = admin
+      return 'ok'
+    },
+    /** @param {number} userId @param {boolean} sharing */
+    async setSharing (userId, sharing) {
+      const u = users.find((x) => x.id === userId)
+      if (u) u.sharing = sharing
+      return !!u
     },
     /** @param {number} userId @param {string} username */
     async renameUser (userId, username) {
@@ -55,7 +69,7 @@ export function memoryAuthStore () {
       for (const [k, s] of sessions) if (s.userId === userId) sessions.delete(k)
       return true
     },
-    async listUsers () { return users.map((u) => ({ id: u.id, username: u.username, hasPassword: u.passwordHash != null, createdAt: u.createdAt })) },
+    async listUsers () { return users.map((u) => ({ id: u.id, username: u.username, hasPassword: u.passwordHash != null, admin: u.admin, sharing: u.sharing, createdAt: u.createdAt })) },
     /** @param {{ tokenHash: Buffer, userId: number, now: Date, expiresAt: Date }} s */
     async insertSession ({ tokenHash, userId, now, expiresAt }) {
       sessions.set(key(tokenHash), { userId, createdAt: now, lastSeenAt: now, expiresAt })
@@ -65,7 +79,7 @@ export function memoryAuthStore () {
       const s = sessions.get(key(tokenHash))
       if (!s || s.expiresAt <= now) return null
       const u = users.find((x) => x.id === s.userId)
-      return u ? { userId: u.id, username: u.username, lastSeenAt: s.lastSeenAt } : null
+      return u ? { userId: u.id, username: u.username, admin: u.admin, sharing: u.sharing, lastSeenAt: s.lastSeenAt } : null
     },
     /** @param {Buffer} tokenHash @param {Date} now */
     async touchSession (tokenHash, now) {
