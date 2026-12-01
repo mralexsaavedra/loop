@@ -15,9 +15,10 @@ const source = clientScriptSource('onboarding.ts');
 /** @typedef {import('node:vm').Context} VmGlobals the script's globals (a vm context: untyped by nature) */
 /**
  * @param {{locale?: string, profile?: unknown, settings?: {goal: string | null}, protocol?: string, later?: boolean, putFails?: boolean,
- *   hash?: string, statusNode?: {textContent: string} | null}} [opts]
+ *   hash?: string, statusNode?: {textContent: string} | null, viewing?: string, putError?: {status: number, code?: string} | null}} [opts]
+ * `viewing`: the tab shows that person's page (the coach view); `putError`: what the save is rejected with
  */
-function setup({ locale = 'en', profile = null, settings = { goal: null }, protocol = 'http:', later = false, putFails = false, hash = '', statusNode = null } = {}) {
+function setup({ locale = 'en', profile = null, settings = { goal: null }, protocol = 'http:', later = false, putFails = false, hash = '', statusNode = null, viewing = '', putError = null } = {}) {
   /** @type {Record<string, ((e: unknown) => void)[]>} */
   const listeners = {};
   /** @type {[string, string, any][]} the API calls; [2] = the JSON round-trip of the body the script sent */
@@ -35,7 +36,7 @@ function setup({ locale = 'en', profile = null, settings = { goal: null }, proto
     calls.push([method, p, body && JSON.parse(JSON.stringify(body))]);
     if (method === 'GET' && p === '/profile') return Promise.resolve({ profile });
     if (method === 'GET' && p === '/settings') return Promise.resolve({ settings });
-    if (method === 'PUT' && p === '/profile') return putFails ? Promise.reject({ status: 0 }) : Promise.resolve({ profile: body });
+    if (method === 'PUT' && p === '/profile') return putError ? Promise.reject(putError) : putFails ? Promise.reject({ status: 0 }) : Promise.resolve({ profile: body });
     return Promise.reject({ status: 404 });
   };
   /** @type {VmGlobals} */
@@ -61,6 +62,8 @@ function setup({ locale = 'en', profile = null, settings = { goal: null }, proto
     },
     location: { protocol, origin: 'http://192.168.1.50:8091', hash },
     localStorage: { getItem: (/** @type {string} */ k) => (k in store ? store[k] : null), setItem: (/** @type {string} */ k, /** @type {unknown} */ v) => { store[k] = String(v); }, removeItem: (/** @type {string} */ k) => { delete store[k]; } },
+    // whose page the tab shows (client/signin.ts): the viewed person's name in the admin's coach view, else nothing
+    sessionStorage: { getItem: (/** @type {string} */ k) => (k === 'hc.viewing' && viewing ? viewing : null) },
     PROFILE: { weight: { kg: 60, date: '2026-10-13' } },
     I18N_ONB: locale === 'es' ? esO : enO,
     LOCALE: locale,
@@ -526,4 +529,47 @@ test('each adjust cell names its day type (sr-only), so "kcal" is never ambiguou
   toSafety(es, [['yoga', '60', '3']]);
   es.act('next'); es.act('next'); es.act('adjust');
   assert.match(es.html(), new RegExp(`<span class="sr-only">${esO.summary.days.rest} </span>`));
+});
+
+test('the coach view (the tab shows another person\'s page): the assistant never opens by itself and asks the server nothing', async () => {
+  const s = setup({ viewing: 'ana' });
+  await flush(); await flush();
+  assert.deepEqual(s.opened, [], 'not opened over a page that is read-only');
+  assert.deepEqual(s.calls, [], 'no first-run lookup either');
+  // the same person-less page on their OWN tab still gets it
+  const own = setup();
+  await flush(); await flush();
+  assert.deepEqual(own.opened.map((o) => o[0]), ['onboarding']);
+});
+
+test('the coach view: a save says "read-only" at once, sends nothing and keeps the sheet open (en / es)', async () => {
+  for (const [locale, text] of /** @type {[string, RegExp][]} */ ([['en', /Read-only: you are viewing another person&#39;s page\. Nothing was saved\.|Read-only: you are viewing another person's page\. Nothing was saved\./], ['es', /Solo lectura: estás viendo la página de otra persona\. No se ha guardado nada\./]])) {
+    const s = setup({ viewing: 'ana', locale });
+    toSafety(s, [['team', '90', '2']]);
+    s.act('next'); s.act('next'); s.act('next'); s.act('next');
+    s.act('save');
+    await flush(); await flush();
+    assert.match(s.html(), text, locale);
+    assert.deepEqual(s.calls.filter((c) => c[0] === 'PUT'), [], 'nothing was sent');
+    assert.deepEqual(s.saved, []);
+    assert.equal(s.synced, 0);
+  }
+});
+
+test('a save the server refuses as read_only (the view began elsewhere) gets that reason, not "server error"', async () => {
+  const s = setup({ putError: { status: 403, code: 'read_only' } });
+  toSafety(s, [['team', '90', '2']]);
+  s.act('next'); s.act('next'); s.act('next'); s.act('next');
+  s.act('save');
+  await flush(); await flush();
+  assert.match(s.html(), /Read-only: you are viewing another person/);
+  assert.doesNotMatch(s.html(), /server error/);
+  assert.deepEqual(s.saved, []);
+  // any other refusal keeps the generic reason
+  const other = setup({ putError: { status: 500, code: 'internal' } });
+  toSafety(other, [['team', '90', '2']]);
+  other.act('next'); other.act('next'); other.act('next'); other.act('next');
+  other.act('save');
+  await flush(); await flush();
+  assert.match(other.html(), /Could not save \(server error\)/);
 });

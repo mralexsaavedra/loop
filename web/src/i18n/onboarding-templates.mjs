@@ -103,6 +103,7 @@ export const en = {
     proteinMax: 'Protein above 2.4 g per kg.',
     fatMin: 'Fat below 0.5 g per kg.',
     save: 'Could not save ({reason}). Try again.',
+    readOnly: 'Read-only: you are viewing another person\'s page. Nothing was saved.',
   },
   warnings: {
     proteinRange: 'Protein outside the usual 1.6-2.2 g per kg.',
@@ -222,6 +223,7 @@ export const es = {
     proteinMax: 'Proteína por encima de 2,4 g por kg.',
     fatMin: 'Grasa por debajo de 0,5 g por kg.',
     save: 'No se pudo guardar ({reason}). Inténtalo de nuevo.',
+    readOnly: 'Solo lectura: estás viendo la página de otra persona. No se ha guardado nada.',
   },
   warnings: {
     proteinRange: 'Proteína fuera del rango habitual de 1,6-2,2 g por kg.',

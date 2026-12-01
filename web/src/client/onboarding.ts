@@ -395,6 +395,7 @@ type OnbDoc = {
   function save() {
     var call = api();
     if (!call) return;
+    if (viewing()) { setStatus(T.errors.readOnly); return; }
     setStatus(T.saving);
     var st = window.HCSettings;
     call('PUT', '/profile', doc()).then(function () {
@@ -408,7 +409,9 @@ type OnbDoc = {
       close();
       var b = document.getElementById ? document.getElementById('sync-btn') : null;
       if (b && !b.hidden && typeof b.click === 'function') b.click();
-    }).catch(function (err: { status?: number } | null | undefined) {
+    }).catch(function (err: { status?: number; code?: string } | null | undefined) {
+      // the server refuses every write of a session that is viewing somebody (403 read_only): not a server error
+      if (err && err.code === 'read_only') { setStatus(T.errors.readOnly); return; }
       setStatus(format(T.errors.save, { reason: err && err.status === 0 ? T.reasons.offline : T.reasons.generic }));
     });
   }
@@ -477,13 +480,18 @@ type OnbDoc = {
 
   HC.registerView('onboarding', { title: function () { return T.title; }, render: render });
 
+  // While this tab shows ANOTHER person's page (the admin's coach view, read-only; client/signin.ts keeps sessionStorage
+  // `hc.viewing`) the assistant is nobody's to fill in: it never opens by itself, and a save says so without asking the server.
+  function viewing() {
+    try { return typeof sessionStorage !== 'undefined' && !!sessionStorage.getItem('hc.viewing'); } catch (e) { return false; }
+  }
   // first run (LAN only): neither an onboarding document nor a goal on the server, and not postponed here
   function laterSet() {
     try { return localStorage.getItem(LATER_KEY) === '1'; } catch (e) { return false; }
   }
   function firstRun() {
     var call = api();
-    if (!call || laterSet()) return;
+    if (!call || laterSet() || viewing()) return;
     Promise.all([call('GET', '/profile'), call('GET', '/settings')]).then(function (r) {
       var prof = r[0] && r[0].profile, set = r[1] && r[1].settings;
       if (prof || (set && set.goal)) return;
