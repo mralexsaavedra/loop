@@ -15,12 +15,18 @@
  * setPassword() in THIS process drops it at once. A "required" answer is cached for the life of the process (the
  * safe direction: nothing in the service removes a password). A failing check throws: it never answers open.
  *
+ * Coach view (sql/028): a session of an admin may be viewing another user who shares. identify() then answers the
+ * VIEWED user, marked `readOnly`, for GET and HEAD only; for any other method it throws 403 read_only, so no route that
+ * asks identify can write as the viewed user (server.js refuses such a request earlier, with the same answer; this is
+ * the backstop). sessionOf() keeps answering the session's own user, with `viewing`: the login and admin routes ask it.
+ *
  * Login: the username is folded to lowercase; an unknown user, a user without a password and a wrong password all
  * return null after ONE password verification (the unknown ones against a dummy hash made with the same
  * parameters), so the answer and its cost do not tell which case it was.
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { DEFAULT_USER_ID } from './tenancy.js'
+import { httpError } from './http.js'
 import { hashPassword, verifyPassword, validPassword, normalizeUsername, SCRYPT_DEFAULTS, PASSWORD_MIN, PASSWORD_MAX } from './password.js'
 
 /** The session cookie's name. */
@@ -51,7 +57,8 @@ export function hashToken (token) {
 }
 
 /**
- * @typedef {{ userId: number, username: string | null, open: boolean }} Identity who a request acts for (username null in open mode)
+ * @typedef {{ userId: number, username: string | null, open: boolean, readOnly?: boolean, viewer?: { userId: number, username: string } }} Identity
+ *   who a request acts for (username null in open mode); `readOnly` + `viewer`: an admin viewing this user (the coach view)
  * @param {{ store: import('./auth-db.js').AuthStore, now?: () => number, log?: (line: string) => void,
  *   params?: import('./password.js').ScryptParams, verify?: (password: string, stored: string) => Promise<boolean>,
  *   ttlMs?: number, touchIntervalMs?: number, openCacheMs?: number }} options
@@ -80,7 +87,8 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
   }
 
   /** The user of the session a request carries, refreshing its last-seen; null for none, junk or expired.
-   * @param {import('node:http').IncomingMessage} req @returns {Promise<{ userId: number, username: string } | null>} */
+   * `admin` and `sharing` are read with the session on every request, so a role or a consent that changes holds at once.
+   * @param {import('node:http').IncomingMessage} req @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean, viewing: { userId: number, username: string } | null } | null>} */
   async function sessionOf (req) {
     const presented = sessionTokenOf(req)
     if (!presented) return null
@@ -97,7 +105,7 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
       // bookkeeping only: a failed refresh never fails the request
       await store.touchSession(presented.hash, at).catch((err) => log(JSON.stringify({ event: 'session_touch_failed', message: err.message })))
     }
-    return { userId: found.userId, username: found.username }
+    return { userId: found.userId, username: found.username, admin: found.admin, sharing: found.sharing, viewing: found.viewing }
   }
 
   return {
@@ -109,7 +117,48 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
     async identify (req) {
       if (await isOpen()) return { userId: DEFAULT_USER_ID, username: null, open: true }
       const s = await sessionOf(req)
-      return s ? { userId: s.userId, username: s.username, open: false } : null
+      if (!s) return null
+      if (!s.viewing) return { userId: s.userId, username: s.username, open: false }
+      // the coach view: the viewed user's data, to read only
+      if (req.method !== 'GET' && req.method !== 'HEAD') throw httpError(403, 'read_only')
+      return { userId: s.viewing.userId, username: s.viewing.username, open: false, readOnly: true, viewer: { userId: s.userId, username: s.username } }
+    },
+
+    /**
+     * Starts the coach view of `username` on the session a request carries. Only an admin's session, only a user who
+     * shares, never yourself: anything else is 'refused' (one answer: it does not say which rule failed).
+     * @param {import('node:http').IncomingMessage} req @param {unknown} username
+     * @returns {Promise<{ ok: true, viewer: string, viewing: string } | { ok: false, reason: 'unauthenticated' | 'refused' }>}
+     */
+    async startView (req, username) {
+      const presented = sessionTokenOf(req)
+      const s = await sessionOf(req)
+      if (!presented || !s) return { ok: false, reason: 'unauthenticated' }
+      const name = normalizeUsername(username)
+      const target = name == null ? null : await store.findUserByUsername(name)
+      if (!s.admin || !target || !target.sharing || target.id === s.userId) return { ok: false, reason: 'refused' }
+      if (!(await store.setViewing(presented.hash, target.id, new Date(now())))) return { ok: false, reason: 'unauthenticated' }
+      return { ok: true, viewer: s.username, viewing: target.username }
+    },
+
+    /** Whether the request's session is viewing another user (the coach view): server.js lets such a request only read.
+     * Never without a session cookie, never in open mode (there is no session to carry a view). @param {import('node:http').IncomingMessage} req @returns {Promise<boolean>} */
+    async isViewing (req) {
+      // no session cookie, no view: a request without one (the Shortcut's upload, a coach clone) costs no database read here
+      if (!sessionTokenOf(req)) return false
+      if (await isOpen()) return false
+      return (await sessionOf(req))?.viewing != null
+    },
+
+    /** Ends the coach view of the session a request carries (no-op without one). @param {import('node:http').IncomingMessage} req */
+    async endView (req) {
+      const presented = sessionTokenOf(req)
+      if (presented) await store.setViewing(presented.hash, null, new Date(now()))
+    },
+
+    /** The user's own consent to be viewed (sql/026). false when the user is gone. @param {number} userId @param {boolean} sharing */
+    async setSharing (userId, sharing) {
+      return store.setSharing(userId, sharing)
     },
 
     /**
@@ -133,6 +182,11 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
       if (old) await store.deleteSession(old.hash).catch(() => {})
       await store.insertSession({ tokenHash: createHash('sha256').update(tokenBytes).digest(), userId: user.id, now: at, expiresAt: new Date(at.getTime() + ttlMs) })
       return { token: tokenBytes.toString('base64url'), username: user.username, maxAgeSeconds: Math.floor(ttlMs / 1000) }
+    },
+
+    /** A password was set outside setPassword() (a one-time link, password-links.js): drops the cached open-mode answer. */
+    passwordChanged () {
+      openCheckedAt = null
     },
 
     /** Ends the session a request presents (no-op without one). @param {import('node:http').IncomingMessage} req */

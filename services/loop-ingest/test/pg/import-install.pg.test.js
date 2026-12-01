@@ -23,6 +23,7 @@ import { createJournalStore } from '../../src/journal-db.js'
 import { createDocumentStore } from '../../src/documents-db.js'
 import { createProviderCredentialStore } from '../../src/provider-credentials-db.js'
 import { createMachineTokenStore } from '../../src/machine-token-db.js'
+import { createPasswordLinkStore } from '../../src/password-link-db.js'
 import { run } from '../../scripts/import-install.js'
 import { IMPORT_TABLES, openSourcePool, importInstall } from '../../src/import-install.js'
 
@@ -116,6 +117,7 @@ async function fillSource (pool, { dangling = false } = {}) {
   await pool.query("UPDATE app_user SET password_hash = 'scrypt$source-hash' WHERE id = $1", [U])
   await pool.query("INSERT INTO app_session (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES ($1, $2, now(), now(), now() + interval '1 day')", [Buffer.alloc(32, 7), U])
   await createMachineTokenStore(pool).add({ userId: U, tokenHash: Buffer.alloc(32, 9), label: 'phone' })
+  await createPasswordLinkStore(pool).replace({ userId: U, tokenHash: Buffer.alloc(32, 19), now: new Date('2030-01-01T00:00:00Z'), expiresAt: new Date('2030-01-03T00:00:00Z') })
 }
 
 /** This install: the owner (user 1) with data, `andrea` (the new user, id 2, a password hash already set), `third` (id 3) with data. @param {Pool} pool */
@@ -255,7 +257,7 @@ test('the import: another install\'s user 1 becomes a new user, ids remapped, no
   assert.equal(logs[1].ref_id, bowl)
 
   // never imported without --with-providers, and never at all: run state, sessions, machine tokens, the password
-  for (const table of ['sync_status', 'app_session', 'machine_token', ...PROVIDERS]) assert.equal(await count(i.target, table, 2), 0, `${table} of the new user stays empty`)
+  for (const table of ['sync_status', 'app_session', 'machine_token', 'password_link', ...PROVIDERS]) assert.equal(await count(i.target, table, 2), 0, `${table} of the new user stays empty`)
   assert.equal((await i.target.query("SELECT password_hash FROM app_user WHERE username = 'andrea'")).rows[0].password_hash, 'scrypt$andrea-hash', 'their password is untouched')
   assert.equal(await count(i.target, 'strava_sync_state', 2), 1)
   // S3: every other user's rows, user 1 of this install included, are byte-identical; S4: schema and ledger unchanged

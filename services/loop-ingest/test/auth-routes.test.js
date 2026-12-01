@@ -4,7 +4,8 @@ import http from 'node:http'
 import { createAuthService } from '../src/sessions.js'
 import { createAuthRoutes } from '../src/auth-routes.js'
 import { hashPassword } from '../src/password.js'
-import { memoryAuthStore, hashOfToken, FAST_SCRYPT } from './auth-helper.js'
+import { createPasswordLinks } from '../src/password-links.js'
+import { memoryLinkStore, memoryAuthStore, hashOfToken, FAST_SCRYPT } from './auth-helper.js'
 
 const PW = 'correct horse battery'
 const DAY = 86_400_000
@@ -21,7 +22,9 @@ async function setup ({ passwords = { owner: PW, andrea: 'andrea has a long pass
     if (name !== 'owner') await store.addUser(name)
     assert.equal(await auth.setPassword(name, pw), true)
   }
-  const routes = createAuthRoutes({ auth, now, log, addressLimit, usernameLimit, allowedHosts })
+  const linkStore = memoryLinkStore(store)
+  const links = createPasswordLinks({ store: linkStore, now, params: FAST_SCRYPT, onPasswordSet: () => auth.passwordChanged() })
+  const routes = createAuthRoutes({ auth, links, now, log, addressLimit, usernameLimit, allowedHosts })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end('{"error":"outer"}') }
@@ -50,7 +53,7 @@ async function setup ({ passwords = { owner: PW, andrea: 'andrea has a long pass
   const login = (username, password, headers) => call('POST', '/auth/login', { body: { username, password }, headers })
   /** The token out of a Set-Cookie. @param {{ headers: http.IncomingHttpHeaders }} r */
   const tokenOf = (r) => /** @type {RegExpExecArray} */ (/^hc_session=([A-Za-z0-9_-]+);/.exec(String(r.headers['set-cookie']?.[0])))[1]
-  return { store, clock, auth, call, login, tokenOf, close: () => new Promise((resolve) => server.close(resolve)) }
+  return { store, clock, auth, links, linkStore, call, login, tokenOf, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
 test('POST /auth/login: 200 {username} and a session cookie (HttpOnly, SameSite=Lax, Path=/, 30 days), no Secure over plain HTTP', async () => {
@@ -280,14 +283,18 @@ test('a rate-limited attempt does no password work (nothing to time)', async () 
   } finally { await t.close() }
 })
 
-test('GET /auth/session: 401 without a session, {open:false, username} with one, 401 for junk or expired cookies', async () => {
+test('GET /auth/session: 401 without a session, {open:false, username, admin, sharing, viewing} with one, 401 for junk or expired cookies', async () => {
   const t = await setup()
   try {
     const none = await t.call('GET', '/auth/session')
     assert.deepEqual([none.status, none.body], [401, { error: 'unauthenticated' }])
     const token = t.tokenOf(await t.login('andrea', 'andrea has a long password'))
     const ok = await t.call('GET', '/auth/session', { headers: { cookie: `x=1; hc_session=${token}; y=2` } })
-    assert.deepEqual([ok.status, ok.body], [200, { open: false, username: 'andrea' }])
+    assert.deepEqual([ok.status, ok.body], [200, { open: false, username: 'andrea', admin: false, sharing: false, viewing: null }])
+    const andrea = t.store.users.find((u) => u.username === 'andrea')
+    Object.assign(/** @type {object} */ (andrea), { admin: true, sharing: true })
+    const now = await t.call('GET', '/auth/session', { headers: { cookie: `hc_session=${token}` } })
+    assert.deepEqual(now.body, { open: false, username: 'andrea', admin: true, sharing: true, viewing: null }, 'read with the session on every request: a change holds at once')
     for (const junk of ['hc_session=', 'hc_session=abc', `hc_session=${'A'.repeat(43)}`, `hc_session=${'A'.repeat(100)}`, `hc_session=${token}x`, `other=${token}`, 'hc_session=%00']) {
       assert.equal((await t.call('GET', '/auth/session', { headers: { cookie: junk } })).status, 401, junk)
     }
@@ -421,4 +428,60 @@ test('nothing secret is logged: no password, token, hash or cookie in any log li
     for (const secret of ['andrea has a long password', 'wrong password here!', token, 'scrypt$', 'hc_session']) assert.ok(!all.includes(secret), secret)
     assert.ok(lines.some((l) => /login_failed/.test(l)), 'failures are audited')
   } finally { await t.close() }
+})
+
+test('POST /auth/password: a live link sets that user\'s password once, ends their sessions and needs no session', async () => {
+  /** @type {string[]} */
+  const lines = []
+  const t = await setup({ log: (l) => lines.push(l) })
+  try {
+    const old = t.tokenOf(await t.login('andrea', 'andrea has a long password'))
+    const { token } = await t.links.issue(2)
+    const short = await t.call('POST', '/auth/password', { body: { token, password: 'short' } })
+    assert.deepEqual([short.status, short.body], [400, { error: 'invalid_password', field: 'password' }])
+    assert.equal(t.linkStore.links.size, 1, 'a refused password leaves the link usable')
+
+    const done = await t.call('POST', '/auth/password', { body: { token, password: 'a completely new password' } })
+    assert.deepEqual([done.status, done.text], [204, ''])
+    assert.equal(done.headers['set-cookie'], undefined, 'it does not sign anybody in')
+    assert.equal((await t.call('GET', '/auth/session', { headers: { cookie: `hc_session=${old}` } })).status, 401, 'the old session ended')
+    assert.equal((await t.login('andrea', 'andrea has a long password')).status, 401, 'the old password is gone')
+    assert.equal((await t.login('andrea', 'a completely new password')).status, 200)
+    assert.equal((await t.login('owner', PW)).status, 200, 'nobody else changed')
+
+    const again = await t.call('POST', '/auth/password', { body: { token, password: 'yet another password!' } })
+    assert.deepEqual([again.status, again.body], [410, { error: 'invalid_link' }], 'used once')
+    assert.equal((await t.login('andrea', 'a completely new password')).status, 200)
+    assert.ok(!lines.join('\n').includes(token) && !lines.join('\n').includes('a completely new password'), 'neither the link nor a password is logged')
+    assert.ok(lines.some((l) => l.includes('"password_set_by_link"') && l.includes('"andrea"')))
+  } finally { await t.close() }
+})
+
+test('POST /auth/password refusals: an expired, unknown or malformed link is the same 410; the shape, the header and the address budget are checked', async () => {
+  const t = await setup({ addressLimit: 6 })
+  try {
+    const { token } = await t.links.issue(2)
+    const pw = 'a completely new password'
+    for (const bad of ['', 'hcp_', token.slice(0, -1), `hcp_${'A'.repeat(43)}`, token.replace('hcp_', 'hct_')]) {
+      const r = await t.call('POST', '/auth/password', { body: { token: bad, password: pw } })
+      assert.deepEqual([r.status, r.body], [410, { error: 'invalid_link' }], bad)
+    }
+    assert.equal((await t.call('POST', '/auth/password', { body: { token: 'hcp_x', password: pw } })).status, 410, 'the sixth attempt of this address')
+    assert.equal((await t.call('POST', '/auth/password', { body: { token, password: pw } })).status, 429, 'the per-address budget of the login, even for a live link')
+    assert.equal((await t.login('andrea', 'andrea has a long password')).status, 429, 'shared with the login')
+    assert.equal(t.linkStore.links.size, 1, 'the link was not used')
+    t.clock.t += 48 * 3_600_000
+    const expired = await t.call('POST', '/auth/password', { body: { token, password: pw } })
+    assert.deepEqual([expired.status, expired.body], [410, { error: 'invalid_link' }], 'expired (a new window of the budget by then)')
+  } finally { await t.close() }
+  const u = await setup()
+  try {
+    for (const body of [{}, { token: 'x' }, { token: 1, password: 'x' }, { token: 'x', password: 'y', extra: 1 }, []]) {
+      assert.deepEqual((await u.call('POST', '/auth/password', { body })).body, { error: 'bad_request' }, JSON.stringify(body))
+    }
+    assert.equal((await u.call('POST', '/auth/password', { body: { token: 'x', password: 'y' }, headers: { 'x-hc-auth': undefined } })).status, 403)
+    assert.equal((await u.call('POST', '/auth/password', { body: { token: 'x', password: 'y' }, headers: { origin: 'https://evil.example' } })).status, 403)
+    assert.equal((await u.call('GET', '/auth/password')).status, 405)
+    assert.equal((await u.call('POST', '/auth/password', { raw: '{}', headers: { 'content-type': 'text/plain' } })).status, 415)
+  } finally { await u.close() }
 })

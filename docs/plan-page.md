@@ -246,6 +246,7 @@ read these instead of redefining them (a test guards it). Tests load it with `we
 | `jsonApi(base, header, timeoutMs)` | THE fetch wrapper of the LAN JSON APIs (`food-core.ts`: `/api/food` + `X-HC-Food`, `journal.ts`: `/api/journal` + `X-HC-Journal`): `api(method, path, body?)` resolves a 2xx's JSON (`{}` without one), rejects `{code, field, status}` (`offline` / status 0 with no answer, a timeout or `file://`); built on `fetchTimeout`, the body read inside its timeout |
 | `fetchTimeout(url, init, ms, read?)` | THE timed fetch (`jsonApi`, `freshness.ts` via `fetchJson`, `profile.ts`'s `/manuales/` probe at 10 s): rejects `{name: 'TimeoutError'}` after `ms` and aborts the request (`AbortController` when present), so a hung service never leaves the Sync button busy. `read(res)` reads the body inside the same timeout (a stalled body times out too) and its result resolves. The caller's `init` is copied, never mutated; a caller `init.signal` is combined with the timeout's (`AbortSignal.any`, else relayed by hand) and its abort rejects at once with `{name: 'AbortError'}` |
 | `onUnauthenticated(fn)` | `fn` runs when ANY `/api/` call answers `401 {error: 'unauthenticated'}` (the session ended; the body is read on a clone, so the caller still gets the answer). `/api/auth/*` is excluded (its 401 is a wrong password), and nothing else notifies, so open mode, a 404 and a 5xx are untouched. One hook in `fetchTimeout`, so food, journal, settings, sync and freshness are all covered; its only listener is the sign-in sheet ([below](#sign-in-sheet)) |
+| `onReadOnly(fn)` | the coach view's twin of `onUnauthenticated`: `fn` runs when ANY `/api/` call answers `403 {error: 'read_only'}` (the session is viewing another person, [below](#coach-view-banner-and-notice); the body is read on a clone). Same exclusions: `/api/auth/*` and anything outside `/api/` never notify, and a `403` with another error is untouched. One hook in `fetchTimeout`; its only listener is `signin.ts`, which writes the notice into the banner |
 | `fetchJson(url, init, ms)` | `fetchTimeout` + the JSON body of a 2xx (`null` otherwise), read inside the timeout: `freshness.ts`'s status reads + Sync POST at 15 s |
 | `esc` (`null` / `undefined` → `''`), `format`, `isoDate`, `todayIso`, `daysOld`, `shiftIso`, `MS_PER_DAY`, `STALE_DAYS` | string / ISO date helpers, constants |
 | `nf`, `num`, `int`, `pct`, `hours`, `duration` (h:mm), `numInput` (an input's value, never grouped) | thin wrappers adding the page `LOCALE` to `HC_FMT` |
@@ -313,7 +314,7 @@ LOOP's own login ([`lan-services.md`](lan-services.md) → Login). It asks `GET 
 | Answer | State | Page |
 | --- | --- | --- |
 | `200 {open: true}` | `open` (no user has a password: single-user mode) | as always; no sheet, no Sign out |
-| `200 {open: false, username}` | `signedin` | as always; the profile sheet shows Sign out ([`profile.md`](profile.md)) |
+| `200 {open: false, username, admin, sharing, viewing}` | `signedin` | as always; the profile sheet shows Sign out, the sharing switch and, for an admin, People ([`profile.md`](profile.md)); `viewing` set = the [coach view](#coach-view-banner-and-notice) |
 | `401` | `signedout` | the sign-in sheet opens |
 | anything else (404 from a server without `/auth`, 5xx, no answer, an odd body) | `unknown` | as always |
 
@@ -331,6 +332,33 @@ case but `401` the page is exactly as it was before the login existed.
   the field the moment the form is submitted and lives only in one local variable: never in storage, the state or a
   global. On success the page reloads, which loads the live data exactly as a normal load does.
 - **Sign-out** lives in the profile sheet (`HCAuth.signOut()`, `POST /api/auth/logout`), then the sheet opens.
+- **State and methods.** `HCAuth.state()` is `{status, username, admin, sharing, viewing}`: `admin` and `sharing` are booleans, `viewing`
+  is the viewed person's username or `null`; a server that predates them (or an odd value) means `false` / `false` / `null`, and
+  they are `false` / `false` / `null` outside `signedin`. `onChange` listeners hear a change of any of them. Beside `check()` and
+  `signOut()`: `setSharing(on)` (`POST /api/auth/sharing {sharing}`, resolves the saved value; the profile's switch), `view(name)`
+  (`POST /api/auth/view {username}`) and `unview()` (`POST /api/auth/unview`): after a successful `view` / `unview` the page
+  reloads, because the HTML itself belongs to another person; all three reject `{code, status}` on a failure.
+- **Set-password mode.** The address fragment `#set-password=<token>` (`^hcp_[A-Za-z0-9_-]{43}$`; the fragment never reaches a
+  server, [`lan-services.md`](lan-services.md) → Password links) turns the sign-in sheet / [sign-in page](#the-sign-in-page)
+  into a "Choose your password" form: two password fields (`new-password` autofill hints) with ONE show / hide control, 12 to
+  256 characters and both equal (checked in the page, nothing is sent and the text stays on a mistake), then `POST
+  /api/auth/password {token, password}` with the `X-HC-Auth` header. `204` → the fragment is removed (`history.replaceState`)
+  and the normal form shows with "Password set. Sign in." (no session is started). Errors: `400 invalid_password`, `410
+  invalid_link` ("This link is no longer valid. Ask for a new one."), `429 rate_limited`, offline, anything else generic; the
+  fields are cleared and the link is kept until it is spent. The token lives in one local variable: never logged, stored,
+  put in another URL, the state or a global (guarded in `signin.test.mjs`).
+
+#### Coach view: banner and notice
+
+While `viewing` is set (an admin looking, read-only, at a person who shares, [`lan-services.md`](lan-services.md) → Coach view)
+`signin.ts` puts a banner as the FIRST element of `<body>` (`#hc-coach`, `.coach-bar` in `profile.css`): "Viewing {name} ·
+read-only" and a "Back to my page" button (`HCAuth.unview()`, then the reload). It is in flow, so it covers nothing at rest, and
+sticky, so it stays while scrolling; its top padding is the iOS safe area; it sits under the detail sheets (z 59, they are
+full-screen) and the mini dial slides in below it (`html.coach-on`). Every write is refused by the server (`403 read_only`);
+the page does not disable its controls: `HC.onReadOnly` makes the banner's text read "Read-only: you are viewing {name}'s
+page." for five seconds (a live region, `#coach-txt`) instead of a generic failure. A refused write on a page that did not know
+it was a view asks the session once and draws the banner. The sharing switch and the People area are not drawn while viewing.
+Per-browser state: see [`profile.md`](profile.md) → Per-browser storage and the coach view.
 - The static page is not served without a session either: a visitor with no session gets the data-free
   [sign-in page](#the-sign-in-page) instead ([`lan-services.md` → How a page is served](lan-services.md#how-a-page-is-served)).
 

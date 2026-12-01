@@ -23,7 +23,7 @@ const DIST = path.join(path.dirname(here), '.test-dist');
 // Re-measured 2026-10-15 (page quality pass): 109.9 KB before, 108.9 KB after deleting ~1.4 KB of dead rules
 // (.mac*, .meal-desc, .day-panel[hidden], .dash-sec*, .sc-sub, .sc-comp*, .sc-gated, .dial-foot) and adding
 // the 44 px hit bands (.chip::before, .day-lbl::before); budget lowered to keep a ~1 KB margin.
-const CSS_BUDGET = 112_000; // 110_000 until 2026-11-30 (the sign-in screen's own look, owner-approved); 111_000 until 2026-10-15; 108_000 until 2026-10-14 (onboarding visual pass, owner-approved)
+const CSS_BUDGET = 113_000; // 112_000 until 2026-12-01 (the coach view's banner, owner-approved); 110_000 until 2026-11-30 (the sign-in screen's own look, owner-approved); 111_000 until 2026-10-15; 108_000 until 2026-10-14 (onboarding visual pass, owner-approved)
 const FONT_FACE = /@font-face\{[^}]*\}/g;
 
 /** @param {string} html */

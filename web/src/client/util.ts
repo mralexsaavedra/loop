@@ -110,18 +110,27 @@ var HC = (function () {
   function onUnauthenticated(fn: () => void): void {
     unauthListeners.push(fn);
   }
-  function tellUnauthenticated(): void {
-    unauthListeners.slice().forEach(function (fn) {
+  // The coach view (docs/lan-services.md -> Coach view): while a session views another person's page the server
+  // answers every write 403 {error: 'read_only'}. Same mechanism and exclusions as above: any /api/ answer (not
+  // /api/auth/*) tells the HC.onReadOnly listeners once (client/signin.ts shows the notice).
+  var readOnlyListeners: Array<() => void> = [];
+  function onReadOnly(fn: () => void): void {
+    readOnlyListeners.push(fn);
+  }
+  function tell(listeners: Array<() => void>): void {
+    listeners.slice().forEach(function (fn) {
       try { fn(); } catch (e) { /* a listener never breaks the request */ }
     });
   }
-  function watchUnauthenticated(url: string, r: Response | null): void {
-    if (!r || r.status !== 401 || typeof url !== 'string' || url.indexOf('/api/') !== 0 || url.indexOf('/api/auth/') === 0) return;
-    if (typeof r.clone !== 'function') { tellUnauthenticated(); return; }
+  function watchAnswers(url: string, r: Response | null): void {
+    if (!r || (r.status !== 401 && r.status !== 403) || typeof url !== 'string' || url.indexOf('/api/') !== 0 || url.indexOf('/api/auth/') === 0) return;
+    var unauth = r.status === 401;
+    if (typeof r.clone !== 'function') { if (unauth) tell(unauthListeners); return; }
     try {
       r.clone().json().then(function (d: { error?: unknown } | null) {
-        if (d && d.error === 'unauthenticated') tellUnauthenticated();
-      }, function () { /* no JSON body: not the server's unauthenticated answer */ });
+        if (unauth && d && d.error === 'unauthenticated') tell(unauthListeners);
+        else if (!unauth && d && d.error === 'read_only') tell(readOnlyListeners);
+      }, function () { /* no JSON body: not one of the server's answers */ });
     } catch (e) { /* ditto */ }
   }
   // The ONE timed fetch (jsonApi above, client/freshness.ts, client/profile.ts): fetch(url, init) that rejects
@@ -162,7 +171,7 @@ var HC = (function () {
       }
       if (settled) return;
       try {
-        fetch(url, opts).then(function (r) { watchUnauthenticated(url, r); return read ? read(r) : r; })
+        fetch(url, opts).then(function (r) { watchAnswers(url, r); return read ? read(r) : r; })
           .then(function (v) { finish(resolve, v); }, function (e) { finish(reject, e); });
       } catch (e) {
         finish(reject, e);
@@ -705,6 +714,7 @@ var HC = (function () {
     jsonApi: jsonApi,
     fetchTimeout: fetchTimeout,
     onUnauthenticated: onUnauthenticated,
+    onReadOnly: onReadOnly,
     fetchJson: fetchJson,
     DASH: HC_FMT.DASH,
     int: int,

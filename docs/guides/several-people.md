@@ -209,10 +209,29 @@ docker compose exec -it loop-server node services/loop-ingest/scripts/user.js de
 - You can delete a person while the server is running, also while their page is being built: the server does not start a
   build that was waiting for them, and removes what a build in progress leaves behind.
 
+## From the page: the People sheet, password links and the coach view
+
+Since 1.12.0 the install's first user is its **admin**, and most of the above can be done from the page instead of a
+shell.
+
+- **People.** The admin opens their profile → **People** → **Manage**. There they add a person, rename or delete one,
+  create machine tokens (shown once: copy it then), and connect that person's own Strava (their client id, then the
+  authorisation link, then the client secret and the code) and Garmin key.
+- **Password link.** In a person's panel, **Password link** makes a link that works once and for 48 hours. Send it to
+  them; they open it and choose their own password. A new link cancels the previous one.
+- **Coach view.** Each person can turn on **Share with my coach** in their profile (off by default). The admin then
+  sees **View their page** in that person's panel: the page opens read-only under a banner with a **Back to my page**
+  button. Nothing can be changed while viewing, and the person can turn sharing off at any time, which ends the view.
+- Another admin: `user.js admin <username> on` (and `off`; the only admin cannot be turned off). Sharing for someone
+  who asked you to: `user.js share <username> on`.
+
+The person who runs the install can always read the database: the sharing switch is about what the page shows and to
+whom, not a barrier against the operator.
+
 ## What is not there
 
-- **No self sign-up**, and no password reset from the page: the operator does it with the tool.
-- **No "connect Strava" button** in the page: the operator connects it with `strava` and `garmin` above.
+- **No self sign-up**: an admin adds each person. A forgotten password is a new password link from the admin (or
+  `set-password`).
 - A host-mode install (the services run from a clone) does not support passwords or several people: use the images.
 
 ## Security notes

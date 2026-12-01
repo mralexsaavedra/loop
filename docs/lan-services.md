@@ -138,7 +138,7 @@ the proxied routes answer `502` / `504` and the page itself is still served.
 Both modes serve the same page with the same nginx configuration (`services/loop-web/nginx.conf.template`, copied
 unchanged into the `loop-web` image), and the page is served to a person only through the service's session check
 ([how a page is served](#how-a-page-is-served)): gzipped (server level: the page, CSS / JS / JSON, ≥ 1 KB, level 5, `Vary`;
-the six proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`,
+the seven proxied data routes (`/api/sync`, `/api/sync/status`, `/api/food/`, `/api/journal/`, `/api/auth/`, `/api/admin/`,
 `/ingest/health-auto-export`) are `gzip off` — their responses reflect request input next to stored data, a
 BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is rebuilt hourly AND on demand under a
 **sequence protocol** (no clock comparison anywhere):
@@ -178,7 +178,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   plus the food log prefix `/api/food/*` → ingest `/food/*` (GET / POST / PUT / DELETE, 16 KB, the
   `X-HC-Food` header forwarded; see [`nutrition-food-log.md` → Security](nutrition-food-log.md#security)), the journal prefix `/api/journal/*` →
   ingest `/journal/*` (GET / PUT, 16 KB, the `X-HC-Journal` header forwarded; `docs/journal.md`), the login prefix `/api/auth/*` →
-  ingest `/auth/*` (GET / POST, 16 KB, the `X-HC-Auth` header and `X-Forwarded-Proto` forwarded; cookies pass through untouched) and EXACTLY `POST /ingest/health-auto-export`
+  ingest `/auth/*` (GET / POST, 16 KB, the `X-HC-Auth` header and `X-Forwarded-Proto` forwarded; cookies pass through untouched), the admin prefix `/api/admin/*` →
+  ingest `/admin/*` (GET / POST / PUT / DELETE, 16 KB, the `X-HC-Admin` header forwarded) and EXACTLY `POST /ingest/health-auto-export`
   → the same ingest route (the iOS Shortcut upload when loop-web is the public entry and ingest is not
   exposed: `Authorization` / `Automation-Name` / `Content-Type` forwarded, no `Bearer` token → `401`
   before the body is read, ingest checks the bearer, `client_max_body_size 8m` = ingest's
@@ -214,8 +215,8 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
   `SETGID`; `loop-web`: `CHOWN`, `SETUID`, `SETGID`; `loop-server` / host-mode `loop-ingest`: none), `no-new-privileges`, memory / CPU /
   process limits and json-file logs rotated at 3 x 10 MB; `loop-web` has a healthcheck on `/nginx-health`
   (nginx answers it, no proxy). Details: each service's README; pinned by `scripts/loop-web-config.test.mjs`.
-- **Rate limits.** nginx `limit_req` on the six proxied locations only (`429` over the burst, per client
-  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*`, `/api/auth/*` share 10 r/s, burst 60;
+- **Rate limits.** nginx `limit_req` on the seven proxied locations only (`429` over the burst, per client
+  address): `/api/sync`, `/api/sync/status`, `/api/food/*`, `/api/journal/*`, `/api/auth/*`, `/api/admin/*` share 10 r/s, burst 60;
   `/ingest/health-auto-export` 60 r/min, burst 20. The page, `status.json` and `/manuales/` are never limited
   (pinned by `scripts/loop-web-config.test.mjs`).
 - **Health + tokens.** `/healthz` stays 200 but adds `degraded: true` when Strava is configured and its
@@ -288,8 +289,9 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `400 bad_request`; EVERY credential failure (unknown user, a user without a password, a wrong password, a username or
     password no user could have) is the same `401 {"error":"invalid_credentials"}`. `POST /auth/logout` → `204`, the
     session row deleted and the cookie cleared (`Max-Age=0`), also without a session. `GET /auth/session` → `200
-    {"open":true}` in open mode, `200 {"open":false,"username":…}` with a session, `401 {"error":"unauthenticated"}`
-    without one. Unknown `/auth/*` path `404`, wrong method `405`.
+    {"open":true}` in open mode, `200 {"open":false,"username":…,"admin":…,"sharing":…}` with a session (`admin`: this user may
+    manage users and view the people who share; `sharing`: this user's consent to be viewed; both are read with the
+    session on every request, so a change holds at once), `401 {"error":"unauthenticated"}` without one. Unknown `/auth/*` path `404`, wrong method `405`.
   - **Session cookie** `hc_session`: 32 random bytes (base64url), `HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
     and `Secure` when the browser used HTTPS. HTTPS is read from `X-Forwarded-Proto: https` only, which loop-web's
     nginx sets (`$hc_forwarded_proto`: the tunnel's own `https`, else the scheme nginx saw); a client reaching the
@@ -327,8 +329,10 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `docker compose exec loop-server node services/loop-ingest/scripts/user.js …`): `add <username>` (no password: it cannot
     sign in), `set-password <username>` (asked twice without echo on a terminal, `-it`; with a piped stdin the whole
     input minus one trailing newline, `printf '%s' "$PW" | docker compose exec -T loop-server node … set-password andrea`;
-    never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date;
-    never a hash), `rename <old> <new>` (only the name changes: sessions, tokens and data keep working; a taken name is
+    never an argument; ends every session of that user), `list` (usernames, whether a password is set, created date,
+    admin, shares; never a hash), `admin <username> on|off` (the admin flag of `sql/026`: the install's first user is the
+    admin after the migration; the only admin is never turned off) and `share <username> on|off` (that user's consent to
+    be viewed read-only by the admins, off for every new user), `rename <old> <new>` (only the name changes: sessions, tokens and data keep working; a taken name is
     refused), `delete <username>` (the user and **every** row and folder of theirs, **never undoable**: dump the database
     first; one transaction over every table of `IMPORT_TABLES`, then the folders `users/<id>/` under the data root, the site
     folder and the files folder, whose path is printed to remove by hand when it is read-only; the owner, user 1, is never
@@ -336,6 +340,56 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `--dry-run` lists the rows per table and the folders and deletes nothing), and the `token` commands of the [machine tokens](#machine-tokens) below. Setting the first password ends open mode. A restart with NO password left (for example after restoring a
     backup taken before any password existed) starts in open mode again: every person route then acts for user 1 without
     a login, and the start-up log says `"mode":"open"`; set a password again before exposing the server.
+  - **Admin routes** (`src/admin-routes.js`, `/admin/*`, from the page `/api/admin/*`): the user management of the
+    script, for a signed-in **admin** (`app_user.is_admin`, `sql/026`: the install's first user after the migration;
+    `user.js admin <username> on|off` for anybody else). Only a session counts: open mode is `403 login_required`, no
+    session `401`, a session that is not an admin `403 forbidden`, and a machine token or a run credential is never an
+    admin. The role is read with the session on every request. `GET /admin/users` (username, whether a password is set,
+    admin, sharing, created, `owner`, `self`; never a hash), `POST /admin/users {username}` (`201`; `409
+    username_taken`, `400 invalid_username`), `PUT /admin/users/<name> {username}` (rename), `DELETE /admin/users/<name>
+    {confirm: <name>}` (everything of that user, **never undoable**; `403 owner_never_deleted` for user 1, `403
+    cannot_delete_self`, `400 confirmation_mismatch`; answers `{deleted, manual}` where `manual` lists a folder it could
+    not remove, the read-only files folder of the default install), `GET` / `POST /admin/users/<name>/tokens` (`POST
+    {label}` answers `{id, token}`: the token is in that one answer and nowhere else, only its hash is stored) and
+    `DELETE /admin/tokens/<id>` (`204`). Strava and Garmin of any user: `GET /admin/users/<name>/providers` (`{strava,
+    garmin, garminExpires}`: what is connected, never a secret), `POST /admin/strava/authorize-url {clientId}` (`{url}`,
+    the address that person opens signed in to THEIR Strava), `PUT /admin/users/<name>/strava {clientId, clientSecret,
+    code}` (the user's own API app; `code` is the code or the whole redirected address; `200 {athlete, scope}`; `400
+    invalid_client_id` / `invalid_client_secret` / `no_code`, `502 strava_refused` / `strava_no_refresh_token` /
+    `strava_unreachable`; nothing is stored on a failure and Strava's own text is never passed on), `PUT
+    /admin/users/<name>/garmin {apiKey, expires}` (`expires` a `YYYY-MM-DD` date or `''`; `204`) and `DELETE` on both
+    (`204`). A stored secret is never answered by any route, and a connection made or removed here holds for that
+    user's next sync at once. Same layers as the login routes with the header `X-HC-Admin: 1`; every change is
+    one log event with the admin's and the target's username, never a token. The rules shared with the script (token
+    label, token issue, the order of a delete, what a pasted secret may be, the Strava connection) live once in
+    `src/user-admin.js`; Strava's authorization steps are `src/strava-oauth.js`.
+  - **Password links** (`src/password-links.js`, `sql/027`): so that an admin never knows a password, `POST
+    /admin/users/<name>/password-link` answers `201 {token, expires}`, a one-time link token (`hcp_` + 32 random bytes;
+    only its SHA-256 is stored) valid for 48 hours; a user has at most one, a new one cancels the old one. Whoever holds
+    it sets that user's password once with `POST /auth/password {token, password}` → `204` (no session needed and none
+    started): the password is set, every session of that user ends and the link is deleted, in one statement, so two
+    requests with the same link cannot both win. `400 invalid_password` (12 to 256 characters; the link stays usable),
+    `410 invalid_link` for a link that is unknown, expired, used or malformed (one answer for all, and decided before any
+    password hashing). The route shares the login's per-address budget. Neither a link nor a password is ever logged.
+    The page puts the token in the address's fragment (`/#set-password=<token>`), which browsers never send to a server.
+  - **Coach view** (`sql/026` + `sql/028`, `src/sessions.js`): an admin can look, **read-only**, at the page and data of
+    a person who agreed to it. Consent is `app_user.share_with_coach`, off for every new user: the person switches it
+    with `POST /auth/sharing {sharing}` (their own session only; the operator can set it for them with `user.js share
+    <username> on|off`). `POST /auth/view {username}` starts the view on the admin's session (`403 not_shared` for
+    anything else: not an admin, no such user, a user who does not share, yourself; one answer), `POST /auth/unview`
+    ends it, and `GET /auth/session` says `viewing`. While a session views somebody:
+    every route a person uses (`/food/*`, `/journal/*`, `GET /sync/status`, the page, `status.json` and the manuals
+    through `GET /site`) answers the **viewed** user's data, and **every request that is not a `GET` or `HEAD` is `403
+    {"error":"read_only"}`, whatever the route** (`/auth/*` excepted, so the view and the session can be ended): one
+    check in `server.js` before every other route, so a route added later cannot forget it, and `identify()` refuses
+    the same request again as a backstop. The view counts only while the viewer is an admin, the viewed user shares and
+    is somebody else; the three conditions are in the query that reads the session, so consent taken back, or a role
+    removed, ends the view at the very next request. It ENDS: the same statement that takes consent back (or removes
+    the role) clears the view from the sessions that had it, so giving consent again later starts nothing by itself.
+    While a session views somebody the `/admin/*` routes answer `403 viewing`, reads included. It lives on the session row: per browser, gone at sign-out, and
+    cleared when the viewed user is deleted. Starting a view is logged (`view_started`, who and whom). The server's
+    owner can always read the database: the switch is about what the page shows and to whom, not a technical barrier
+    against the person who runs the install.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
     `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
     is still **per install** (not per user): the install defaults (`HC_LOCALE`, `HC_VERSION`); the provider accounts are per user

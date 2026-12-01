@@ -491,7 +491,7 @@ test('each registered view key belongs to ONE client script, always a string lit
       owner.set(lit[2], f);
     }
   }
-  assert.deepEqual([...owner.keys()].sort(), ['dash-edit', 'food-add', 'home-edit', 'hoy-session', 'journal', 'journal-insights', 'onboarding', 'profile', 'shortcuts', 'tonight']);
+  assert.deepEqual([...owner.keys()].sort(), ['dash-edit', 'food-add', 'home-edit', 'hoy-session', 'journal', 'journal-insights', 'onboarding', 'people', 'profile', 'shortcuts', 'tonight']);
 });
 
 test('only util.ts writes window.HCViews: every other client script registers through HC.registerView', () => {
@@ -541,6 +541,57 @@ test('onUnauthenticated: a throwing listener never breaks the others or the requ
   const HC = apiCtx({ fetch: () => Promise.resolve(res(401, { error: 'unauthenticated' })) });
   HC.onUnauthenticated(() => { throw new Error('boom'); });
   HC.onUnauthenticated(() => { calls++; });
+  await HC.fetchTimeout('/api/journal/x', {}, 1000);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(calls, 1);
+});
+
+/** a real Response can be cloned: the answer is peeked at on the clone, the caller reads the original
+ * @param {number} status @param {unknown} body */
+const cloneable = (status, body) => ({ ...res(status, body), clone: () => res(status, body) });
+
+/* HC.onReadOnly: the coach view's trigger (client/signin.ts). A 403 `read_only` from any /api/* call (not /api/auth/*)
+ * is reported once per answer; nothing else is, and the unauthenticated hook keeps its own rules. */
+test('onReadOnly: a 403 read_only from an /api/ call notifies the listeners once per answer (and still rejects as before)', async () => {
+  let calls = 0, unauth = 0;
+  const HC = apiCtx({ fetch: () => Promise.resolve(cloneable(403, { error: 'read_only' })) });
+  HC.onReadOnly(() => { calls++; });
+  HC.onUnauthenticated(() => { unauth++; });
+  await assert.rejects(HC.jsonApi('/api/food', 'X-HC-Food', 1000)('POST', '/log', {}), (/** @type {ApiError} */ e) => e.code === 'read_only' && e.status === 403);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(calls, 1);
+  const r = await HC.fetchTimeout('/api/journal/x', { method: 'PUT' }, 1000);
+  assert.equal(r.status, 403, 'the caller still gets the answer');
+  await new Promise((r2) => setTimeout(r2, 5));
+  assert.equal(calls, 2);
+  assert.equal(unauth, 0, 'a 403 is never the expired-session trigger');
+});
+
+test('onReadOnly: nothing but an /api/ 403 read_only notifies', async () => {
+  let calls = 0;
+  /** @param {string} url @param {number} status @param {unknown} [body] */
+  const run = async (url, status, body) => {
+    const answer = { ...res(status, body), clone: () => res(status, body) };
+    const HC = apiCtx({ fetch: () => Promise.resolve(answer) });
+    HC.onReadOnly(() => { calls++; });
+    await HC.fetchTimeout(url, {}, 1000);
+    await new Promise((r) => setTimeout(r, 5));
+  };
+  await run('/api/food/log', 200, { ok: true });
+  await run('/api/food/log', 403, { error: 'forbidden' });
+  await run('/api/food/log', 401, { error: 'read_only' });
+  await run('/api/auth/sharing', 403, { error: 'read_only' });
+  await run('/api/admin/users', 403, { error: 'forbidden' });
+  await run('/status.json', 403, { error: 'read_only' });
+  await run('/api/food/log', 403, undefined);
+  assert.equal(calls, 0);
+});
+
+test('onReadOnly: a throwing listener never breaks the others or the request', async () => {
+  let calls = 0;
+  const HC = apiCtx({ fetch: () => Promise.resolve(cloneable(403, { error: 'read_only' })) });
+  HC.onReadOnly(() => { throw new Error('boom'); });
+  HC.onReadOnly(() => { calls++; });
   await HC.fetchTimeout('/api/journal/x', {}, 1000);
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(calls, 1);

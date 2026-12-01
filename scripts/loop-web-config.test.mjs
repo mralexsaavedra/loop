@@ -31,16 +31,16 @@ function locations(conf) {
   return [...conf.matchAll(/location\s+((?:"[^"]*"|[^{"])+?)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)].map((m) => ({ spec: m[1].trim(), body: m[2] }));
 }
 
-test('nginx proxies ONLY /api/sync, /api/sync/status, /ingest/health-auto-export (exact), the /api/food/ + /api/journal/ + /api/auth/ prefixes and the internal page decision /_hc/site, to the loop-ingest service over loop-net', () => {
+test('nginx proxies ONLY /api/sync, /api/sync/status, /ingest/health-auto-export (exact), the /api/food/ + /api/journal/ + /api/auth/ + /api/admin/ prefixes and the internal page decision /_hc/site, to the loop-ingest service over loop-net', () => {
   const proxied = locations(nginx).filter((l) => /proxy_pass\s/.test(l.body));
-  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/auth/', '/api/food/', '/api/journal/', '= /_hc/site', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
+  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/admin/', '/api/auth/', '/api/food/', '/api/journal/', '= /_hc/site', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
   const target = (/** @type {string} */ spec) => /** @type {RegExpExecArray} */ (/proxy_pass\s+([^;]+);/.exec(/** @type {Location} */ (proxied.find((l) => l.spec === spec)).body))[1];
   assert.equal(target('= /api/sync'), 'http://loop-ingest/sync');
   assert.equal(target('= /api/sync/status'), 'http://loop-ingest/sync/status');
   assert.equal(target('= /_hc/site'), 'http://loop-ingest/site');
   assert.match(/** @type {Location} */ (proxied.find((l) => l.spec === '= /api/sync')).body, /limit_except POST/);
   assert.match(/** @type {Location} */ (proxied.find((l) => l.spec === '= /api/sync/status')).body, /limit_except GET/);
-  assert.equal((nginx.match(/proxy_pass\s/g) || []).length, 7, 'no other proxy_pass anywhere');
+  assert.equal((nginx.match(/proxy_pass\s/g) || []).length, 8, 'no other proxy_pass anywhere');
 });
 
 test('nginx /api/food/: ingest /food/ only, GET/POST/PUT/DELETE, the body passed, 16 KB cap, the X-HC-Food header forwarded', () => {
@@ -91,8 +91,20 @@ test('nginx /api/auth/: ingest /auth/ only, GET/POST, 16 KB cap, the X-HC-Auth h
   assert.deepEqual(map[1].split('\n').map((x) => x.trim().replace(/\s+/g, ' ')).filter(Boolean), ['default $scheme;', 'https https;']);
 });
 
-test('nginx /api/food/ + /api/journal/ + /api/auth/ forward the Host the browser asked for as X-Forwarded-Host (ingest binds the write Origin to it)', () => {
-  for (const spec of ['/api/food/', '/api/journal/', '/api/auth/']) {
+test('nginx /api/admin/: ingest /admin/ only, GET/POST/PUT/DELETE, 16 KB cap, the X-HC-Admin header, no CORS', () => {
+  const a = locations(nginx).find((l) => l.spec === '/api/admin/');
+  assert.ok(a, 'a prefix location for user management');
+  assert.match(a.body, /proxy_pass\s+http:\/\/loop-ingest\/admin\/;/);
+  assert.match(a.body, /limit_except GET POST PUT DELETE \{ deny all; \}/);
+  assert.match(a.body, /client_max_body_size 16k;/, 'same cap as the service');
+  assert.match(a.body, /proxy_set_header X-HC-Admin \$http_x_hc_admin;/);
+  assert.match(a.body, /proxy_set_header Host loop-ingest;/);
+  assert.match(a.body, /limit_req zone=hc_api burst=\d+ nodelay;/);
+  assert.doesNotMatch(a.body, /add_header\s+Access-Control/i, 'never approves a cross-site request');
+});
+
+test('nginx /api/food/ + /api/journal/ + /api/auth/ + /api/admin/ forward the Host the browser asked for as X-Forwarded-Host (ingest binds the write Origin to it)', () => {
+  for (const spec of ['/api/food/', '/api/journal/', '/api/auth/', '/api/admin/']) {
     const l = locations(nginx).find((x) => x.spec === spec);
     assert.match(/** @type {Location} */ (l).body, /proxy_set_header X-Forwarded-Host \$http_host;/, spec);
   }
@@ -310,7 +322,7 @@ test('nginx: no host.docker.internal / host port left; one upstream loop-ingest:
   const directives = nginx.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   assert.doesNotMatch(directives, /host\.docker\.internal|INGEST_PORT/);
   const targets = [...directives.matchAll(/proxy_pass\s+([^;]+);/g)].map((m) => m[1]);
-  assert.equal(targets.length, 7);
+  assert.equal(targets.length, 8);
   for (const t of targets) assert.match(t, /^http:\/\/loop-ingest\//, t);
   assert.match(directives, /^resolver 127\.0\.0\.11 valid=\d+s ipv6=off;$/m, 'Docker embedded DNS: a recreated ingest container is followed');
   assert.match(directives, /upstream loop-ingest \{\n\s+zone loop-ingest \d+k;\n\s+server loop-ingest:8088 resolve;\n\s*\}/,
@@ -561,7 +573,7 @@ test('nginx limit_req: every proxied location is rate-limited (429), generously,
   const head = directives.slice(directives.indexOf('server {'), directives.indexOf('location '));
   assert.match(head, /^\s*limit_req_status 429;/m);
   const proxied = locations(nginx).filter((l) => /proxy_pass\s/.test(l.body));
-  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/auth/', '/api/food/', '/api/journal/', '= /_hc/site', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
+  assert.deepEqual(proxied.map((l) => l.spec).sort(), ['/api/admin/', '/api/auth/', '/api/food/', '/api/journal/', '= /_hc/site', '= /api/sync', '= /api/sync/status', '= /ingest/health-auto-export']);
   for (const l of proxied) {
     const zone = l.spec === '= /ingest/health-auto-export' ? 'hc_ingest' : l.spec === '= /_hc/site' ? 'hc_site' : 'hc_api';
     const m = new RegExp(`limit_req zone=${zone} burst=(\\d+) nodelay;`).exec(l.body);

@@ -35,6 +35,10 @@ import { DEFAULT_USER_ID, machineUserId } from './tenancy.js'
 import { createAuthStore } from './auth-db.js'
 import { createAuthService } from './sessions.js'
 import { createAuthRoutes } from './auth-routes.js'
+import { createAdminRoutes } from './admin-routes.js'
+import { createPasswordLinkStore } from './password-link-db.js'
+import { createPasswordLinks } from './password-links.js'
+import { createUserEraser } from './user-delete.js'
 import { createSiteRoutes, createSiteMarker } from './site-routes.js'
 
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
@@ -193,8 +197,8 @@ const NO_ROUTES = { handle: async () => false }
  *   garminEnabled?: boolean | (() => boolean), garminSync?: Runnable | null, garminFor?: (userId: number) => Promise<Runnable | null>, garminAvailable?: () => boolean,
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
  *   foodRoutes: RouteModule, journalRoutes?: RouteModule, documentRoutes?: RouteModule, filesExportRoutes?: RouteModule,
- *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule, siteRoutes?: RouteModule,
- *   identify: (req: Req) => Promise<{ userId: number } | null>,
+ *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule, adminRoutes?: RouteModule, siteRoutes?: RouteModule,
+ *   identify: (req: Req) => Promise<{ userId: number } | null>, isViewing?: (req: Req) => Promise<boolean>,
  *   syncRoutes: { handleSync: (req: Req, res: Res, userId: number) => unknown, handleStatus: (req: Req, res: Res, userId: number) => Promise<void> },
  *   handleExport: (req: Req, res: Res, url: URL) => Promise<void>, handleStravaExport: (req: Req, res: Res, url: URL) => Promise<void>,
  *   handleAthleteExport: (req: Req, res: Res) => Promise<void>
@@ -223,11 +227,15 @@ export function createHandler ({
   stravaAnnotateRoutes = NO_ROUTES,
   // POST /auth/login, /auth/logout, GET /auth/session (auth-routes.js)
   authRoutes = NO_ROUTES,
+  // /admin/*: user management for a signed-in admin (admin-routes.js)
+  adminRoutes = NO_ROUTES,
   // GET /site: which file of the site folder a request is served (site-routes.js); loop-web's nginx obeys its X-Accel-Redirect
   siteRoutes = NO_ROUTES,
   // who a PERSON's request acts for (sessions.js): an identity, or null = not signed in (401); every route a person
   // uses (/food, /journal, POST /sync, GET /sync/status) asks it; the bearer-token routes never do
   identify,
+  // whether the request's session is viewing another user (the coach view): then it may only read
+  isViewing = async () => false,
   syncRoutes,
   handleExport,
   handleStravaExport,
@@ -307,6 +315,15 @@ export function createHandler ({
       }
 
       if (await authRoutes.handle(req, res, url)) return
+      // THE COACH VIEW IS READ-ONLY (sessions.js, sql/028): a session that is viewing another user writes nothing, whatever
+      // the route (the login routes above are the exception: they end the view or the session). One place, before every
+      // other route, so a route added later cannot forget it; identify() refuses the same request again as a backstop.
+      if (req.method !== 'GET' && req.method !== 'HEAD' && await isViewing(req)) {
+        req.resume()
+        send(res, 403, { error: 'read_only' })
+        return
+      }
+      if (await adminRoutes.handle(req, res, url)) return
       if (await siteRoutes.handle(req, res, url)) return
       if (await foodRoutes.handle(req, res, url)) return
       if (await journalRoutes.handle(req, res, url)) return
@@ -507,7 +524,8 @@ async function main () {
   // user 1's; any other bearer token is a per-user machine token looked up by its hash (machine-tokens.js)
   // A refresh child of another user holds a short-lived run credential instead (run-credentials.js): checked in memory first.
   const runCredentials = createRunCredentials()
-  const resolveMachineToken = createTokenResolver({ store: createMachineTokenStore(pool) })
+  const machineTokens = createMachineTokenStore(pool)
+  const resolveMachineToken = createTokenResolver({ store: machineTokens })
   const checkBearer = createBearerCheck(INGEST_TOKEN, { resolveToken: resolveMachineToken, resolveRunToken: runCredentials.resolve })
   const handleExport = createExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
   const handleStravaExport = createStravaExportHandler({ pool, token: INGEST_TOKEN, checkBearer })
@@ -525,9 +543,10 @@ async function main () {
   const fileSeq = () => (container ? readPublishedSeq(build.siteDir) : readTriggerSeq(TRIGGER_DIR))
   // Garmin has its own optional tables (015): until 015_garmin.sql ran (or if it failed) the loop stays off and its routes answer 503.
   let garminReady = false
+  const providerCredentials = createProviderCredentialStore(pool)
   const providers = createProviderSyncs({
     pool,
-    store: createProviderCredentialStore(pool),
+    store: providerCredentials,
     env: process.env,
     ownerId: DEFAULT_USER_ID,
     // read when a user's sync is built, after the composition below (builds is declared further down)
@@ -561,11 +580,14 @@ async function main () {
   // install stays in open single-user mode (every person route acts as user 1, as before login existed); as soon as
   // one has, a session is required. One line at start-up says which mode this is (see start()). A request carrying a
   // run credential (a refresh child's reads of /food and /journal) is that run's user (run-credentials.js).
-  const auth = createAuthService({ store: createAuthStore(pool) })
+  const authStore = createAuthStore(pool)
+  const auth = createAuthService({ store: authStore })
   // who a person-route request is: a run credential (the refresh child), else a machine token (a coach clone acting for its
   // user), else the browser's session. The env token is NOT an identity here once a password exists.
   const identify = withRunCredential(withMachineToken((/** @type {Req} */ req) => auth.identify(req), resolveMachineToken), runCredentials)
-  const authRoutes = createAuthRoutes({ auth, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
+  // one-time links to set a password: an admin issues one (admin-routes.js), its holder uses it once (POST /auth/password)
+  const passwordLinks = createPasswordLinks({ store: createPasswordLinkStore(pool), onPasswordSet: () => auth.passwordChanged() })
+  const authRoutes = createAuthRoutes({ auth, links: passwordLinks, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
 
   // PER-USER DISK (container mode; lib/user-paths.mjs is the one path rule, loaded here because the plain loop-ingest image
   // does not ship lib/): user 1's data root, files folder and site dir are the configured ones, every other user's sit
@@ -575,6 +597,22 @@ async function main () {
   // the page build's output folder default, as scripts/refresh.mjs resolves it when HC_BUILD_DIR is unset
   const buildDirBase = path.resolve(String(process.env.HC_BUILD_DIR ?? '').trim() || path.join(os.tmpdir(), 'loop-build', 'personal'))
   const roots = userRoots ? { base: baseRoots, userRoots, userBuildDir, buildDirBase } : null
+  // user management from the page: the same stores and rules as scripts/user.js (user-admin.js), for a signed-in admin only
+  const adminRoutes = createAdminRoutes({
+    auth,
+    store: authStore,
+    tokens: machineTokens,
+    links: passwordLinks,
+    credentials: providerCredentials,
+    // looks again at that user's credentials, so a connection made or removed from the page holds for the next sync at once
+    providerStatus: async (userId) => {
+      const [strava, garminNow] = await Promise.all([providers.strava.refresh(userId), providers.garmin.describe(userId)])
+      return { strava, garmin: garminNow.configured, garminExpires: garminNow.keyExpires }
+    },
+    eraser: createUserEraser(pool),
+    roots: baseRoots,
+    allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS)
+  })
 
   // On-demand refresh, sequence protocol: POST /sync assigns a sequence number,
   // kicks the (shared, never overlapping) Strava pull unless one succeeded in the
@@ -699,7 +737,9 @@ async function main () {
     }),
     syncRoutes,
     identify,
+    isViewing: (req) => auth.isViewing(req),
     authRoutes,
+    adminRoutes,
     siteRoutes,
     handleExport,
     handleStravaExport,

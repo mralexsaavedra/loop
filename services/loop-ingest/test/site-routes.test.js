@@ -315,3 +315,25 @@ test('marker: the timer keeps it in step and stops; an unwritable site dir is lo
   await bad.sync()
   assert.ok(logs.some((l) => /site_marker_failed/.test(l)))
 })
+
+test('the coach view: an admin viewing a user who shares is served THAT user\'s tree; without consent, their own again', async () => {
+  const t = await setup()
+  try {
+    t.store.users[1].sharing = true
+    const owner = await t.session('owner')
+    const andrea = await t.session('andrea')
+    const req = /** @type {any} */ ({ method: 'POST', headers: { cookie: owner } })
+    assert.deepEqual(await t.auth.startView(req, 'andrea'), { ok: true, viewer: 'owner', viewing: 'andrea' })
+    for (const [asked, target] of [['/', '/_user/users/2/index.html'], ['/status.json', '/_user/users/2/status.json'], ['/manuales/m.pdf', '/_user/users/2/manuales/m.pdf']]) {
+      assert.equal(redirect(await t.ask(asked, { cookie: owner })), target, asked)
+    }
+    assert.equal(redirect(await t.ask('/', { cookie: andrea })), '/_user/users/2/index.html', 'she sees her own, as always')
+    t.store.users[1].sharing = false
+    assert.equal(redirect(await t.ask('/', { cookie: owner })), '/_user/index.html', 'consent taken back: the owner\'s own page')
+    // the other direction: an admin who is not user 1 viewing user 1
+    t.store.users[1].admin = true
+    t.store.users[0].sharing = true
+    assert.deepEqual(await t.auth.startView(/** @type {any} */ ({ method: 'POST', headers: { cookie: andrea } }), 'owner'), { ok: true, viewer: 'andrea', viewing: 'owner' })
+    assert.equal(redirect(await t.ask('/status.json', { cookie: andrea })), '/_user/status.json')
+  } finally { await t.close() }
+})

@@ -159,6 +159,12 @@ export function upstreamFor(method, pathname) {
       ? { path: '/auth/' + pathname.slice('/api/auth/'.length), body: true, forwardHost: true, forwardProto: true }
       : { deny: true };
   }
+  // nginx's /api/admin/ block: user management for a signed-in admin (ingest admin-routes.js)
+  if (pathname.startsWith('/api/admin/')) {
+    return ['GET', 'POST', 'PUT', 'DELETE'].includes(method)
+      ? { path: '/admin/' + pathname.slice('/api/admin/'.length), body: true, forwardHost: true }
+      : { deny: true };
+  }
   if (pathname.startsWith('/api/journal/')) {
     return ['GET', 'PUT'].includes(method)
       ? { path: '/journal/' + pathname.slice('/api/journal/'.length), body: true, forwardHost: true }

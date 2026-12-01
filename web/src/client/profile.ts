@@ -250,9 +250,36 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
   function accountHtml() {
     var a = auth(), A = T.account, s = a ? a.state() : null;
     if (!a || !A || !s || s.status !== 'signedin' || !s.username) return '';
+    lastAuth = authKey(s);
+    // viewing somebody (the coach view): the consent and the admin's tools belong to the signed-in person, not to this page
+    var own = !s.viewing;
     return section(A.heading, '<div class="pf-row"><span class="pf-lbl">' + esc(format(A.signedInAs, { name: s.username })) + '</span>' +
       '<button type="button" class="food-btn food-btn-ghost pf-signout" id="pf-signout" data-pf-signout="">' + esc(A.signOut) + '</button></div>' +
-      '<p class="pf-note pf-status" id="pf-signout-msg" role="status" aria-live="polite"></p>');
+      '<p class="pf-note pf-status" id="pf-signout-msg" role="status" aria-live="polite"></p>' +
+      (own ? '<div class="pf-row"><span class="pf-lbl">' + esc(A.share) + '</span>' + HC.switchBtn(s.sharing, A.share, ' data-pf-share=""') + '</div>' +
+        '<p class="pf-note">' + esc(A.shareHint) + '</p><p class="pf-note pf-status" id="pf-share-msg" role="status" aria-live="polite"></p>' : '') +
+      (own && s.admin ? '<div class="pf-row"><span class="pf-lbl">' + esc(A.people) + '</span>' +
+        '<button type="button" class="food-btn food-btn-ghost" data-pp-sheet="">' + esc(A.peopleOpen) + '</button></div>' : ''));
+  }
+  // what a drawn Account section depends on: a change of any of it redraws an open profile sheet (the sharing
+  // switch is not in it: it updates itself in place)
+  var lastAuth = '';
+  function authKey(s: { status?: string; username?: string | null; admin?: boolean; viewing?: string | null } | null | undefined) {
+    return s ? [s.status, s.username || '', s.admin ? 1 : 0, s.viewing || ''].join('\u0000') : '';
+  }
+  // the sharing switch: the person's own consent to be viewed by the admin
+  function toggleShare(btn: Element) {
+    var a = auth(), G = T.goal, b = btn as HTMLButtonElement;
+    if (!a || typeof a.setSharing !== 'function' || b.disabled) return;
+    var next = b.getAttribute('aria-checked') !== 'true';
+    b.disabled = true;
+    setText('pf-share-msg', G.saving);
+    a.setSharing(next).then(function (on) {
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      setText('pf-share-msg', G.saved);
+    }, function (e: { code?: string } | null) {
+      setText('pf-share-msg', format(G.failed, { reason: G.reasons[(e && e.code) as keyof typeof G.reasons] || G.reasons.generic }));
+    }).then(function () { b.disabled = false; });
   }
   function signOut() {
     var a = auth(), A = T.account, btn = el('pf-signout') as HTMLButtonElement | null;
@@ -269,13 +296,19 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
     document.addEventListener('click', function (e) {
       var t = (e && e.target) as Element | null;
       var hit = t && t.closest ? t.closest('[data-pf-signout]') : null;
-      if (hit) signOut();
+      if (hit) { signOut(); return; }
+      var share = t && t.closest ? t.closest('[data-pf-share]') : null;
+      if (share) toggleShare(share);
     });
   }
   // a profile sheet drawn before the session answer (a #profile link) gets its account section when it arrives
   var AU = auth();
   if (AU && typeof AU.onChange === 'function') {
-    AU.onChange(function () {
+    lastAuth = authKey(AU.state());
+    AU.onChange(function (s) {
+      // only what the section shows (who, admin, viewing) redraws it: a sharing change is saved in place
+      if (authKey(s) === lastAuth) return;
+      lastAuth = authKey(s);
       var D = window.HCDetail, open = D && typeof D.state === 'function' ? D.state() : null;
       if (open && open.key === 'profile') D.open('profile', null, {});
     });
@@ -451,6 +484,387 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
     if (!O || !V || !V.onboarding || !HC.lan()) return '';
     return '<button type="button" class="chip pf-edit" data-onb-open="">' + esc(O.edit) + '</button>';
   }
+  /* ---------- People: the admin's user management (its own sheet, opened from the Account section) ----------
+   * Everything goes through /api/admin/* (docs/lan-services.md -> Admin routes) with the X-HC-Admin header. A secret
+   * (a password link, a machine token) is shown ONCE, from memory only (PS.secret), and dropped at the next action;
+   * the fields that take a secret (client secret, Garmin key, Strava code) are cleared after every use and never
+   * written back into the page. Nothing here touches storage. */
+  type Person = { username: string; hasPassword?: boolean; admin?: boolean; sharing?: boolean; owner?: boolean; self?: boolean };
+  type TokenRow = { id: number; label: string; created?: string; lastUsed?: string | null; revoked?: string | null };
+  type Providers = { strava?: boolean; garmin?: boolean; garminExpires?: string | null };
+  type ApiError = { code?: string } | null;
+  var PS = {
+    list: null as Person[] | null, listErr: '', open: null as string | null, busy: false,
+    secret: null as { kind: 'link' | 'token'; value: string; note: string } | null,
+    tokens: null as TokenRow[] | null, prov: null as Providers | null, stravaUrl: '', stravaId: '',
+  };
+  var adminApi = HC.jsonApi('/api/admin', 'X-HC-Admin', 15000);
+  function PT() { return T.people; }
+  function isAdmin() {
+    var a = auth(), s = a ? a.state() : null;
+    return Boolean(s && s.status === 'signedin' && s.admin && !s.viewing);
+  }
+  function errText(e: ApiError) {
+    var errs = PT().errors as Record<string, string>;
+    return e && e.code && Object.prototype.hasOwnProperty.call(errs, e.code) ? errs[e.code] : errs.generic;
+  }
+  function userPath(name: string, tail?: string) {
+    return '/users/' + encodeURIComponent(name) + (tail || '');
+  }
+  function ppMsg(text: string) {
+    setText('pp-msg', text);
+  }
+  function setHtml(id: string, html: string) {
+    var x = el(id);
+    if (x) x.innerHTML = html;
+  }
+  function field(id: string, label: string, extra: string, value?: string) {
+    return '<div class="food-field"><label class="food-lbl" for="' + id + '">' + esc(label) + '</label>' +
+      '<input class="food-in" id="' + id + '" ' + extra + ' autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"' +
+      (value ? ' value="' + esc(value) + '"' : '') + '></div>';
+  }
+  function secretField(id: string, label: string) {
+    return field(id, label, 'type="password"');
+  }
+  function btn(act: string, label: string, name?: string, cls?: string, type?: string) {
+    return '<button type="' + (type || 'button') + '" class="food-btn ' + (cls || 'food-btn-ghost') + '" data-pp-act="' + act + '"' +
+      (name != null ? ' data-name="' + esc(name) + '"' : '') + '>' + esc(label) + '</button>';
+  }
+  function form(name: string, inner: string) {
+    return '<form data-pp-form="' + name + '" novalidate autocomplete="off">' + inner + '</form>';
+  }
+  function badges(p: Person) {
+    var B = PT().badges, out: string[] = [];
+    if (p.owner) out.push(B.owner);
+    if (p.self) out.push(B.you);
+    if (p.admin) out.push(B.admin);
+    if (p.hasPassword === false) out.push(B.noPassword);
+    if (p.sharing) out.push(B.shares);
+    return out.map(function (b) { return '<span class="pf-badge">' + esc(b) + '</span>'; }).join('');
+  }
+  function listHtml() {
+    var P2 = PT();
+    if (PS.list == null) {
+      return PS.listErr ? note(PS.listErr, 'pf-note-warn') + btn('reload', P2.retry) : note(P2.loading);
+    }
+    if (!PS.list.length) return note(P2.none);
+    // the open person's panel sits right under THEIR row (#pp-panel: one slot, after the open row, else empty at the end)
+    var slot = function (inner: string) { return '<li class="pp-slot"><div id="pp-panel">' + inner + '</div></li>'; };
+    var open = PS.open, found = false;
+    var rows = PS.list.map(function (p) {
+      var on = open === p.username;
+      if (on) found = true;
+      return '<li class="pf-item' + (on ? ' pp-on' : '') + '"><div class="pf-item-main"><span class="pf-item-name">' + esc(p.username) + '</span>' + badges(p) + '</div>' +
+        '<button type="button" class="food-btn food-btn-ghost" data-pp-act="manage" data-name="' + esc(p.username) + '"' +
+        ' aria-expanded="' + (on ? 'true' : 'false') + '" aria-label="' + esc(format(on ? P2.closeOf : P2.manageOf, { name: p.username })) + '">' + esc(on ? P2.close : P2.manage) + '</button></li>' +
+        (on ? slot(panelHtml()) : '');
+    }).join('');
+    return '<ul class="pf-list">' + rows + (found ? '' : slot('')) + '</ul>';
+  }
+  function dateOf(iso: string | null | undefined) {
+    var d = HC.isoDate(typeof iso === 'string' ? iso.slice(0, 10) : null);
+    return d ? HC.fmtDate(d) : '';
+  }
+  function secretHtml() {
+    var S = PS.secret, P2 = PT();
+    if (!S) return '';
+    var label = S.kind === 'link' ? format(P2.linkLabel, { name: PS.open || '' }) : P2.tokenLabel;
+    return '<div class="food-field"><label class="food-lbl" for="pp-secret">' + esc(label) + '</label>' +
+      '<input class="food-in pp-secret" id="pp-secret" type="text" readonly autocomplete="off" spellcheck="false" value="' + esc(S.value) + '"></div>' +
+      '<div class="food-btns">' + btn('copy', P2.copy) + '</div>' + note(S.note);
+  }
+  function tokensHtml(name: string) {
+    var P2 = PT(), rows = PS.tokens;
+    var inner = rows == null ? note(P2.loading) : !rows.length ? note(P2.tokensNone) : '<ul class="pf-list">' + rows.map(function (t) {
+      var bits = [format(P2.tokenMeta, { created: dateOf(t.created) })];
+      if (t.lastUsed) bits.push(format(P2.tokenUsed, { used: dateOf(t.lastUsed) }));
+      return '<li class="pf-item"><div class="pf-item-main"><span class="pf-item-name">' + esc(t.label) + '</span>' +
+        (t.revoked ? '<span class="pf-badge">' + esc(P2.tokenRevoked) + '</span>' : '') +
+        '<small class="pf-item-sub">' + esc(bits.join(' · ')) + '</small></div>' +
+        (t.revoked ? '' : '<button type="button" class="food-btn food-btn-ghost" data-pp-act="token-revoke" data-id="' + esc(String(t.id)) + '">' + esc(P2.tokenRevoke) + '</button>') + '</li>';
+    }).join('') + '</ul>';
+    return inner +
+      form('token-add', field('pp-tlabel', P2.tokenName, 'type="text" maxlength="60"') + '<div class="food-btns">' + btn('token-add', P2.tokenAdd, name, 'food-btn-ghost', 'submit') + '</div>');
+  }
+  function providersHtml(name: string) {
+    var P2 = PT(), pr = PS.prov;
+    var st = function (on: boolean | undefined, extra?: string) {
+      return note(pr == null ? P2.loading : (on ? P2.connected : P2.notConnected) + (on && extra ? ' · ' + extra : ''));
+    };
+    var until = pr && pr.garminExpires ? dateOf(pr.garminExpires) : '';
+    var strava = '<h4 class="pf-sub-h">' + esc(P2.strava) + '</h4>' + st(pr ? pr.strava : false) +
+      (pr && pr.strava ? '<div class="food-btns">' + btn('strava-remove', P2.remove, name, 'food-btn-warn') + '</div>' : '') +
+      form('strava-url', field('pp-sid', P2.stravaId, 'type="text" inputmode="numeric"', PS.stravaId) + '<div class="food-btns">' + btn('strava-url', P2.stravaGet, name, 'food-btn-ghost', 'submit') + '</div>') +
+      (PS.stravaUrl ? note(P2.stravaOpen) + '<p class="pf-note"><a class="cta" href="' + esc(PS.stravaUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(P2.stravaLink) + '</a></p>' +
+        form('strava-save', secretField('pp-ssec', P2.stravaSecret) + field('pp-scode', P2.stravaCode, 'type="text"') +
+          '<div class="food-btns">' + btn('strava-save', P2.stravaConnect, name, 'food-btn-ghost', 'submit') + '</div>') : '');
+    var garmin = '<h4 class="pf-sub-h">' + esc(P2.garmin) + '</h4>' + st(pr ? pr.garmin : false, until ? format(P2.garminUntil, { date: until }) : '') +
+      (pr && pr.garmin ? '<div class="food-btns">' + btn('garmin-remove', P2.remove, name, 'food-btn-warn') + '</div>' : '') +
+      form('garmin-save', secretField('pp-gkey', P2.garminKey) + field('pp-gexp', P2.garminExpires, 'type="date"') +
+        '<div class="food-btns">' + btn('garmin-save', P2.garminSave, name, 'food-btn-ghost', 'submit') + '</div>');
+    return strava + garmin;
+  }
+  // one fold of the person's panel: closed until asked for, so the panel opens calm (the actions first, the rest by name)
+  function fold(label: string, inner: string, cls?: string) {
+    return '<details class="pf-retired pp-fold' + (cls ? ' ' + cls : '') + '"><summary>' + esc(label) + '</summary>' + inner + '</details>';
+  }
+  function panelHtml() {
+    var P2 = PT(), name = PS.open, p = name && PS.list ? PS.list.filter(function (x) { return x.username === name; })[0] : null;
+    if (!name || !p) return '';
+    return '<div class="pp-panel" role="group" aria-label="' + esc(format(P2.manageOf, { name: name })) + '">' +
+      '<div class="food-btns">' +
+      (p.sharing && !p.self ? btn('view', P2.view, name, 'food-btn') : '') + btn('link', P2.link, name) + '</div>' +
+      (p.sharing && !p.self ? note(P2.viewHint) : '') +
+      '<div id="pp-secret-box">' + secretHtml() + '</div>' +
+      fold(P2.rename, form('rename', field('pp-rename', P2.renameLabel, 'type="text"', name) + '<div class="food-btns">' + btn('rename', P2.rename, name, 'food-btn-ghost', 'submit') + '</div>')) +
+      fold(P2.tokens, '<div id="pp-tokens">' + tokensHtml(name) + '</div>') +
+      fold(P2.providers, '<div id="pp-prov">' + providersHtml(name) + '</div>') +
+      (p.owner || p.self ? '' : fold(format(P2.deleteHead, { name: name }), note(P2.deleteHint) +
+        form('delete', field('pp-confirm', P2.deleteLabel, 'type="text"') + '<div class="food-btns">' + btn('delete', P2.delete, name, 'food-btn-warn', 'submit') + '</div>'), 'pp-danger')) +
+      '</div>';
+  }
+  function peopleBody() {
+    var P2 = PT();
+    if (!isAdmin()) return note(P2.denied);
+    // two cards, as the profile's own sections: who has an account (each person's panel opens under their row), then adding one
+    return '<section class="pf-sec"><h3 class="pf-h">' + esc(P2.list) + '</h3>' +
+      '<p class="pf-note pf-status" id="pp-msg" role="status" aria-live="polite"></p><div id="pp-list">' + listHtml() + '</div></section>' +
+      '<section class="pf-sec"><h3 class="pf-h">' + esc(P2.addLabel) + '</h3>' +
+      form('add', field('pp-new', P2.addName, 'type="text"') + '<small class="pf-goal-desc">' + esc(P2.addHint) + '</small>' +
+        '<div class="food-btns">' + btn('add', P2.add, undefined, 'food-btn', 'submit') + '</div>') + '</section>';
+  }
+  function drawList() { setHtml('pp-list', listHtml()); }
+  function drawPanel() { setHtml('pp-panel', panelHtml()); }
+  function loadList() {
+    PS.listErr = '';
+    adminApi('GET', '/users').then(function (d: { users?: Person[] }) {
+      PS.list = Array.isArray(d && d.users) ? d.users! : [];
+      if (PS.open && !PS.list.some(function (p) { return p.username === PS.open; })) PS.open = null;
+      drawList();
+      drawPanel();
+    }, function (e: ApiError) {
+      PS.list = null;
+      PS.listErr = errText(e);
+      drawList();
+    });
+  }
+  function loadPerson(name: string) {
+    PS.tokens = null;
+    PS.prov = null;
+    adminApi('GET', userPath(name, '/tokens')).then(function (d: { tokens?: TokenRow[] }) {
+      if (PS.open !== name) return;
+      PS.tokens = Array.isArray(d && d.tokens) ? d.tokens! : [];
+      setHtml('pp-tokens', tokensHtml(name));
+    }, function (e: ApiError) { if (PS.open === name) ppMsg(errText(e)); });
+    adminApi('GET', userPath(name, '/providers')).then(function (d: Providers) {
+      if (PS.open !== name) return;
+      PS.prov = d || {};
+      setHtml('pp-prov', providersHtml(name));
+    }, function (e: ApiError) { if (PS.open === name) ppMsg(errText(e)); });
+  }
+  function openPerson(name: string | null) {
+    PS.open = name;
+    PS.secret = null;
+    PS.stravaUrl = '';
+    PS.stravaId = '';
+    ppMsg('');
+    // the list too: the panel's slot moves under the opened row and that row's button becomes its Close
+    drawList();
+    drawPanel();
+    if (name) {
+      loadPerson(name);
+      var x = el('pp-panel');
+      if (x && typeof x.scrollIntoView === 'function') x.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  // one request at a time: `go` runs it, `ok(result)` says what came of it; a failure is one readable line
+  function run(go: () => Promise<any>, ok: (r: any) => void) {
+    if (PS.busy) return;
+    PS.busy = true;
+    PS.secret = null;
+    setHtml('pp-secret-box', '');
+    ppMsg(PT().working);
+    go().then(function (r) { PS.busy = false; ok(r); }, function (e: ApiError) { PS.busy = false; ppMsg(errText(e)); });
+  }
+  function val(id: string) {
+    var x = el(id) as HTMLInputElement | null;
+    return x ? String(x.value || '') : '';
+  }
+  // a secret field is emptied once it was used, whatever came of it
+  function wipe(ids: string[]) {
+    ids.forEach(function (id) { var x = el(id) as HTMLInputElement | null; if (x) x.value = ''; });
+  }
+  function showSecret(kind: 'link' | 'token', value: string, noteText: string) {
+    PS.secret = { kind: kind, value: value, note: noteText };
+    setHtml('pp-secret-box', secretHtml());
+    var f = el('pp-secret') as HTMLInputElement | null;
+    if (f && typeof f.focus === 'function') f.focus();
+    if (f && typeof f.select === 'function') f.select();
+  }
+  function copySecret() {
+    var f = el('pp-secret') as HTMLInputElement | null, P2 = PT();
+    if (!f) return;
+    var manual = function () {
+      try { f!.focus(); f!.select(); ppMsg(document.execCommand && document.execCommand('copy') ? P2.copied : P2.copyManual); } catch (e) { ppMsg(P2.copyManual); }
+    };
+    var c = typeof navigator !== 'undefined' && navigator && navigator.clipboard;
+    if (c && typeof c.writeText === 'function') c.writeText(f.value).then(function () { ppMsg(P2.copied); }, manual);
+    else manual();
+  }
+  function addPerson() {
+    var name = val('pp-new').trim();
+    if (!name) return;
+    run(function () { return adminApi('POST', '/users', { username: name }); }, function (r: { username?: string }) {
+      var who = r && typeof r.username === 'string' ? r.username : name;
+      wipe(['pp-new']);
+      ppMsg(format(PT().added, { name: who }));
+      PS.open = who;
+      loadList();
+      loadPerson(who);
+    });
+  }
+  function passwordLink(name: string) {
+    run(function () { return adminApi('POST', userPath(name, '/password-link')); }, function (r: { token?: string; expires?: string }) {
+      ppMsg('');
+      if (!r || typeof r.token !== 'string') { ppMsg(PT().errors.generic); return; }
+      // the page's own address plus the fragment: a browser never sends a fragment to a server
+      showSecret('link', location.origin + '/#set-password=' + r.token, format(PT().linkNote, { date: dateOf(r.expires) }));
+    });
+  }
+  function rename(name: string) {
+    var next = val('pp-rename').trim();
+    if (!next || next === name) return;
+    run(function () { return adminApi('PUT', userPath(name), { username: next }); }, function (r: { username?: string }) {
+      var who = r && typeof r.username === 'string' ? r.username : next;
+      PS.open = who;
+      ppMsg(format(PT().renamed, { name: who }));
+      loadList();
+      loadPerson(who);
+      // renaming yourself changes the name the session shows
+      var a = auth();
+      if (a && typeof a.check === 'function') a.check();
+    });
+  }
+  function deletePerson(name: string) {
+    run(function () { return adminApi('DELETE', userPath(name), { confirm: val('pp-confirm') }); }, function (r: { manual?: string[] }) {
+      var manual = r && Array.isArray(r.manual) ? r.manual : [];
+      PS.open = null;
+      loadList();
+      ppMsg(format(PT().deleted, { name: name }) + (manual.length ? ' ' + format(PT().manual, { list: manual.join(', ') }) : ''));
+    });
+  }
+  function addToken(name: string) {
+    var label = val('pp-tlabel').trim();
+    run(function () { return adminApi('POST', userPath(name, '/tokens'), { label: label }); }, function (r: { token?: string }) {
+      ppMsg('');
+      loadPerson(name);
+      if (r && typeof r.token === 'string') showSecret('token', r.token, PT().tokenNote);
+    });
+  }
+  function revokeToken(id: string) {
+    var name = PS.open;
+    if (!name || !/^[1-9][0-9]{0,15}$/.test(id)) return;
+    run(function () { return adminApi('DELETE', '/tokens/' + id); }, function () {
+      ppMsg(PT().tokenRevokedMsg);
+      loadPerson(name!);
+    });
+  }
+  function stravaUrl() {
+    var id = val('pp-sid').trim();
+    run(function () { return adminApi('POST', '/strava/authorize-url', { clientId: id }); }, function (r: { url?: string }) {
+      PS.stravaId = id;
+      // only an https address is ever put into a link
+      PS.stravaUrl = r && typeof r.url === 'string' && /^https:\/\//i.test(r.url) ? r.url : '';
+      ppMsg(PS.stravaUrl ? '' : PT().errors.generic);
+      if (PS.open) setHtml('pp-prov', providersHtml(PS.open));
+    });
+  }
+  function stravaSave(name: string) {
+    var body = { clientId: PS.stravaId || val('pp-sid').trim(), clientSecret: val('pp-ssec'), code: val('pp-scode').trim() };
+    wipe(['pp-ssec', 'pp-scode']);
+    run(function () { return adminApi('PUT', userPath(name, '/strava'), body); }, function () {
+      body.clientSecret = '';
+      PS.stravaUrl = '';
+      PS.stravaId = '';
+      ppMsg(PT().stravaDone);
+      loadPerson(name);
+    });
+  }
+  function providerRemove(name: string, which: 'strava' | 'garmin') {
+    run(function () { return adminApi('DELETE', userPath(name, '/' + which)); }, function () {
+      ppMsg(PT().removed);
+      loadPerson(name);
+    });
+  }
+  function garminSave(name: string) {
+    var body = { apiKey: val('pp-gkey'), expires: val('pp-gexp').trim() };
+    wipe(['pp-gkey']);
+    run(function () { return adminApi('PUT', userPath(name, '/garmin'), body); }, function () {
+      body.apiKey = '';
+      ppMsg(PT().garminDone);
+      loadPerson(name);
+    });
+  }
+  function viewPerson(name: string) {
+    var a = auth();
+    if (!a || typeof a.view !== 'function') return;
+    // success reloads the page (HCAuth.view): the next page is that person's
+    run(function () { return a!.view(name); }, function () { /* the reload follows */ });
+  }
+  function onPeopleClick(t: Element) {
+    var open = t.closest('[data-pp-sheet]');
+    if (open) {
+      var D = window.HCDetail;
+      if (isAdmin() && D && typeof D.open === 'function') D.open('people', null, {});
+      return;
+    }
+    var b = t.closest('[data-pp-act]');
+    if (!b) return;
+    var act = b.getAttribute('data-pp-act'), name = b.getAttribute('data-name') || '';
+    if (act === 'manage') openPerson(PS.open === name ? null : name);
+    else if (act === 'close') openPerson(null);
+    else if (act === 'reload') { PS.listErr = ''; drawList(); loadList(); }
+    else if (act === 'view') viewPerson(name);
+    else if (act === 'link') passwordLink(name);
+    else if (act === 'copy') copySecret();
+    else if (act === 'token-revoke') revokeToken(b.getAttribute('data-id') || '');
+    else if (act === 'strava-remove') providerRemove(name, 'strava');
+    else if (act === 'garmin-remove') providerRemove(name, 'garmin');
+  }
+  // a form's submit button (Enter in a field included): the form names the action; its person is the open panel's
+  function onPeopleSubmit(f: Element) {
+    var which = f.getAttribute('data-pp-form'), name = PS.open || '';
+    if (which === 'add') addPerson();
+    else if (!name) return;
+    else if (which === 'rename') rename(name);
+    else if (which === 'delete') deletePerson(name);
+    else if (which === 'token-add') addToken(name);
+    else if (which === 'strava-url') stravaUrl();
+    else if (which === 'strava-save') stravaSave(name);
+    else if (which === 'garmin-save') garminSave(name);
+  }
+  if (document.addEventListener) {
+    document.addEventListener('click', function (e) {
+      var t = (e && e.target) as Element | null;
+      if (t && typeof t.closest === 'function') onPeopleClick(t);
+    });
+    document.addEventListener('submit', function (e) {
+      var t = (e && e.target) as Element | null;
+      var f = t && t.closest ? t.closest('[data-pp-form]') : null;
+      if (!f) return;
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      onPeopleSubmit(f);
+    });
+  }
+  function peopleRender() {
+    // a fresh draw of the sheet starts from nothing shown: the list is asked again, no secret lingers
+    PS.secret = null;
+    PS.stravaUrl = '';
+    if (isAdmin()) loadList();
+    return { head: '', body: peopleBody() };
+  }
+  HC.registerView('people', { title: function () { return PT().title; }, render: peopleRender });
+
   function render() {
     drawnWithSettings = !!settings();
     if (!P.hasData) return { head: headHtml(), body: goalHtml() + langHtml() + note(T.onboarding, 'pf-onboard') + accountHtml() };

@@ -635,3 +635,55 @@
   letter-spacing: var(--label-track);
   text-transform: uppercase;
 }
+
+/* Coach view (client/signin.ts, docs/plan-page.md): while an admin views a person's page (read-only) a banner stays at the
+   top of the page, the first thing in the body (in flow, so it covers nothing at rest; sticky, so it stays while scrolling),
+   its safe-area padding keeping it clear of the notch. It sits under the detail sheets (z 59 < 60), which cover the whole
+   screen. A refused write (403 read_only) shows its notice in the same bar. The mini dial slides in below it. */
+.coach-bar {
+  position: sticky;
+  top: 0;
+  z-index: 59;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: env(safe-area-inset-top) var(--sp-5) 0;
+  background: var(--card-bg);
+  box-shadow: 0 2px var(--accent);
+}
+.coach-on .dial-mini {
+  top: calc(44px + env(safe-area-inset-top));
+}
+
+/* People (client/profile.ts, the admin's sheet): the open person's panel sits under their row as an inset card; what is
+   not an everyday action (rename, tokens, Strava and Garmin, delete) waits in folds. */
+.pp-slot:empty,
+.pp-slot > :empty {
+  display: none;
+}
+.pp-on .pf-item-name {
+  color: var(--accent);
+}
+.pp-panel {
+  margin: var(--sp-2) 0 var(--sp-5);
+  padding: var(--sp-5);
+  border-radius: var(--card-radius);
+  background: var(--ground);
+}
+.pp-panel form,
+.pp-panel .pf-note {
+  margin-top: var(--sp-4);
+}
+.pp-fold {
+  border-top: 1px solid var(--line-soft);
+}
+.pp-fold summary {
+  color: inherit;
+  font-weight: 600;
+}
+.pp-fold[open] {
+  padding-bottom: var(--sp-5);
+}
+.pp-danger summary {
+  color: var(--mid);
+}

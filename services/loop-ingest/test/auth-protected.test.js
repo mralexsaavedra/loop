@@ -57,6 +57,7 @@ async function setup ({ passwords = { owner: PW1, andrea: PW2 } } = {}) {
     stravaEnabled: false,
     stravaSync: null,
     identify,
+    isViewing: (req) => auth.isViewing(req),
     authRoutes: createAuthRoutes({ auth, now, log: () => {}, addressLimit: 1000, usernameLimit: 1000 }),
     foodRoutes: createFoodRoutes({ store: /** @type {any} */ (recordingStore(storeCalls)), off: /** @type {any} */ ({}), identify, log: () => {} }),
     journalRoutes: createJournalRoutes({ store: /** @type {any} */ (recordingStore(storeCalls)), identify, log: () => {} }),
@@ -223,5 +224,144 @@ test('a database failure while resolving the session is a 500, never an open doo
       assert.equal(r.status, 500, path)
       assert.doesNotMatch(JSON.stringify(r.body), /db down/)
     }
+  } finally { await t.close() }
+})
+
+test('the coach view: an admin viewing a user who shares READS that user\'s rows on every route and can write nothing, anywhere', async () => {
+  const t = await setup()
+  try {
+    t.authStore.users[1].sharing = true
+    const coach = await t.session('owner', PW1)
+    const andrea = await t.session('andrea', PW2)
+    assert.deepEqual((await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })).body, { viewing: 'andrea' })
+    assert.deepEqual((await t.call('GET', '/auth/session', { cookie: coach })).body, { open: false, username: 'owner', admin: true, sharing: false, viewing: 'andrea' })
+
+    t.storeCalls.length = 0
+    for (const [method, path] of PROTECTED.filter((p) => p[0] === 'GET' && !p[1].startsWith('/food/off') && !p[1].startsWith('/sync'))) {
+      const r = await t.call(method, path, { cookie: coach })
+      assert.ok(r.status < 400, `${method} ${path} -> ${r.status}`)
+    }
+    assert.ok(t.storeCalls.length >= 6)
+    assert.deepEqual([...new Set(t.storeCalls.map((c) => c[1]))], [2], 'every read acted for the viewed user')
+    assert.deepEqual((await t.call('GET', '/sync/status', { cookie: coach })).body, { who: 2 }, 'the viewed user\'s status')
+
+    t.storeCalls.length = 0
+    const writes = /** @type {Array<[string, string, unknown?]>} */ ([
+      ['POST', '/food/log', { date: '2030-01-10' }], ['PUT', '/food/settings', { goal: 'maintain' }], ['PUT', '/food/profile', {}], ['POST', '/food/products', {}],
+      ['PUT', '/food/products/1', {}], ['DELETE', '/food/products/1'], ['POST', '/food/recipes', {}], ['DELETE', '/food/recipes/1'], ['DELETE', '/food/log/5'],
+      ['PUT', '/journal/day?date=2030-01-10', {}], ['PUT', '/journal/settings', { behaviors: {} }], ['POST', '/sync'],
+      ['POST', '/admin/users', { username: 'x' }], ['DELETE', '/admin/users/andrea', { confirm: 'andrea' }], ['PUT', '/documents/plan', {}],
+      ['PATCH', '/food/log/5', {}], ['POST', '/anything/else', {}], ['DELETE', '/food/unknown']
+    ])
+    for (const [method, path, body] of writes) {
+      const r = await t.call(method, path, { cookie: coach, body })
+      assert.deepEqual([r.status, r.body], [403, { error: 'read_only' }], `${method} ${path}`)
+    }
+    assert.deepEqual(t.storeCalls, [], 'no store was reached by a write')
+    assert.deepEqual(t.other, [], 'no ingest either')
+
+    assert.deepEqual((await t.call('POST', '/auth/sharing', { cookie: coach, body: { sharing: true } })).body, { error: 'read_only' }, 'not even the consent switch')
+    assert.equal(t.authStore.users[0].sharing, false)
+
+    // the viewed person is untouched and still writes their own rows
+    assert.deepEqual((await t.call('GET', '/auth/session', { cookie: andrea })).body.viewing, null)
+    const own = await t.call('PUT', '/journal/settings', { cookie: andrea, body: { behaviors: {} } })
+    assert.notEqual(own.status, 403)
+
+    assert.equal((await t.call('POST', '/auth/unview', { cookie: coach })).status, 204)
+    t.storeCalls.length = 0
+    await t.call('GET', '/food/settings', { cookie: coach })
+    assert.deepEqual([...new Set(t.storeCalls.map((c) => c[1]))], [1], 'back to their own rows')
+    assert.notEqual((await t.call('PUT', '/journal/settings', { cookie: coach, body: { behaviors: {} } })).status, 403, 'and they can write again')
+  } finally { await t.close() }
+})
+
+test('the coach view ends at the next request when consent is taken back, when the viewer stops being an admin, and at sign-out', async () => {
+  const t = await setup()
+  try {
+    t.authStore.users[1].sharing = true
+    const coach = await t.session('owner', PW1)
+    const andrea = await t.session('andrea', PW2)
+    const whose = async () => { t.storeCalls.length = 0; await t.call('GET', '/food/settings', { cookie: coach }); return t.storeCalls[0][1] }
+    await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })
+    assert.equal(await whose(), 2)
+
+    assert.deepEqual((await t.call('POST', '/auth/sharing', { cookie: andrea, body: { sharing: false } })).body, { sharing: false })
+    assert.equal(await whose(), 1, 'consent taken back: the very next request is the coach\'s own')
+    assert.equal((await t.call('GET', '/auth/session', { cookie: coach })).body.viewing, null)
+    assert.equal((await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })).status, 403)
+
+    await t.call('POST', '/auth/sharing', { cookie: andrea, body: { sharing: true } })
+    assert.equal(await whose(), 1, 'the view ENDED: sharing again does not bring it back by itself')
+    assert.equal((await t.call('GET', '/auth/session', { cookie: coach })).body.viewing, null)
+    assert.deepEqual((await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })).body, { viewing: 'andrea' }, 'the admin starts it again')
+    assert.equal(await whose(), 2)
+
+    // the role: another admin exists, the coach loses theirs, and gets it back
+    t.authStore.users[1].admin = true
+    assert.equal(await t.authStore.setAdmin(1, false), 'ok')
+    assert.equal(await whose(), 1, 'no longer an admin: no view')
+    assert.equal(await t.authStore.setAdmin(1, true), 'ok')
+    assert.equal(await whose(), 1, 'the role back does not bring the view back')
+    await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })
+    assert.equal(await whose(), 2)
+
+    await t.call('POST', '/auth/logout', { cookie: coach })
+    assert.equal((await t.call('GET', '/food/settings', { cookie: coach })).status, 401)
+    const again = await t.session('owner', PW1)
+    assert.equal((await t.call('GET', '/auth/session', { cookie: again })).body.viewing, null, 'a new session views nobody')
+  } finally { await t.close() }
+})
+
+test('who may start a view: only an admin, only somebody who shares, never yourself; one refusal for all, 401 without a session', async () => {
+  const t = await setup()
+  try {
+    const coach = await t.session('owner', PW1)
+    const andrea = await t.session('andrea', PW2)
+    const view = (/** @type {string | undefined} */ cookie, /** @type {unknown} */ body) => t.call('POST', '/auth/view', { cookie, body })
+    assert.deepEqual((await view(undefined, { username: 'andrea' })).body, { error: 'unauthenticated' })
+    for (const username of ['andrea', 'nobody', 'owner', 'bad name', '']) {
+      const r = await view(coach, { username })
+      assert.deepEqual([r.status, r.body], [403, { error: 'not_shared' }], username)
+    }
+    t.authStore.users[0].sharing = true
+    t.authStore.users[1].sharing = true
+    assert.deepEqual((await view(andrea, { username: 'owner' })).body, { error: 'not_shared' }, 'not an admin, even when the other shares')
+    assert.deepEqual((await view(coach, { username: 'owner' })).body, { error: 'not_shared' }, 'never yourself')
+    for (const body of [{}, { username: 1 }, { username: 'andrea', extra: 1 }, []]) assert.deepEqual((await view(coach, body)).body, { error: 'bad_request' })
+    assert.equal((await t.call('GET', '/auth/session', { cookie: coach })).body.viewing, null)
+    assert.deepEqual((await view(coach, { username: 'Andrea' })).body, { viewing: 'andrea' })
+    for (const body of [{}, { sharing: 'yes' }, { sharing: true, x: 1 }]) assert.deepEqual((await t.call('POST', '/auth/sharing', { cookie: andrea, body })).body, { error: 'bad_request' })
+    assert.equal((await t.call('POST', '/auth/sharing', { body: { sharing: true } })).status, 401)
+  } finally { await t.close() }
+})
+
+test('identify is the backstop: a route that forgot the guard still cannot write as the viewed user', async () => {
+  const t = await setup()
+  try {
+    t.authStore.users[1].sharing = true
+    const coach = await t.session('owner', PW1)
+    await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })
+    const req = (/** @type {string} */ method) => /** @type {any} */ ({ method, headers: { cookie: coach } })
+    assert.deepEqual(await t.auth.identify(req('GET')), { userId: 2, username: 'andrea', open: false, readOnly: true, viewer: { userId: 1, username: 'owner' } })
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+      await assert.rejects(t.auth.identify(req(method)), (/** @type {any} */ err) => err.status === 403 && err.code === 'read_only', method)
+    }
+  } finally { await t.close() }
+})
+
+test('the read-only check costs nothing without a session cookie: a write without one never asks the database about a view', async () => {
+  const t = await setup()
+  try {
+    const before = t.authStore.calls.anyPassword
+    const lookups = { n: 0 }
+    const find = t.authStore.findSession
+    t.authStore.findSession = async (hash, now) => { lookups.n++; return find(hash, now) }
+    assert.equal(await t.auth.isViewing(/** @type {any} */ ({ method: 'POST', headers: {} })), false)
+    assert.equal(await t.auth.isViewing(/** @type {any} */ ({ method: 'POST', headers: { cookie: 'other=1' } })), false)
+    assert.deepEqual([t.authStore.calls.anyPassword - before, lookups.n], [0, 0])
+    const r = await t.call('POST', '/ingest/health-auto-export', { headers: { authorization: `Bearer ${TOKEN}` }, body: { data: {} } })
+    assert.notEqual(r.status, 403)
+    assert.equal(lookups.n, 0, 'the upload route did not read a session either')
   } finally { await t.close() }
 })

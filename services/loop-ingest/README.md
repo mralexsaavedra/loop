@@ -119,12 +119,22 @@ run the token user's own Strava / Garmin (their own credentials, [below](#provid
 | --- | --- |
 | `add <username>` | creates a user (lowercase `[a-z0-9._-]`, 1 to 64 characters) with no password: it cannot sign in yet |
 | `set-password <username>` | sets the password (12 to 256 characters; asked twice without echo on a terminal, or the whole piped stdin minus one trailing newline); ends every session of that user |
-| `list` | usernames, whether a password is set, created date (never a hash) |
+| `list` | usernames, whether a password is set, created date, admin, shares (never a hash) |
+| `admin <username> on\|off` | makes a user an admin, or stops it. The install's first user is the admin after `sql/026`; the only admin is never turned off (exit 1, nothing changed) |
+| `share <username> on\|off` | that user's consent to be viewed, read-only, by the admins; off for every new user |
 | `rename <old> <new>` | renames a user (both names folded like every username): only `app_user.username` changes, so their sessions, tokens, provider credentials and data keep working; a taken name is refused (exit 1), an invalid one is a usage error (exit 2) |
 | `delete <username> [--confirm <username>] [--dry-run]` | deletes a user and **every** row and folder of theirs; **it cannot be undone: dump the database first**. One transaction over every table of `IMPORT_TABLES` (children first) and then the user, rolled back entirely on any failure; only after it commits, their `users/<id>/` folders under the data root, the site folder and the files folder (read-only in the default install: its path is printed to remove by hand, exit 0). The owner (user 1) and an unknown user are refused (exit 1); the confirmation is the username typed again on a terminal, or `--confirm <username>` (the exact name) when scripted, and a missing or wrong one is exit 2 with nothing changed; `--dry-run` prints the rows per table and the folders and deletes nothing |
 | `token add <username> [label]` | issues a machine token and prints it once, alone, on stdout (the confirmation goes to stderr) |
 | `token list <username>` | id, label, created, last used, revoked (never a token or a hash) |
 | `token revoke <id>` | revokes a token at once; the id is a positive safe integer (anything else is a usage error, exit 2) |
+
+The same user management is available to a signed-in admin from the page through `/admin/*` (`src/admin-routes.js`;
+routes and refusals in [`docs/lan-services.md`](../../docs/lan-services.md) → Security → Admin routes); both use the rules in
+`src/user-admin.js`. `delete` also refuses the only admin (exit 1): make another user an admin first.
+
+An admin can also view, read-only, a user who shares (`POST /auth/view`, `POST /auth/unview`, `POST /auth/sharing`;
+[`docs/lan-services.md`](../../docs/lan-services.md) → Security → Coach view): while a session views somebody, every
+request that is not a `GET` or `HEAD` is `403 read_only`.
 
 **The import script** (`scripts/import-install.js`, `src/import-install.js`; guide: [Moving another install in as a person](../../docs/guides/several-people.md#moving-another-install-in-as-a-person)).
 It moves another LOOP install into this one as an existing, empty user (`--as <username>`):

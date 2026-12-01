@@ -34,7 +34,8 @@ async function withDb (fn) {
 
 test('upgrade: a database that ran 001-022 gains password_hash (NULL for everyone) and app_session; nothing else changes; a second boot runs nothing', { skip }, () => withDb(async (pool) => {
   await runMigrations(pool, {
-    core: CORE_MIGRATIONS.filter((f) => f !== '023_auth.sql'),
+    // every core file before the login: the later ones build on its tables (sql/028 alters app_session)
+    core: CORE_MIGRATIONS.filter((f) => f < '023_auth.sql'),
     optional: OPTIONAL_MIGRATIONS,
     readSql, log: quiet
   })
@@ -44,7 +45,8 @@ test('upgrade: a database that ran 001-022 gains password_hash (NULL for everyon
   /** @type {string[]} */
   const events = []
   assert.deepEqual(await migrate(pool, (l) => events.push(JSON.parse(l).file)), { food: true, settings: true, profile: true, journal: true, documents: true, garmin: true })
-  assert.deepEqual(events, ['023_auth.sql'], 'only the new file ran')
+  assert.deepEqual(events, CORE_MIGRATIONS.filter((f) => f >= '023_auth.sql'), 'only the files it had not run, in order')
+  assert.equal(events[0], '023_auth.sql')
   const users = (await pool.query('SELECT id, username, password_hash FROM app_user ORDER BY id')).rows
   assert.deepEqual(users.map((u) => [Number(u.id), u.username, u.password_hash]), [[1, 'owner', null], [2, 'andrea', null]])
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM food_log WHERE user_id = 2')).rows[0].n, 1)
@@ -73,7 +75,7 @@ test('session store: only the SHA-256 is stored, expiry is honoured, last-seen m
   assert.equal(new Date(row.expires_at).getTime() - new Date(row.created_at).getTime(), 30 * DAY)
   assert.equal(new Date(row.last_seen_at).getTime(), now.getTime())
 
-  assert.deepEqual(await store.findSession(tokenHash, new Date(now.getTime() + DAY)), { userId: 2, username: 'andrea', lastSeenAt: now })
+  assert.deepEqual(await store.findSession(tokenHash, new Date(now.getTime() + DAY)), { userId: 2, username: 'andrea', admin: false, sharing: false, lastSeenAt: now, viewing: null })
   assert.equal(await store.findSession(hashToken(Buffer.alloc(32, 8).toString('base64url')), now), null, 'an unknown token')
   assert.equal(await store.findSession(tokenHash, new Date(now.getTime() + 30 * DAY)), null, 'expired at its end')
   const later = new Date(now.getTime() + 2 * DAY)
@@ -153,7 +155,7 @@ test('login over real rows: sign in, session, wrong password, logout, and a pass
     assert.equal((await s.call('POST', '/auth/login', { body: { username: 'owner', password: 'wrong password here!' } })).status, 401)
     const ok = await s.call('POST', '/auth/login', { body: { username: 'Owner', password: 'owner has a long password' } })
     assert.deepEqual([ok.status, ok.body], [200, { username: 'owner' }])
-    assert.deepEqual((await s.call('GET', '/auth/session', { cookie: ok.cookie })).body, { open: false, username: 'owner' })
+    assert.deepEqual((await s.call('GET', '/auth/session', { cookie: ok.cookie })).body, { open: false, username: 'owner', admin: true, sharing: false, viewing: null })
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM app_session')).rows[0].n, 1)
     assert.equal((await s.call('POST', '/auth/logout', { cookie: ok.cookie })).status, 204)
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM app_session')).rows[0].n, 0)
@@ -189,7 +191,7 @@ test('scripts/user.js: add, list, set-password (piped, never echoed, sessions re
 
   let list = await user(['list'])
   assert.equal(list.code, 0)
-  assert.match(list.out, /^username\tpassword\tcreated\nowner\tnot set\t\d{4}-\d\d-\d\d\nandrea\tnot set\t\d{4}-\d\d-\d\d\n$/)
+  assert.match(list.out, /^username\tpassword\tcreated\tadmin\tshares\nowner\tnot set\t\d{4}-\d\d-\d\d\tyes\tno\nandrea\tnot set\t\d{4}-\d\d-\d\d\tno\tno\n$/)
 
   // a password as an argument is refused without being echoed
   const asArg = await user(['set-password', 'andrea', PW])

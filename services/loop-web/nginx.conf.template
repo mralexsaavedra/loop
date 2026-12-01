@@ -337,6 +337,23 @@ server {
         proxy_pass http://loop-ingest/auth/;
     }
 
+    # user management for a signed-in admin (ingest admin-routes.js): the session cookie is the identity, the service
+    # checks the role on every request; nothing here is cached
+    location /api/admin/ {
+        gzip off;
+        limit_req zone=hc_api burst=60 nodelay;
+        limit_except GET POST PUT DELETE { deny all; }
+        client_max_body_size 16k;
+        proxy_set_header X-HC-Admin $http_x_hc_admin;
+        # the hop's Host: a name the ingest Host check accepts (the browser's Origin is passed on)
+        proxy_set_header Host loop-ingest;
+        # the Host the browser asked for (port included): ingest refuses a write whose Origin is not exactly it
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_pass http://loop-ingest/admin/;
+    }
+
     location = /ingest/health-auto-export {
         gzip off;
         limit_req zone=hc_ingest burst=20 nodelay;

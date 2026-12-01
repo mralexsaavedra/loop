@@ -22,6 +22,7 @@ import { createJournalStore } from '../../src/journal-db.js'
 import { createDocumentStore } from '../../src/documents-db.js'
 import { createProviderCredentialStore } from '../../src/provider-credentials-db.js'
 import { createMachineTokenStore } from '../../src/machine-token-db.js'
+import { createPasswordLinkStore } from '../../src/password-link-db.js'
 import { createAuthStore } from '../../src/auth-db.js'
 import { createUserEraser } from '../../src/user-delete.js'
 import { IMPORT_TABLES } from '../../src/import-install.js'
@@ -84,6 +85,7 @@ async function fillUser (pool, U) {
   await pool.query('UPDATE app_user SET password_hash = $2 WHERE id = $1', [U, `scrypt$hash-${U}`])
   await pool.query("INSERT INTO app_session (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES ($1, $2, now(), now(), now() + interval '1 day')", [Buffer.alloc(32, U), U])
   await createMachineTokenStore(pool).add({ userId: U, tokenHash: Buffer.alloc(32, 90 + U), label: 'phone' })
+  await createPasswordLinkStore(pool).replace({ userId: U, tokenHash: Buffer.alloc(32, 120 + U), now: new Date('2030-01-01T00:00:00Z'), expiresAt: new Date('2030-01-03T00:00:00Z') })
 }
 
 /** The owner, `maria` (2) and `pablo` (3), each with data in every table. @param {Pool} pool */
@@ -192,7 +194,7 @@ test('delete: every row of the user in every table goes, then the user and the f
   const foldersBefore = tree(base)
   const done = await user(pool, ['delete', 'maria', '--confirm', 'maria'], { roots })
   assert.deepEqual([done.code, done.err], [0, ''])
-  assert.match(done.out, /deleted user maria \(id 2\): \d+ rows in 21 tables/)
+  assert.match(done.out, /deleted user maria \(id 2\): \d+ rows in 22 tables/)
   for (const { table } of IMPORT_TABLES) assert.equal((await pool.query(`SELECT count(*)::int AS n FROM ${table} WHERE user_id = 2`)).rows[0].n, 0, table)
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM app_user WHERE id = 2')).rows[0].n, 0)
   assert.deepEqual(await snapshot(pool, null), { ...rowsBefore, app_user: rowsBefore.app_user }, 'every row of every other user and the ledger')

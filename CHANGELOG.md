@@ -4,6 +4,21 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.12.0] - 2026-12-01
+
+- **People: manage accounts from the page.** The install's first user is now its admin, and their profile has a
+  **People** sheet: add a person, rename or delete one, create machine tokens, and connect each person's own Strava and
+  Garmin, without a shell. Another user becomes an admin with `user.js admin <username> on`.
+- **Password links.** The admin creates a one-time link for a person (valid 48 hours); the person opens it and chooses
+  their own password. The admin never knows it. `set-password` keeps working.
+- **Coach view, by consent.** Each person has a **Share with my coach** switch in their profile, off by default. An
+  admin can open the page of a person who shares, read-only, under a banner that says whose page it is. Nothing can be
+  changed while viewing, and turning the switch off ends the view at once. The operator can set it for someone with
+  `user.js share <username> on|off`.
+- `user.js list` shows two more columns (`admin`, `shares`), and `user.js delete` refuses the only admin.
+- Upgrading: nothing to do besides pulling the images; the database gains three small migrations at start. Nobody
+  shares until they turn it on. See [`docs/guides/several-people.md`](docs/guides/several-people.md).
+
 ## [1.11.1] - 2026-11-30
 
 - **Deleting a person while the server is busy leaves nothing behind.** A page build that was already waiting for that

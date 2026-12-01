@@ -355,6 +355,19 @@ test('goal choice (HCNutri.setGoal, from the profile sheet) persists; an unknown
   assert.equal(t.api.state().goal, 'bulk', 'works without storage');
 });
 
+test('while the tab shows another person\'s page (sessionStorage hc.viewing) the viewer\'s own stored goal is neither read nor overwritten', () => {
+  const viewing = { sessionStorage: { getItem: (/** @type {string} */ k) => (k === 'hc.viewing' ? 'ana' : null) } };
+  const storage = memStorage({ 'hc.nutri.goal': 'bulk' });
+  const s = run({ storage, extra: viewing });
+  assert.equal(s.api.state().goal, 'maintain', 'the page\'s own default, not the viewer\'s stored goal');
+  s.api.setGoal('cut');
+  assert.equal(s.api.state().goal, 'cut', 'it still works, in memory');
+  assert.deepEqual(storage.data, { 'hc.nutri.goal': 'bulk' }, 'the viewer\'s storage is untouched');
+  // an own page (no flag, or a sessionStorage that throws): storage as always
+  assert.equal(run({ storage: memStorage({ 'hc.nutri.goal': 'bulk' }), extra: { sessionStorage: { getItem: () => null } } }).api.state().goal, 'bulk');
+  assert.equal(run({ storage: memStorage({ 'hc.nutri.goal': 'bulk' }) }).api.state().goal, 'bulk');
+});
+
 test('the orphaned hc.nutri.picks key (the removed choosable blocks) is cleared once on load; other keys stay', () => {
   const storage = memStorage({ 'hc.nutri.picks': '{"lunch":"x"}', 'hc.nutri.goal': 'cut', 'hc.nutri.guide': '{"picks":{}}' });
   const s = run({ storage });
