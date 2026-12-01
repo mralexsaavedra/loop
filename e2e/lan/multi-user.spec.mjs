@@ -144,6 +144,13 @@ test('signing in shows the person\'s OWN page; a different person in the same br
  * @type {string} */
 let carlaLink = '';
 
+/** A person without a profile or a goal gets the onboarding assistant by itself at load (client/onboarding.ts), which covers
+ * the page; these tests are about the profile sheet, so the assistant is postponed the way its own "Later" button does it.
+ * @param {import('@playwright/test').Page} page */
+async function postponeOnboarding(page) {
+  await page.addInitScript(() => { try { localStorage.setItem('hc.onboarding.later', '1'); } catch { /* no storage: the test would say */ } });
+}
+
 /** @param {import('@playwright/test').Page} page the profile sheet, then the admin's People sheet */
 async function openPeople(page) {
   await page.locator('#avatar-btn').click();
@@ -153,6 +160,7 @@ async function openPeople(page) {
 }
 
 test('the admin adds a person and makes a one-time password link; the person chooses a password with it and signs in', async ({ page, pageErrors }) => {
+  await postponeOnboarding(page);
   pageErrors.allow(/status of 401/);
   await page.goto(`${base}/`);
   await signIn(page, 'owner', OWNER_PW);
@@ -208,6 +216,7 @@ test('the admin adds a person and makes a one-time password link; the person cho
 });
 
 test('a person turns "Share with my coach" on from their profile and sees no People area', async ({ page, pageErrors }) => {
+  await postponeOnboarding(page);
   pageErrors.allow(/status of 401/);
   pageErrors.allow(/status of 403/);
   await page.goto(`${base}/`);
@@ -231,6 +240,7 @@ test('a person turns "Share with my coach" on from their profile and sees no Peo
 });
 
 test('the admin views a person who shares: banner, their page, a write is refused with the notice, and a way back', async ({ page, pageErrors }) => {
+  await postponeOnboarding(page);
   pageErrors.allow(/status of 401/);
   pageErrors.allow(/status of 403/);
   await page.goto(`${base}/`);
