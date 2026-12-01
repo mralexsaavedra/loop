@@ -168,6 +168,10 @@
 .pf-goal-name {
   font-weight: 600;
 }
+.pf-goal-desc {
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
 .pf-sub-h {
   margin: var(--sp-6) 0 var(--sp-2);
 }
@@ -190,6 +194,10 @@
   gap: var(--sp-1);
   white-space: nowrap;
 }
+.pf-num small {
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
 .pf-val,
 .pf-km {
   font-family: var(--num);
@@ -199,7 +207,14 @@
   font-size: var(--fs-num-card);
   line-height: 1.1;
 }
-.pf-km,
+.pf-km {
+  font-size: var(--fs-2xl);
+}
+.pf-sub,
+.pf-item-sub {
+  color: var(--faint);
+  font-size: var(--fs-xs);
+}
 .pf-list {
   list-style: none;
 }
@@ -259,10 +274,20 @@
   text-decoration: none;
   text-transform: uppercase;
 }
+.pf-manual[hidden] {
+  display: none;
+}
+.pf-manual:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .pf-hint,
 .pf-note-warn {
   color: var(--mid);
   font-size: var(--fs-xs);
+}
+.pf-retired {
+  margin-top: var(--sp-3);
 }
 .pf-retired summary {
   display: flex;
@@ -272,14 +297,12 @@
   font-size: var(--fs-sm);
   cursor: pointer;
 }
-.pf-manual:focus-visible,
 .pf-retired summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .pf-retired .pf-item-name,
-.pf-retired .pf-km,
-.onb-top .lnk {
+.pf-retired .pf-km {
   color: var(--muted);
 }
 .pf-row {
@@ -292,28 +315,22 @@
 .pf-row-val {
   font-size: var(--fs-lg);
 }
-.pf-goal-desc,
-.pf-num small,
 .pf-note {
   color: var(--muted);
   font-size: var(--fs-sm);
 }
-.pf-retired,
 .pf-sec .pf-note {
   margin-top: var(--sp-3);
 }
-.pf-sub,
-.pf-item-sub,
 .pf-foot {
-  color: var(--faint);
   font-size: var(--fs-xs);
+  color: var(--faint);
 }
 /* the target weight (LAN page only) + the goal section's status and Progreso lines */
 .pf-target {
   margin: var(--sp-5) 0 0;
   max-width: 260px;
 }
-.pf-manual[hidden],
 .pf-status:empty {
   display: none;
 }
@@ -412,6 +429,9 @@
 .onb-big .food-suffix {
   font-size: var(--fs-2xl);
 }
+.onb-top .lnk {
+  color: var(--muted);
+}
 .onb-steps {
   margin: var(--sp-6) 0;
 }
@@ -508,6 +528,7 @@
     padding: 0;
   }
   .signin-sheet .signin-panel {
+    min-height: 100%;
     padding: var(--sp-12) var(--sp-10);
   }
 }
