@@ -50,9 +50,8 @@ import { pathToFileURL } from 'node:url'
 import { createAuthStore } from '../src/auth-db.js'
 import { createMachineTokenStore } from '../src/machine-token-db.js'
 import { createProviderCredentialStore } from '../src/provider-credentials-db.js'
-import { garminKeyExpires } from '../src/garmin.js'
-import { authorizeUrl, extractCode, exchangeCode } from './strava-auth.js'
-import { TOKEN_LABEL_MAX, validTokenLabel, issueMachineToken, deleteUserEverywhere } from '../src/user-admin.js'
+import { authorizeUrl } from '../src/strava-oauth.js'
+import { TOKEN_LABEL_MAX, validTokenLabel, issueMachineToken, deleteUserEverywhere, cleanSecret, validStravaClientId, garminExpiry, connectStravaApp } from '../src/user-admin.js'
 import { createAuthService } from '../src/sessions.js'
 import { OPEN_MARKER } from '../src/site-routes.js'
 import { normalizeUsername, validPassword, PASSWORD_MIN, PASSWORD_MAX } from '../src/password.js'
@@ -396,14 +395,6 @@ async function deleteCommand (args, store, { eraser, roots, rm, stdin, stderr, o
   return code
 }
 
-const SECRET_MAX = 4096
-
-/** A pasted secret value: trimmed, then non-blank, bounded, no whitespace or control character inside. @param {string} value @returns {string | null} */
-function cleanSecret (value) {
-  const v = value.trim()
-  return v.length >= 1 && v.length <= SECRET_MAX && !/[\s\u0000-\u001f\u007f]/.test(v) ? v : null
-}
-
 /**
  * `strava | garmin <username> ...` (see the header). Secrets are read from the terminal without echo or from the piped stdin,
  * never from an argument; nothing secret is printed. Messages never hold an argument.
@@ -442,11 +433,11 @@ async function providerCommand (provider, args, store, { credentials, fetchImpl,
   const username = normalizeUsername(positional[0])
   if (username == null) throw new UsageError('a username is lowercase letters, digits, dot, underscore or dash, 1 to 64 characters')
   if (remove && (clientId !== null || expiresArg !== null)) throw new UsageError(`${provider} --remove takes no other option`)
-  if (!remove && provider === 'strava' && (clientId === null || !/^[A-Za-z0-9_-]{1,64}$/.test(clientId))) throw new UsageError('strava needs --client-id <id>: the id of the Strava API app (letters, digits, dash, underscore)')
+  if (!remove && provider === 'strava' && !validStravaClientId(clientId)) throw new UsageError('strava needs --client-id <id>: the id of the Strava API app (letters, digits, dash, underscore)')
   /** @type {string | null} */
   let expires = null
   if (expiresArg !== null) {
-    expires = garminKeyExpires({ GARMIN_API_KEY_EXPIRES: expiresArg })
+    expires = garminExpiry(expiresArg) ?? null
     if (!expires) throw new UsageError('--expires is a calendar date, YYYY-MM-DD')
   }
 
@@ -493,28 +484,19 @@ async function providerCommand (provider, args, store, { credentials, fetchImpl,
   }
   const clientSecret = cleanSecret(secretRaw)
   if (!clientSecret) throw new UsageError('the client secret is blank, too long or contains whitespace')
-  const code = extractCode(pasted)
-  if (!code) {
-    stderr.write('no authorization code found in that input; nothing stored\n')
+  const connected = await connectStravaApp({ credentials, fetchImpl }, user.id, { clientId: /** @type {string} */ (clientId), clientSecret, pasted })
+  if (!connected.ok) {
+    stderr.write({
+      no_code: 'no authorization code found in that input; nothing stored\n',
+      no_refresh_token: 'Strava answered without a refresh token; nothing stored: run this again with a fresh code\n',
+      refused: `Strava refused the code (${connected.reason === 'refused' ? connected.status : ''}); nothing stored. A code is single-use and short-lived: run this again with a fresh one\n`,
+      // no message of the driver here: a one-line failure that can never hold a secret
+      store_failed: 'could not store the Strava connection; nothing changed: run this again with a fresh code\n'
+    }[connected.reason])
     return 1
   }
-  const exchanged = await exchangeCode({ clientId: /** @type {string} */ (clientId), clientSecret, code, fetchImpl })
-  if (!exchanged.ok) {
-    stderr.write(exchanged.noRefreshToken
-      ? 'Strava answered without a refresh token; nothing stored: run this again with a fresh code\n'
-      : `Strava refused the code (${exchanged.status}); nothing stored. A code is single-use and short-lived: run this again with a fresh one\n`)
-    return 1
-  }
-  // the refresh token and the credential row in ONE transaction: both or neither (an orphan token would outlive a failed connect)
-  try {
-    await credentials.connectStrava(user.id, { clientId: /** @type {string} */ (clientId), clientSecret }, exchanged.refreshToken)
-  } catch {
-    // no message of the driver here: a one-line failure that can never hold a secret
-    stderr.write('could not store the Strava connection; nothing changed: run this again with a fresh code\n')
-    return 1
-  }
-  const athlete = [exchanged.athlete?.firstname, exchanged.athlete?.lastname].filter(Boolean).join(' ')
-  out(`Strava connected for ${username}${athlete ? ` (Strava athlete ${athlete})` : ''}; granted scopes: ${exchanged.scope ?? '(not reported)'}`)
+  const { athlete, scope } = connected
+  out(`Strava connected for ${username}${athlete ? ` (Strava athlete ${athlete})` : ''}; granted scopes: ${scope ?? '(not reported)'}`)
   out('A running server picks it up at that user\'s next Sync or its next scheduled pull.')
   return 0
 }

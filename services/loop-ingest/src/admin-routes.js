@@ -15,6 +15,18 @@
  *   POST   /admin/users/<name>/password-link  201 {token, expires}: a one-time link token (password-links.js) the admin
  *                                             hands to that person, who sets their own password with it; it replaces the
  *                                             link that user had; the token is in this one answer and nowhere else
+ *   GET    /admin/users/<name>/providers      200 {strava, garmin, garminExpires}: whether each is connected, never a secret
+ *   POST   /admin/strava/authorize-url {clientId}  200 {url}: the address the person opens, signed in to THEIR Strava
+ *   PUT    /admin/users/<name>/strava {clientId, clientSecret, code}  200 {athlete, scope}: the user's OWN Strava API
+ *                                             app; `code` is the code or the whole redirected address. 400
+ *                                             invalid_client_id / invalid_client_secret / no_code, 502 strava_refused /
+ *                                             strava_no_refresh_token / strava_unreachable; nothing is stored on a failure
+ *   DELETE /admin/users/<name>/strava         204 (also when there was none)
+ *   PUT    /admin/users/<name>/garmin {apiKey, expires}  204; `expires` is YYYY-MM-DD or ''. 400 invalid_api_key / invalid_expires
+ *   DELETE /admin/users/<name>/garmin         204 (also when there was none)
+ *
+ * Secrets (a client secret, a Garmin key, a token, a link) only travel INTO the service or out ONCE at creation: no
+ * route ever answers a stored one.
  *
  * Who: ONLY a signed-in session whose user is an admin (sql/026). Open mode (no password exists, so nobody proved who
  * they are) is 403 login_required; no session 401 unauthenticated; a session that is not an admin 403 forbidden. A
@@ -29,13 +41,15 @@
 import { httpError, send, isJson, readJson, hostAllowed, hostOfHeader, writeOriginOk } from './http.js'
 import { normalizeUsername } from './password.js'
 import { OWNER_USER_ID } from '../../../lib/user-paths.mjs'
-import { validTokenLabel, issueMachineToken, deleteUserEverywhere } from './user-admin.js'
+import { validTokenLabel, issueMachineToken, deleteUserEverywhere, cleanSecret, validStravaClientId, garminExpiry, connectStravaApp } from './user-admin.js'
+import { authorizeUrl } from './strava-oauth.js'
 
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
 const USER_PATH = /^\/admin\/users\/([^/]+)$/
 const USER_TOKENS_PATH = /^\/admin\/users\/([^/]+)\/tokens$/
 const USER_LINK_PATH = /^\/admin\/users\/([^/]+)\/password-link$/
+const USER_PROVIDER_PATH = /^\/admin\/users\/([^/]+)\/(strava|garmin|providers)$/
 const TOKEN_PATH = /^\/admin\/tokens\/([1-9][0-9]{0,15})$/
 
 /** The route of a path: its name, the methods it takes and its path parameter. @param {string} path */
@@ -47,6 +61,9 @@ function routeOf (path) {
   if (m) return { name: 'userTokens', methods: ['GET', 'POST'], param: m[1] }
   m = USER_LINK_PATH.exec(path)
   if (m) return { name: 'userLink', methods: ['POST'], param: m[1] }
+  if (path === '/admin/strava/authorize-url') return { name: 'stravaUrl', methods: ['POST'], param: '' }
+  m = USER_PROVIDER_PATH.exec(path)
+  if (m) return { name: m[2], methods: m[2] === 'providers' ? ['GET'] : ['PUT', 'DELETE'], param: m[1] }
   m = TOKEN_PATH.exec(path)
   if (m) return { name: 'token', methods: ['DELETE'], param: m[1] }
   return null
@@ -65,15 +82,19 @@ async function bodyOf (req, keys) {
 const iso = (/** @type {Date | null} */ at) => (at ? at.toISOString() : null)
 
 /**
+ * `providerStatus` looks at the user's credentials again (so a running server notices a change at once) and says what is connected.
  * @param {{ auth: Pick<import('./sessions.js').AuthService, 'isOpen' | 'sessionOf'>,
  *   store: Pick<import('./auth-db.js').AuthStore, 'listUsers' | 'addUser' | 'findUserByUsername' | 'renameUser'>,
  *   tokens: Pick<import('./machine-token-db.js').MachineTokenStore, 'add' | 'listForUser' | 'revoke'>,
+ *   credentials: Pick<ReturnType<typeof import('./provider-credentials-db.js').createProviderCredentialStore>, 'connectStrava' | 'setGarmin' | 'remove'>,
+ *   providerStatus: (userId: number) => Promise<{ strava: boolean, garmin: boolean, garminExpires: string | null }>,
+ *   fetchImpl?: typeof fetch,
  *   links: Pick<import('./password-links.js').PasswordLinks, 'issue'>,
  *   eraser: Pick<ReturnType<typeof import('./user-delete.js').createUserEraser>, 'erase'>,
  *   roots: import('./user-admin.js').Roots | null, rm?: typeof import('node:fs').promises.rm,
  *   allowedHosts?: string[], log?: (line: string) => void, now?: () => number }} options
  */
-export function createAdminRoutes ({ auth, store, tokens, links, eraser, roots, rm, allowedHosts = [], log = console.log, now = Date.now }) {
+export function createAdminRoutes ({ auth, store, tokens, links, credentials, providerStatus, fetchImpl = fetch, eraser, roots, rm, allowedHosts = [], log = console.log, now = Date.now }) {
   /** The user a path names, or 404: the name must already be in its stored form (no folding in a path). @param {string} raw */
   async function userOf (raw) {
     let name
@@ -140,6 +161,62 @@ export function createAdminRoutes ({ auth, store, tokens, links, eraser, roots, 
       const issued = await issueMachineToken(tokens, user.id, label)
       log(JSON.stringify({ event: 'admin_token_added', by: admin.username, username: user.username, tokenId: issued.id }))
       return send(res, 201, issued)
+    }
+    if (route.name === 'stravaUrl') {
+      const { clientId } = await bodyOf(req, ['clientId'])
+      if (!validStravaClientId(clientId)) throw httpError(400, 'invalid_client_id', 'clientId')
+      return send(res, 200, { url: authorizeUrl(clientId) })
+    }
+    if (route.name === 'providers') {
+      req.resume()
+      const user = await userOf(route.param)
+      const { strava, garmin, garminExpires } = await providerStatus(user.id)
+      return send(res, 200, { strava, garmin, garminExpires })
+    }
+    if (route.name === 'strava' || route.name === 'garmin') {
+      const provider = route.name
+      const user = await userOf(route.param)
+      if (req.method === 'DELETE') {
+        req.resume()
+        const had = await credentials.remove(user.id, provider)
+        if (had) log(JSON.stringify({ event: 'admin_provider_removed', by: admin.username, username: user.username, provider }))
+      } else if (provider === 'garmin') {
+        const body = await bodyOf(req, ['apiKey', 'expires'])
+        const apiKey = cleanSecret(body.apiKey)
+        if (!apiKey) throw httpError(400, 'invalid_api_key', 'apiKey')
+        const expires = garminExpiry(body.expires)
+        if (expires === undefined) throw httpError(400, 'invalid_expires', 'expires')
+        await credentials.setGarmin(user.id, { apiKey, expires })
+        log(JSON.stringify({ event: 'admin_provider_connected', by: admin.username, username: user.username, provider }))
+      } else {
+        const body = await bodyOf(req, ['clientId', 'clientSecret', 'code'])
+        if (!validStravaClientId(body.clientId)) throw httpError(400, 'invalid_client_id', 'clientId')
+        const clientSecret = cleanSecret(body.clientSecret)
+        if (!clientSecret) throw httpError(400, 'invalid_client_secret', 'clientSecret')
+        if (body.code.length > 2048) throw httpError(400, 'no_code', 'code')
+        /** @type {Awaited<ReturnType<typeof connectStravaApp>>} */
+        let connected
+        try {
+          connected = await connectStravaApp({ credentials, fetchImpl }, user.id, { clientId: body.clientId, clientSecret, pasted: body.code })
+        } catch {
+          // the network call to Strava failed: nothing was stored, and no detail that could hold a secret is passed on
+          throw httpError(502, 'strava_unreachable')
+        }
+        if (!connected.ok) {
+          log(JSON.stringify({ event: 'admin_provider_connect_failed', by: admin.username, username: user.username, provider, reason: connected.reason }))
+          if (connected.reason === 'no_code') throw httpError(400, 'no_code', 'code')
+          if (connected.reason === 'store_failed') throw httpError(500, 'internal')
+          throw httpError(502, connected.reason === 'refused' ? 'strava_refused' : 'strava_no_refresh_token')
+        }
+        log(JSON.stringify({ event: 'admin_provider_connected', by: admin.username, username: user.username, provider }))
+        // the running server looks at this user's credentials again now, not at their next sync
+        await providerStatus(user.id).catch(() => {})
+        return send(res, 200, { athlete: connected.athlete, scope: connected.scope })
+      }
+      await providerStatus(user.id).catch(() => {})
+      res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+      res.end()
+      return
     }
     if (route.name === 'userLink') {
       req.resume()

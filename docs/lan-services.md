@@ -351,9 +351,18 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     cannot_delete_self`, `400 confirmation_mismatch`; answers `{deleted, manual}` where `manual` lists a folder it could
     not remove, the read-only files folder of the default install), `GET` / `POST /admin/users/<name>/tokens` (`POST
     {label}` answers `{id, token}`: the token is in that one answer and nowhere else, only its hash is stored) and
-    `DELETE /admin/tokens/<id>` (`204`). Same layers as the login routes with the header `X-HC-Admin: 1`; every change is
+    `DELETE /admin/tokens/<id>` (`204`). Strava and Garmin of any user: `GET /admin/users/<name>/providers` (`{strava,
+    garmin, garminExpires}`: what is connected, never a secret), `POST /admin/strava/authorize-url {clientId}` (`{url}`,
+    the address that person opens signed in to THEIR Strava), `PUT /admin/users/<name>/strava {clientId, clientSecret,
+    code}` (the user's own API app; `code` is the code or the whole redirected address; `200 {athlete, scope}`; `400
+    invalid_client_id` / `invalid_client_secret` / `no_code`, `502 strava_refused` / `strava_no_refresh_token` /
+    `strava_unreachable`; nothing is stored on a failure and Strava's own text is never passed on), `PUT
+    /admin/users/<name>/garmin {apiKey, expires}` (`expires` a `YYYY-MM-DD` date or `''`; `204`) and `DELETE` on both
+    (`204`). A stored secret is never answered by any route, and a connection made or removed here holds for that
+    user's next sync at once. Same layers as the login routes with the header `X-HC-Admin: 1`; every change is
     one log event with the admin's and the target's username, never a token. The rules shared with the script (token
-    label, token issue, the order of a delete) live once in `src/user-admin.js`.
+    label, token issue, the order of a delete, what a pasted secret may be, the Strava connection) live once in
+    `src/user-admin.js`; Strava's authorization steps are `src/strava-oauth.js`.
   - **Password links** (`src/password-links.js`, `sql/027`): so that an admin never knows a password, `POST
     /admin/users/<name>/password-link` answers `201 {token, expires}`, a one-time link token (`hcp_` + 32 random bytes;
     only its SHA-256 is stored) valid for 48 hours; a user has at most one, a new one cancels the old one. Whoever holds

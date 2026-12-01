@@ -533,9 +533,10 @@ async function main () {
   const fileSeq = () => (container ? readPublishedSeq(build.siteDir) : readTriggerSeq(TRIGGER_DIR))
   // Garmin has its own optional tables (015): until 015_garmin.sql ran (or if it failed) the loop stays off and its routes answer 503.
   let garminReady = false
+  const providerCredentials = createProviderCredentialStore(pool)
   const providers = createProviderSyncs({
     pool,
-    store: createProviderCredentialStore(pool),
+    store: providerCredentials,
     env: process.env,
     ownerId: DEFAULT_USER_ID,
     // read when a user's sync is built, after the composition below (builds is declared further down)
@@ -592,6 +593,12 @@ async function main () {
     store: authStore,
     tokens: machineTokens,
     links: passwordLinks,
+    credentials: providerCredentials,
+    // looks again at that user's credentials, so a connection made or removed from the page holds for the next sync at once
+    providerStatus: async (userId) => {
+      const [strava, garminNow] = await Promise.all([providers.strava.refresh(userId), providers.garmin.describe(userId)])
+      return { strava, garmin: garminNow.configured, garminExpires: garminNow.keyExpires }
+    },
     eraser: createUserEraser(pool),
     roots: baseRoots,
     allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS)

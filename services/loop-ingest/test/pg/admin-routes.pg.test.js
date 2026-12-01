@@ -13,6 +13,7 @@ import { createAuthService } from '../../src/sessions.js'
 import { createMachineTokenStore } from '../../src/machine-token-db.js'
 import { createTokenResolver } from '../../src/machine-tokens.js'
 import { createUserEraser } from '../../src/user-delete.js'
+import { createProviderCredentialStore } from '../../src/provider-credentials-db.js'
 import { createAdminRoutes } from '../../src/admin-routes.js'
 import { createPasswordLinkStore } from '../../src/password-link-db.js'
 import { createPasswordLinks } from '../../src/password-links.js'
@@ -29,8 +30,9 @@ test('add, rename, token and delete through the routes over real rows', { skip }
   const tokens = createMachineTokenStore(pool)
   const auth = createAuthService({ store, log: quiet, params: FAST_SCRYPT })
   await auth.setPassword('owner', PW)
+  const credentials = createProviderCredentialStore(pool)
   const links = createPasswordLinks({ store: createPasswordLinkStore(pool), params: FAST_SCRYPT })
-  const routes = createAdminRoutes({ auth, store, tokens, links, eraser: createUserEraser(pool), roots: null, log: quiet })
+  const routes = createAdminRoutes({ auth, store, tokens, links, credentials, providerStatus: async (id) => ({ strava: false, garmin: (await credentials.get(id, 'garmin')) !== null, garminExpires: null }), eraser: createUserEraser(pool), roots: null, log: quiet })
   const server = http.createServer(async (req, res) => { await routes.handle(req, res, new URL(/** @type {string} */ (req.url), 'http://localhost')) })
   await /** @type {Promise<void>} */ (new Promise((resolve) => server.listen(0, '127.0.0.1', resolve)))
   t.after(async () => { await new Promise((resolve) => server.close(resolve)); await pool.end(); await db.drop() })
@@ -63,6 +65,11 @@ test('add, rename, token and delete through the routes over real rows', { skip }
   assert.equal((await resolve(made.body.token))?.userId, mary.id, 'the issued token is that user')
   await tokens.add({ userId: 1, tokenHash: Buffer.alloc(32, 9), label: 'owner token' })
   await store.insertSession({ tokenHash: Buffer.alloc(32, 5), userId: mary.id, now: new Date(), expiresAt: new Date(Date.now() + 60_000) })
+
+  assert.equal((await call('PUT', '/admin/users/mary/garmin', { apiKey: 'garmin-key', expires: '2031-01-31' })).status, 204)
+  assert.deepEqual(await credentials.get(mary.id, 'garmin').then((c) => c && [c.provider, /** @type {any} */ (c).apiKey, /** @type {any} */ (c).expires]), ['garmin', 'garmin-key', '2031-01-31'])
+  assert.equal(await credentials.get(1, 'garmin'), null, 'only that user')
+  assert.deepEqual((await call('GET', '/admin/users/mary/providers')).body, { strava: false, garmin: true, garminExpires: null })
 
   const link = await call('POST', '/admin/users/mary/password-link')
   assert.equal(link.status, 201)

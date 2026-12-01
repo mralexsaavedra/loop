@@ -6,6 +6,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createAuthService } from '../src/sessions.js'
 import { createAdminRoutes } from '../src/admin-routes.js'
 import { hashMachineToken, isMachineToken } from '../src/machine-tokens.js'
@@ -34,8 +37,8 @@ function memoryTokens () {
   }
 }
 
-/** @param {{ folders?: { kind: 'data' | 'files' | 'site', path: string, status: 'removed' | 'absent' | 'refused' | 'failed' }[] }} [o] */
-async function setup ({ folders } = {}) {
+/** @param {{ roots?: import('../src/user-admin.js').Roots | null, rm?: typeof fs.promises.rm }} [o] */
+async function setup ({ roots = null, rm } = {}) {
   const store = memoryAuthStore()
   const tokens = memoryTokens()
   /** @type {string[]} */
@@ -57,11 +60,37 @@ async function setup ({ folders } = {}) {
       return [{ table: 'food_log', rows: 3 }, { table: 'app_user', rows: 1 }]
     }
   }
+  /** @type {Map<string, any>} */
+  const stored = new Map()
+  /** @type {{ url: string, body: any }[]} */
+  const stravaCalls = []
+  const strava = { status: 200, body: /** @type {any} */ ({ refresh_token: 'r-secret', scope: 'read', athlete: { firstname: 'Ana', lastname: 'Ruiz' } }), fail: false, storeFails: false }
+  const credentials = {
+    /** @param {number} userId @param {{ clientId: string, clientSecret: string }} app @param {string} refreshToken */
+    async connectStrava (userId, app, refreshToken) {
+      if (strava.storeFails) throw new Error('db down with secret s3cr3t')
+      stored.set(`${userId}:strava`, { ...app, refreshToken })
+    },
+    /** @param {number} userId @param {{ apiKey: string, expires?: string | null }} key */
+    async setGarmin (userId, key) { stored.set(`${userId}:garmin`, key) },
+    /** @param {number} userId @param {string} provider */
+    async remove (userId, provider) { return stored.delete(`${userId}:${provider}`) }
+  }
   /** @type {any} */
-  const rm = folders ? async () => {} : undefined
+  const fetchImpl = async (/** @type {string} */ url, /** @type {{ body: string }} */ init) => {
+    stravaCalls.push({ url, body: JSON.parse(init.body) })
+    if (strava.fail) throw new Error('network down')
+    return { ok: strava.status === 200, status: strava.status, text: async () => 'refused detail', json: async () => strava.body }
+  }
+  /** @type {number[]} */
+  const looked = []
+  const providerStatus = async (/** @type {number} */ userId) => {
+    looked.push(userId)
+    return { strava: stored.has(`${userId}:strava`), garmin: stored.has(`${userId}:garmin`), garminExpires: stored.get(`${userId}:garmin`)?.expires ?? null }
+  }
   const linkStore = memoryLinkStore(store)
   const links = createPasswordLinks({ store: linkStore, now: () => Date.parse('2030-01-10T12:00:00Z'), params: FAST_SCRYPT })
-  const routes = createAdminRoutes({ auth, store, tokens, links, eraser, roots: null, rm, log: (l) => events.push(l), now: () => Date.parse('2030-01-10T12:00:00Z') })
+  const routes = createAdminRoutes({ auth, store, tokens, links, credentials, providerStatus, fetchImpl, eraser, roots, rm, log: (l) => events.push(l), now: () => Date.parse('2030-01-10T12:00:00Z') })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end('{"error":"outer"}') }
@@ -90,7 +119,7 @@ async function setup ({ folders } = {}) {
   /** @type {Record<string, string>} */
   const cookies = {}
   for (const name of ['owner', 'andrea']) cookies[name] = /** @type {{ token: string }} */ (await auth.login(name, PW[/** @type {keyof typeof PW} */ (name)])).token
-  return { store, tokens, events, erased, auth, linkStore, links, call, close: () => new Promise((resolve) => server.close(resolve)) }
+  return { store, tokens, events, erased, auth, linkStore, links, stored, strava, stravaCalls, looked, call, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
 test('only a signed-in admin: no session 401, a session that is not an admin 403, the header and the path are checked first', async () => {
@@ -100,7 +129,9 @@ test('only a signed-in admin: no session 401, a session that is not an admin 403
       ['GET', '/admin/users', undefined], ['POST', '/admin/users', { username: 'x' }], ['PUT', '/admin/users/maria', { username: 'x' }],
       ['DELETE', '/admin/users/maria', { confirm: 'maria' }], ['GET', '/admin/users/maria/tokens', undefined],
       ['POST', '/admin/users/maria/tokens', { label: '' }], ['DELETE', '/admin/tokens/1', undefined],
-      ['POST', '/admin/users/maria/password-link', undefined]
+      ['POST', '/admin/users/maria/password-link', undefined], ['GET', '/admin/users/maria/providers', undefined],
+      ['POST', '/admin/strava/authorize-url', { clientId: '123' }], ['PUT', '/admin/users/maria/strava', { clientId: '123', clientSecret: 's', code: 'c' }],
+      ['DELETE', '/admin/users/maria/strava', undefined], ['PUT', '/admin/users/maria/garmin', { apiKey: 'k', expires: '' }], ['DELETE', '/admin/users/maria/garmin', undefined]
     ])
     for (const [method, path, body] of every) {
       const none = await t.call(method, path, { body, as: null })
@@ -113,6 +144,8 @@ test('only a signed-in admin: no session 401, a session that is not an admin 403
     assert.equal(t.store.users.length, 3, 'nothing changed')
     assert.equal(t.tokens.rows.length, 0)
     assert.equal(t.linkStore.links.size, 0)
+    assert.equal(t.stored.size, 0)
+    assert.deepEqual(t.stravaCalls, [], 'Strava was never called')
     assert.deepEqual(t.erased, [])
     assert.deepEqual(t.events, [])
     assert.equal((await t.call('GET', '/admin/nothing')).status, 404)
@@ -136,7 +169,7 @@ test('the role is read on every request: an admin who is turned off loses the ro
 test('open mode (no password exists) has no admin: 403 login_required', async () => {
   const store = memoryAuthStore()
   const auth = createAuthService({ store, log: () => {}, params: FAST_SCRYPT })
-  const routes = createAdminRoutes({ auth, store, tokens: memoryTokens(), links: { issue: async () => { throw new Error('never') } }, eraser: { erase: async () => null }, roots: null, log: () => {} })
+  const routes = createAdminRoutes({ auth, store, tokens: memoryTokens(), links: { issue: async () => { throw new Error('never') } }, credentials: /** @type {any} */ ({}), providerStatus: async () => ({ strava: false, garmin: false, garminExpires: null }), eraser: { erase: async () => null }, roots: null, log: () => {} })
   /** @type {{ status?: number, body?: string }} */
   const got = {}
   const res = /** @type {any} */ ({ headersSent: false, writeHead (/** @type {number} */ s) { got.status = s }, end (/** @type {string} */ b) { got.body = b }, on () {} })
@@ -276,4 +309,124 @@ test('POST /admin/users/<name>/password-link: a one-time link token, 48 hours, r
     assert.equal((await t.auth.login('maria', 'a brand new password'))?.username, 'maria')
     assert.equal((await t.call('POST', '/admin/users/nobody/password-link')).status, 404)
   } finally { await t.close() }
+})
+
+test('Strava from the page: the authorize URL, then the user\'s own app and code are exchanged and stored; no answer or log line holds a secret', async () => {
+  const t = await setup()
+  try {
+    const url = await t.call('POST', '/admin/strava/authorize-url', { body: { clientId: '12345' } })
+    assert.equal(url.status, 200)
+    assert.match(url.body.url, /^https:\/\/www\.strava\.com\/oauth\/authorize\?client_id=12345&/)
+    assert.deepEqual((await t.call('POST', '/admin/strava/authorize-url', { body: { clientId: 'a b' } })).body, { error: 'invalid_client_id', field: 'clientId' })
+
+    const ok = await t.call('PUT', '/admin/users/andrea/strava', { body: { clientId: '12345', clientSecret: ' app-secret ', code: 'http://localhost/exchange_token?state=&code=abc123&scope=read' } })
+    assert.deepEqual([ok.status, ok.body], [200, { athlete: 'Ana Ruiz', scope: 'read' }])
+    assert.deepEqual(t.stravaCalls[0].body, { client_id: '12345', client_secret: 'app-secret', code: 'abc123', grant_type: 'authorization_code' })
+    assert.deepEqual(t.stored.get('2:strava'), { clientId: '12345', clientSecret: 'app-secret', refreshToken: 'r-secret' })
+    assert.deepEqual([...t.stored.keys()], ['2:strava'], 'only that user')
+    assert.ok(t.looked.includes(2), 'the running server looks at that user again')
+    const said = JSON.stringify(ok.body) + t.events.join('\n')
+    assert.ok(!said.includes('app-secret') && !said.includes('r-secret') && !said.includes('abc123'))
+    assert.deepEqual(JSON.parse(t.events[0]), { event: 'admin_provider_connected', by: 'owner', username: 'andrea', provider: 'strava' })
+    assert.deepEqual((await t.call('GET', '/admin/users/andrea/providers')).body, { strava: true, garmin: false, garminExpires: null })
+    assert.deepEqual((await t.call('GET', '/admin/users/maria/providers')).body, { strava: false, garmin: false, garminExpires: null })
+
+    assert.equal((await t.call('DELETE', '/admin/users/andrea/strava')).status, 204)
+    assert.equal(t.stored.size, 0)
+    assert.equal((await t.call('DELETE', '/admin/users/andrea/strava')).status, 204, 'none left is done')
+    assert.equal((await t.call('PUT', '/admin/users/nobody/strava', { body: { clientId: '1', clientSecret: 's', code: 'c' } })).status, 404)
+  } finally { await t.close() }
+})
+
+test('Strava refusals store nothing: bad id, bad secret, no code, a refused code, no refresh token, Strava unreachable, a failing store', async () => {
+  const t = await setup()
+  try {
+    const put = (/** @type {any} */ body) => t.call('PUT', '/admin/users/andrea/strava', { body })
+    assert.deepEqual((await put({ clientId: 'a b', clientSecret: 's', code: 'c' })).body, { error: 'invalid_client_id', field: 'clientId' })
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 'a b', code: 'c' })).body, { error: 'invalid_client_secret', field: 'clientSecret' })
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 's', code: '  ' })).body, { error: 'no_code', field: 'code' })
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 's', code: 'http://localhost/exchange_token?error=access_denied' })).body, { error: 'no_code', field: 'code' })
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 's' })).body, { error: 'bad_request' })
+    assert.deepEqual(t.stravaCalls, [], 'Strava is not called for input that cannot work')
+
+    t.strava.status = 400
+    const refused = await put({ clientId: '1', clientSecret: 's', code: 'c' })
+    assert.deepEqual([refused.status, refused.body], [502, { error: 'strava_refused' }], 'Strava\'s own text is not passed on')
+    t.strava.status = 200
+    t.strava.body = { scope: 'read' }
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 's', code: 'c' })).body, { error: 'strava_no_refresh_token' })
+    t.strava.fail = true
+    assert.deepEqual((await put({ clientId: '1', clientSecret: 's', code: 'c' })).body, { error: 'strava_unreachable' })
+    t.strava.fail = false
+    t.strava.body = { refresh_token: 'r-secret' }
+    t.strava.storeFails = true
+    const failed = await put({ clientId: '1', clientSecret: 's', code: 'c' })
+    assert.deepEqual([failed.status, failed.body], [500, { error: 'internal' }])
+    assert.equal(t.stored.size, 0)
+    assert.ok(!t.events.join('\n').includes('s3cr3t') && !t.events.join('\n').includes('r-secret'), 'no driver message or token in the log')
+    assert.ok(t.events.every((e) => JSON.parse(e).event === 'admin_provider_connect_failed'))
+  } finally { await t.close() }
+})
+
+test('Garmin from the page: the key and an optional expiry are stored for that user, removed again; bad input is refused', async () => {
+  const t = await setup()
+  try {
+    assert.equal((await t.call('PUT', '/admin/users/andrea/garmin', { body: { apiKey: ' key-123 ', expires: '2031-02-28' } })).status, 204)
+    assert.deepEqual(t.stored.get('2:garmin'), { apiKey: 'key-123', expires: '2031-02-28' })
+    assert.deepEqual((await t.call('GET', '/admin/users/andrea/providers')).body, { strava: false, garmin: true, garminExpires: '2031-02-28' })
+    assert.equal((await t.call('PUT', '/admin/users/andrea/garmin', { body: { apiKey: 'key-456', expires: '' } })).status, 204)
+    assert.deepEqual(t.stored.get('2:garmin'), { apiKey: 'key-456', expires: null })
+    assert.ok(!t.events.join('\n').includes('key-'), 'a key is never logged')
+    assert.deepEqual((await t.call('PUT', '/admin/users/andrea/garmin', { body: { apiKey: 'a b', expires: '' } })).body, { error: 'invalid_api_key', field: 'apiKey' })
+    for (const expires of ['2031-02-30', 'tomorrow', '31/12/2031']) {
+      assert.deepEqual((await t.call('PUT', '/admin/users/andrea/garmin', { body: { apiKey: 'k', expires } })).body, { error: 'invalid_expires', field: 'expires' }, expires)
+    }
+    assert.deepEqual(t.stored.get('2:garmin'), { apiKey: 'key-456', expires: null }, 'a refused change leaves the stored key')
+    assert.equal((await t.call('DELETE', '/admin/users/andrea/garmin')).status, 204)
+    assert.equal(t.stored.size, 0)
+    assert.equal((await t.call('GET', '/admin/users/nobody/providers')).status, 404)
+  } finally { await t.close() }
+})
+
+test('DELETE removes the user\'s folders under the three roots after the rows; a folder it cannot remove is answered in `manual`, the others still go', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-admin-routes-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const roots = { dataDir: path.join(dir, 'data'), filesDir: path.join(dir, 'files'), siteDir: path.join(dir, 'site') }
+  for (const root of Object.values(roots)) {
+    for (const id of ['2', '3']) {
+      fs.mkdirSync(path.join(root, 'users', id), { recursive: true })
+      fs.writeFileSync(path.join(root, 'users', id, 'x.txt'), id)
+    }
+    fs.writeFileSync(path.join(root, 'owner.txt'), 'owner')
+  }
+  const readOnly = path.join(roots.filesDir, 'users', '3')
+  /** @type {typeof fs.promises.rm} */
+  const rm = async (target, options) => {
+    if (target === readOnly) throw Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' })
+    return fs.promises.rm(target, options)
+  }
+  const s = await setup({ roots, rm })
+  try {
+    const done = await s.call('DELETE', '/admin/users/maria', { body: { confirm: 'maria' } })
+    assert.deepEqual([done.status, done.body], [200, { deleted: 'maria', manual: [readOnly] }])
+    assert.deepEqual(s.erased, [3])
+    assert.equal(fs.existsSync(path.join(roots.dataDir, 'users', '3')), false)
+    assert.equal(fs.existsSync(path.join(roots.siteDir, 'users', '3')), false)
+    assert.equal(fs.existsSync(readOnly), true)
+    for (const root of Object.values(roots)) {
+      assert.equal(fs.readFileSync(path.join(root, 'users', '2', 'x.txt'), 'utf8'), '2', 'another user keeps their folder')
+      assert.equal(fs.readFileSync(path.join(root, 'owner.txt'), 'utf8'), 'owner', 'user 1 keeps the root')
+    }
+    assert.deepEqual(JSON.parse(s.events[0]).manual, [readOnly])
+  } finally { await s.close() }
+})
+
+test('DELETE with a root that cannot be used deletes nothing: 500 and the user is still there', async () => {
+  const s = await setup({ roots: { dataDir: 'relative/data', filesDir: null, siteDir: '/tmp/site' } })
+  try {
+    const r = await s.call('DELETE', '/admin/users/maria', { body: { confirm: 'maria' } })
+    assert.deepEqual([r.status, r.body], [500, { error: 'internal' }])
+    assert.deepEqual(s.erased, [])
+    assert.equal(s.store.users.length, 3)
+  } finally { await s.close() }
 })
