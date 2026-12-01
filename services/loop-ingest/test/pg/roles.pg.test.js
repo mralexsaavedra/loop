@@ -65,3 +65,34 @@ test('the last admin is never turned off: alone, and when two admins are turned 
     assert.equal((await store.listUsers()).filter((u) => u.admin).length, 1, `round ${round}`)
   }
 })
+
+test('the view of a session (sql/028) counts only while the viewer is an admin, the viewed user shares and is somebody else; deleting the viewed user clears it', { skip }, async (t) => {
+  const { pool, store } = await database(t)
+  const andrea = /** @type {{ id: number }} */ (await store.addUser('andrea'))
+  const hash = Buffer.alloc(32, 3)
+  const now = new Date('2030-01-01T00:00:00Z')
+  await store.insertSession({ tokenHash: hash, userId: 1, now, expiresAt: new Date(now.getTime() + 60_000) })
+  const viewing = async () => (await store.findSession(hash, now))?.viewing ?? null
+  assert.equal(await viewing(), null)
+  assert.equal(await store.setViewing(hash, andrea.id, now), true)
+  assert.equal(await viewing(), null, 'she does not share')
+  await store.setSharing(andrea.id, true)
+  assert.deepEqual(await viewing(), { userId: andrea.id, username: 'andrea' })
+  await store.setAdmin(andrea.id, true)
+  await store.setAdmin(1, false)
+  assert.equal(await viewing(), null, 'the viewer is no longer an admin')
+  await store.setAdmin(1, true)
+  assert.deepEqual(await viewing(), { userId: andrea.id, username: 'andrea' })
+  await store.setViewing(hash, 1, now)
+  await store.setSharing(1, true)
+  assert.equal(await viewing(), null, 'never yourself')
+  assert.equal(await store.setViewing(hash, null, now), true)
+  assert.equal(await store.setViewing(Buffer.alloc(32, 4), andrea.id, now), false, 'no such session')
+  assert.equal(await store.setViewing(hash, andrea.id, new Date(now.getTime() + 120_000)), false, 'an expired session')
+
+  await store.setViewing(hash, andrea.id, now)
+  await pool.query('DELETE FROM app_user WHERE id = $1', [andrea.id])
+  const row = (await pool.query('SELECT viewing_user_id FROM app_session')).rows
+  assert.deepEqual(row, [{ viewing_user_id: null }], 'the session stays, the view is cleared')
+  assert.equal((await store.findSession(hash, now))?.userId, 1)
+})

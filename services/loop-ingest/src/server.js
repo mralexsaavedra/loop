@@ -198,7 +198,7 @@ const NO_ROUTES = { handle: async () => false }
  *   handleGarminExport?: (req: Req, res: Res, url: URL) => Promise<void>,
  *   foodRoutes: RouteModule, journalRoutes?: RouteModule, documentRoutes?: RouteModule, filesExportRoutes?: RouteModule,
  *   stravaAnnotateRoutes?: RouteModule, authRoutes?: RouteModule, adminRoutes?: RouteModule, siteRoutes?: RouteModule,
- *   identify: (req: Req) => Promise<{ userId: number } | null>,
+ *   identify: (req: Req) => Promise<{ userId: number } | null>, isViewing?: (req: Req) => Promise<boolean>,
  *   syncRoutes: { handleSync: (req: Req, res: Res, userId: number) => unknown, handleStatus: (req: Req, res: Res, userId: number) => Promise<void> },
  *   handleExport: (req: Req, res: Res, url: URL) => Promise<void>, handleStravaExport: (req: Req, res: Res, url: URL) => Promise<void>,
  *   handleAthleteExport: (req: Req, res: Res) => Promise<void>
@@ -234,6 +234,8 @@ export function createHandler ({
   // who a PERSON's request acts for (sessions.js): an identity, or null = not signed in (401); every route a person
   // uses (/food, /journal, POST /sync, GET /sync/status) asks it; the bearer-token routes never do
   identify,
+  // whether the request's session is viewing another user (the coach view): then it may only read
+  isViewing = async () => false,
   syncRoutes,
   handleExport,
   handleStravaExport,
@@ -313,6 +315,14 @@ export function createHandler ({
       }
 
       if (await authRoutes.handle(req, res, url)) return
+      // THE COACH VIEW IS READ-ONLY (sessions.js, sql/028): a session that is viewing another user writes nothing, whatever
+      // the route (the login routes above are the exception: they end the view or the session). One place, before every
+      // other route, so a route added later cannot forget it; identify() refuses the same request again as a backstop.
+      if (req.method !== 'GET' && req.method !== 'HEAD' && await isViewing(req)) {
+        req.resume()
+        send(res, 403, { error: 'read_only' })
+        return
+      }
       if (await adminRoutes.handle(req, res, url)) return
       if (await siteRoutes.handle(req, res, url)) return
       if (await foodRoutes.handle(req, res, url)) return
@@ -727,6 +737,7 @@ async function main () {
     }),
     syncRoutes,
     identify,
+    isViewing: (req) => auth.isViewing(req),
     authRoutes,
     adminRoutes,
     siteRoutes,

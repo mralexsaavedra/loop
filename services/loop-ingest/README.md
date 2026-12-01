@@ -132,6 +132,10 @@ The same user management is available to a signed-in admin from the page through
 routes and refusals in [`docs/lan-services.md`](../../docs/lan-services.md) → Security → Admin routes); both use the rules in
 `src/user-admin.js`. `delete` also refuses the only admin (exit 1): make another user an admin first.
 
+An admin can also view, read-only, a user who shares (`POST /auth/view`, `POST /auth/unview`, `POST /auth/sharing`;
+[`docs/lan-services.md`](../../docs/lan-services.md) → Security → Coach view): while a session views somebody, every
+request that is not a `GET` or `HEAD` is `403 read_only`.
+
 **The import script** (`scripts/import-install.js`, `src/import-install.js`; guide: [Moving another install in as a person](../../docs/guides/several-people.md#moving-another-install-in-as-a-person)).
 It moves another LOOP install into this one as an existing, empty user (`--as <username>`):
 `SOURCE_DATABASE_URL=<url> node services/loop-ingest/scripts/import-install.js --as andrea [--source-data <dir>] [--with-providers] [--dry-run]`.

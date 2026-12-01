@@ -12,7 +12,7 @@ export const FAST_SCRYPT = { N: 1024, r: 8, p: 1, keylen: 32, saltLen: 16 }
 export const openIdentify = async () => ({ userId: DEFAULT_USER_ID, username: null, open: true })
 
 /** @typedef {{ id: number, username: string, passwordHash: string | null, createdAt: Date, admin: boolean, sharing: boolean }} MemUser */
-/** @typedef {{ userId: number, createdAt: Date, lastSeenAt: Date, expiresAt: Date }} MemSession */
+/** @typedef {{ userId: number, createdAt: Date, lastSeenAt: Date, expiresAt: Date, viewingUserId?: number | null }} MemSession */
 
 /** In-memory auth store. `users` / `sessions` (keyed by the hex of the token hash) are exposed for assertions. */
 export function memoryAuthStore () {
@@ -79,7 +79,17 @@ export function memoryAuthStore () {
       const s = sessions.get(key(tokenHash))
       if (!s || s.expiresAt <= now) return null
       const u = users.find((x) => x.id === s.userId)
-      return u ? { userId: u.id, username: u.username, admin: u.admin, sharing: u.sharing, lastSeenAt: s.lastSeenAt } : null
+      if (!u) return null
+      const v = s.viewingUserId == null ? undefined : users.find((x) => x.id === s.viewingUserId)
+      const viewing = v && v.sharing && u.admin && v.id !== u.id ? { userId: v.id, username: v.username } : null
+      return { userId: u.id, username: u.username, admin: u.admin, sharing: u.sharing, lastSeenAt: s.lastSeenAt, viewing }
+    },
+    /** @param {Buffer} tokenHash @param {number | null} userId @param {Date} now */
+    async setViewing (tokenHash, userId, now) {
+      const s = sessions.get(key(tokenHash))
+      if (!s || s.expiresAt <= now) return false
+      s.viewingUserId = userId
+      return true
     },
     /** @param {Buffer} tokenHash @param {Date} now */
     async touchSession (tokenHash, now) {

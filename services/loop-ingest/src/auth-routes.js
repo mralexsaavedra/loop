@@ -8,9 +8,15 @@
  *                       (password-links.js; an admin issued it). 400 invalid_password (12 to 256 characters; the link
  *                       stays usable), 410 invalid_link for a link that is unknown, expired, used or malformed. It
  *                       needs no session (the person cannot sign in yet) and counts against the per-address budget
+ *   POST /auth/view {username} -> 200 {viewing}: the coach view. The session of an ADMIN starts viewing, read-only, a
+ *                       user who shares (sessions.js); 403 not_shared for anything else (not an admin, no such user, a
+ *                       user who does not share, yourself: one answer). POST /auth/unview -> 204 ends it
+ *   POST /auth/sharing {sharing: true|false} -> 200 {sharing}: the signed-in user's OWN consent to be viewed; 403
+ *                       read_only while this session is viewing somebody (nobody changes another person's consent)
  *   GET  /auth/session  200 {open: true} while no user has a password (open single-user mode: no login needed),
- *                       200 {open: false, username, admin, sharing} with a session (admin: may manage users and use the
- *                       coach view; sharing: this user's consent to be viewed), 401 unauthenticated without one
+ *                       200 {open: false, username, admin, sharing, viewing} with a session (admin: may manage users and use
+ *                       the coach view; sharing: this user's consent to be viewed; viewing: the username this session
+ *                       views, or null; always the session's OWN user, also while viewing), 401 without one
  *
  * Cookie `hc_session`: HttpOnly (the page's scripts never see it), SameSite=Lax, Path=/, Max-Age 30 days, and
  * Secure when the request arrived over HTTPS. HTTPS is read from X-Forwarded-Proto === 'https' only, the way
@@ -56,7 +62,7 @@ export const CLIENT_ADDRESS_HEADER = 'x-hc-client-address'
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
 /** path -> the one method it takes */
-const ROUTES = /** @type {Record<string, string>} */ ({ '/auth/login': 'POST', '/auth/logout': 'POST', '/auth/session': 'GET', '/auth/password': 'POST' })
+const ROUTES = /** @type {Record<string, string>} */ ({ '/auth/login': 'POST', '/auth/logout': 'POST', '/auth/session': 'GET', '/auth/password': 'POST', '/auth/view': 'POST', '/auth/unview': 'POST', '/auth/sharing': 'POST' })
 
 /** Whether the browser reached nginx over HTTPS. @param {Req} req */
 function viaHttps (req) {
@@ -152,6 +158,41 @@ export function createAuthRoutes ({ auth, links = null, now = Date.now, log = co
   }
 
   /** @param {Req} req @param {Res} res */
+  async function view (req, res) {
+    if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
+    const body = await readJson(req)
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.username !== 'string') throw httpError(400, 'bad_request')
+    if (await auth.isOpen()) throw httpError(403, 'not_shared')
+    const started = await auth.startView(req, body.username)
+    if (!started.ok) throw started.reason === 'unauthenticated' ? httpError(401, 'unauthenticated') : httpError(403, 'not_shared')
+    log(JSON.stringify({ event: 'view_started', by: started.viewer, username: started.viewing }))
+    send(res, 200, { viewing: started.viewing })
+  }
+
+  /** @param {Req} req @param {Res} res */
+  async function unview (req, res) {
+    req.resume()
+    await auth.endView(req)
+    res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+    res.end()
+  }
+
+  /** @param {Req} req @param {Res} res */
+  async function sharing (req, res) {
+    if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
+    const body = await readJson(req)
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body.sharing !== 'boolean') throw httpError(400, 'bad_request')
+    if (await auth.isOpen()) throw httpError(401, 'unauthenticated')
+    const who = await auth.sessionOf(req)
+    if (!who) throw httpError(401, 'unauthenticated')
+    // consent is the person's own: a session that is looking at somebody else changes nothing
+    if (who.viewing) throw httpError(403, 'read_only')
+    if (!(await auth.setSharing(who.userId, body.sharing))) throw httpError(401, 'unauthenticated')
+    log(JSON.stringify({ event: 'sharing_changed', username: who.username, sharing: body.sharing }))
+    send(res, 200, { sharing: body.sharing })
+  }
+
+  /** @param {Req} req @param {Res} res */
   async function logout (req, res) {
     req.resume()
     await auth.logout(req)
@@ -165,7 +206,7 @@ export function createAuthRoutes ({ auth, links = null, now = Date.now, log = co
     if (await auth.isOpen()) return send(res, 200, { open: true })
     const who = await auth.sessionOf(req)
     if (!who) throw httpError(401, 'unauthenticated')
-    return send(res, 200, { open: false, username: who.username, admin: who.admin, sharing: who.sharing })
+    return send(res, 200, { open: false, username: who.username, admin: who.admin, sharing: who.sharing, viewing: who.viewing ? who.viewing.username : null })
   }
 
   return {
@@ -188,6 +229,9 @@ export function createAuthRoutes ({ auth, links = null, now = Date.now, log = co
         if (path === '/auth/login') await login(req, res)
         else if (path === '/auth/logout') await logout(req, res)
         else if (path === '/auth/password') await password(req, res)
+        else if (path === '/auth/view') await view(req, res)
+        else if (path === '/auth/unview') await unview(req, res)
+        else if (path === '/auth/sharing') await sharing(req, res)
         else await session(req, res)
       } catch (thrown) {
         const err = /** @type {Partial<import('./http.js').HttpError> | null | undefined} */ (thrown)

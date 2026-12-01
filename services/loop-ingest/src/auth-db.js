@@ -102,15 +102,30 @@ export function createAuthStore (pool) {
     },
 
     /** The live session (not expired at `now`) and its user, or null. @param {Buffer} tokenHash @param {Date} now
-     * @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean, lastSeenAt: Date } | null>} */
+     * `viewing`: the user this session views (sql/028), ONLY while the session's user is an admin, the viewed user shares and
+     * is somebody else: the three conditions are in the join, so a change of any of them holds at this very read.
+     * @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean, lastSeenAt: Date, viewing: { userId: number, username: string } | null } | null>} */
     async findSession (tokenHash, now) {
       const { rows } = await pool.query(
-        `SELECT s.user_id, u.username, u.is_admin, u.share_with_coach, s.last_seen_at
+        `SELECT s.user_id, u.username, u.is_admin, u.share_with_coach, s.last_seen_at, v.id AS viewing_id, v.username AS viewing_username
            FROM app_session s JOIN app_user u ON u.id = s.user_id
+           LEFT JOIN app_user v ON v.id = s.viewing_user_id AND v.share_with_coach AND u.is_admin AND v.id <> u.id
           WHERE s.token_hash = $1 AND s.expires_at > $2`,
         [tokenHash, now]
       )
-      return rows[0] ? { userId: Number(rows[0].user_id), username: rows[0].username, admin: rows[0].is_admin === true, sharing: rows[0].share_with_coach === true, lastSeenAt: rows[0].last_seen_at } : null
+      const r = rows[0]
+      if (!r) return null
+      return {
+        userId: Number(r.user_id), username: r.username, admin: r.is_admin === true, sharing: r.share_with_coach === true, lastSeenAt: r.last_seen_at,
+        viewing: r.viewing_id == null ? null : { userId: Number(r.viewing_id), username: r.viewing_username }
+      }
+    },
+
+    /** Sets (or, with null, clears) the user a live session views. The CALLER has checked the rules (sessions.js); the read
+     * above checks them again every time. false when there is no such live session. @param {Buffer} tokenHash @param {number | null} userId @param {Date} now */
+    async setViewing (tokenHash, userId, now) {
+      const { rowCount } = await pool.query('UPDATE app_session SET viewing_user_id = $2 WHERE token_hash = $1 AND expires_at > $3', [tokenHash, userId == null ? null : assertUserId(userId), now])
+      return (rowCount ?? 0) === 1
     },
 
     /** @param {Buffer} tokenHash @param {Date} now */

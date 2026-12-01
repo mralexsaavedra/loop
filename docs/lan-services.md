@@ -372,6 +372,22 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `410 invalid_link` for a link that is unknown, expired, used or malformed (one answer for all, and decided before any
     password hashing). The route shares the login's per-address budget. Neither a link nor a password is ever logged.
     The page puts the token in the address's fragment (`/#set-password=<token>`), which browsers never send to a server.
+  - **Coach view** (`sql/026` + `sql/028`, `src/sessions.js`): an admin can look, **read-only**, at the page and data of
+    a person who agreed to it. Consent is `app_user.share_with_coach`, off for every new user: the person switches it
+    with `POST /auth/sharing {sharing}` (their own session only; the operator can set it for them with `user.js share
+    <username> on|off`). `POST /auth/view {username}` starts the view on the admin's session (`403 not_shared` for
+    anything else: not an admin, no such user, a user who does not share, yourself; one answer), `POST /auth/unview`
+    ends it, and `GET /auth/session` says `viewing`. While a session views somebody:
+    every route a person uses (`/food/*`, `/journal/*`, `GET /sync/status`, the page, `status.json` and the manuals
+    through `GET /site`) answers the **viewed** user's data, and **every request that is not a `GET` or `HEAD` is `403
+    {"error":"read_only"}`, whatever the route** (`/auth/*` excepted, so the view and the session can be ended): one
+    check in `server.js` before every other route, so a route added later cannot forget it, and `identify()` refuses
+    the same request again as a backstop. The view counts only while the viewer is an admin, the viewed user shares and
+    is somebody else; the three conditions are in the query that reads the session, so consent taken back, or a role
+    removed, ends the view at the very next request. It lives on the session row: per browser, gone at sign-out, and
+    cleared when the viewed user is deleted. Starting a view is logged (`view_started`, who and whom). The server's
+    owner can always read the database: the switch is about what the page shows and to whom, not a technical barrier
+    against the person who runs the install.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
     `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
     is still **per install** (not per user): the install defaults (`HC_LOCALE`, `HC_VERSION`); the provider accounts are per user
