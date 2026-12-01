@@ -105,7 +105,12 @@ declare global {
     HCProfile?: unknown;
     HCProgress?: any;
     HCSettings?: any;
-    HCAuth?: { state: () => { status: 'unknown' | 'open' | 'signedin' | 'signedout'; username: string | null }; check: () => Promise<unknown>; signOut: () => Promise<void>; onChange: (fn: (s: { status: string; username: string | null }) => void) => void };
+    HCAuth?: {
+      state: () => { status: 'unknown' | 'open' | 'signedin' | 'signedout'; username: string | null; admin: boolean; sharing: boolean; viewing: string | null };
+      check: () => Promise<unknown>; signOut: () => Promise<void>; setSharing: (on: boolean) => Promise<boolean>;
+      view: (name: string) => Promise<void>; unview: () => Promise<void>;
+      onChange: (fn: (s: { status: string; username: string | null; admin: boolean; sharing: boolean; viewing: string | null }) => void) => void;
+    };
     HCActivity?: unknown;
     HCDash?: unknown;
     HCDay?: any;

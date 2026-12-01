@@ -39,7 +39,7 @@ A Strava / WHOOP-style profile, honest data only.
 
 ## The profile sheet
 
-Order: header → goal → upcoming events → Body → Gear → Devices → Supplements → Strava → Account (only with a login on the server, below).
+Order: header → goal → upcoming events → Body → Gear → Devices → Supplements → Strava → Account (only with a login on the server, below; for an admin it leads to the [People](#people-admin-only) sheet).
 
 ### Goal setting
 
@@ -90,7 +90,63 @@ LOOP's own login ([`lan-services.md`](lan-services.md) → Login) has a page sid
 not answer, the section says so and the session stays. The section is drawn ONLY for that answer: open single-user mode
 (`{open: true}`, no password exists yet), a server that predates `/auth` (404), no answer, a page opened from a file and
 the example / demo build have no session, so the sheet is exactly as before. A sheet drawn before the session answer
-(a `#profile` link) is drawn again when it arrives. Copy: `account` in `web/src/i18n/profile-templates.mjs`.
+(a `#profile` link) is drawn again when it arrives (and again when who / admin / viewing changes; a sharing change is saved in
+place). Copy: `account` in `web/src/i18n/profile-templates.mjs`.
+
+Two more rows, both hidden while the session is **viewing** somebody (they belong to the signed-in person, not to the page shown):
+
+- **Share with my coach** (`Compartir con mi entrenador`), for every signed-in person: a switch (`HC.switchBtn`, `role="switch"`)
+  with a one-line hint (it lets the admin see your page, read-only; turn it off any time). A tap calls `HCAuth.setSharing`
+  (`POST /api/auth/sharing`); the line below says "Saving…", "Saved" or "Not saved: {reason}" in the goal section's words and the
+  switch only flips once the server said so. Off for new people ([`lan-services.md`](lan-services.md) → Coach view).
+- **People** (`Personas`) with a **Manage** button, for an admin only (`HCAuth.state().admin`): it opens the People sheet.
+
+### People (admin only)
+
+`registerView('people')` in `web/src/client/profile.ts`, its own sheet (opened from the Account row, so the profile stays short
+and a phone gets one task per screen; copy `people` in `profile-templates.mjs`, es + en; no module of its own: a new script
+would need the manifest and the baked copy). It does what `/api/admin/*` offers ([`lan-services.md`](lan-services.md) → Admin
+routes, password links), through `HC.jsonApi('/api/admin', 'X-HC-Admin', …)`; usernames go into paths with
+`encodeURIComponent`, a non-admin (or a viewing admin) sees "Only an admin can manage people." and the page makes no request.
+
+- **List** (`GET /users`): the username with small badges (Owner, You, Admin, No password yet, Shares) and **Manage**; **Add a
+  person** (`POST /users {username}`) opens that person's panel.
+- **A person's panel** (one at a time, under the list):
+  **View their page** (only when they share and are not you: `HCAuth.view`, which reloads into the [coach view](plan-page.md#coach-view-banner-and-notice));
+  **Password link** (`POST /users/<name>/password-link` → the page's own address + `#set-password=<token>` in a read-only field
+  with **Copy** and the expiry; shown ONCE, held in memory only and dropped at the next action; the admin never sees a password);
+  **Rename** (`PUT /users/<name>`); **Machine tokens** (`GET` / `POST /users/<name>/tokens {label}`: the token is shown once with
+  Copy; `DELETE /tokens/<id>` revokes); **Strava** (client id → `POST /strava/authorize-url` → a link to open signed in to THEIR
+  Strava, only an `https:` address is ever drawn → client secret + pasted code or redirected address → `PUT /users/<name>/strava`;
+  **Remove** = `DELETE`); **Garmin** (`PUT /users/<name>/garmin {apiKey, expires}`, `expires` a `YYYY-MM-DD` date or `''`; **Remove**);
+  **Delete** (not offered for the owner or yourself: the admin types the username again, `DELETE /users/<name> {confirm}`; the
+  `manual` folders it could not remove are listed).
+- **Secrets** are `type="password"` fields with `autocomplete="off"`, cleared after every use (success or not) and never written
+  back into the page; a stored secret is never answered by any route. Nothing of People touches `localStorage`.
+- **Errors**: every code the routes document has its own readable line (`people.errors`: `invalid_username`, `username_taken`,
+  `confirmation_mismatch`, `strava_refused`, `strava_unreachable`, …, plus `forbidden`, `login_required`, `read_only`,
+  `rate_limited`, `offline`); an unknown code reads as a generic line, never the raw code. One request at a time.
+- Not a deep link: `people` is not in `lib/nav/tabs.mjs` `VIEW_TAB`, so a reload on `#people` lands on the default tab.
+
+### Per-browser storage and the coach view
+
+The page keeps a few per-browser conveniences in `localStorage` / `sessionStorage` under keys that are NOT per person.
+Two kinds:
+
+- **The person's data** (`nutri-day.ts`: `hc.nutri.goal`, `hc.nutri.goalPending`, `hc.nutri.dayType`, `hc.nutri.rideMin`,
+  `hc.nutri.guide`, `hc.nutri.planOpen`; `settings.ts` reads the pending goal through it). While the tab shows ANOTHER
+  person's page these are neither read nor written: `nutri-day.ts` answers "no storage" when `sessionStorage`
+  `hc.viewing` is set, and works in memory, as it does in a frame without storage. So the admin's cached goal is not
+  shown on the viewed page, is not overwritten by the viewed person's, and no pending goal of the admin is pushed.
+- **Layout and fold preferences** (the Inicio order of `home-dash.ts` / `home-order.ts`, the Entreno window of
+  `training-activity.ts`, the History fold in `detail.ts`, `hc.onboarding.later`): the viewer's own taste, shared on
+  purpose; they hold nothing of anybody's data.
+
+`hc.viewing` (the viewed person's username, per tab) is written by `client/signin.ts`: before the reload of `view()` /
+`unview()`, and corrected on every session answer. When the server's `viewing` and the tab's flag differ (a view started
+or ended in another tab, consent taken back, an admin role removed) the flag is fixed and the page reloads once, so the
+HTML and the data on screen always belong to the same person. A tab without working `sessionStorage` never reloads for
+this (the banner still follows the server).
 
 ### Empty state and styles
 

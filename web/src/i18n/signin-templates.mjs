@@ -17,6 +17,30 @@ export const en = {
     offline: 'The server did not answer. Check your connection and try again.',
     generic: 'Could not sign in. Try again in a moment.',
   },
+  setPassword: {
+    title: 'Choose your password',
+    intro: 'Choose the password you will sign in with. It needs 12 to 256 characters.',
+    password: 'New password',
+    repeat: 'Repeat the password',
+    submit: 'Set password',
+    busy: 'Saving…',
+    done: 'Password set. Sign in.',
+    errors: {
+      length: 'The password needs 12 to 256 characters.',
+      mismatch: 'The two passwords are not the same.',
+      invalid_password: 'The password needs 12 to 256 characters.',
+      invalid_link: 'This link is no longer valid. Ask for a new one.',
+      rate_limited: 'Too many attempts. Wait a few minutes and try again.',
+      offline: 'The server did not answer. Check your connection and try again.',
+      generic: 'Could not set the password. Try again in a moment.',
+    },
+  },
+  coach: {
+    viewing: 'Viewing {name} · read-only',
+    back: 'Back to my page',
+    backFailed: 'Could not go back. Try again.',
+    readOnly: "Read-only: you are viewing {name}'s page.",
+  },
 };
 
 export const es = {
@@ -34,5 +58,29 @@ export const es = {
     rate_limited: 'Demasiados intentos. Espera unos minutos y vuelve a probar.',
     offline: 'El servidor no responde. Revisa tu conexión y vuelve a probar.',
     generic: 'No se pudo iniciar sesión. Inténtalo de nuevo en un momento.',
+  },
+  setPassword: {
+    title: 'Elige tu contraseña',
+    intro: 'Elige la contraseña con la que vas a entrar. Necesita entre 12 y 256 caracteres.',
+    password: 'Contraseña nueva',
+    repeat: 'Repite la contraseña',
+    submit: 'Guardar contraseña',
+    busy: 'Guardando…',
+    done: 'Contraseña guardada. Inicia sesión.',
+    errors: {
+      length: 'La contraseña necesita entre 12 y 256 caracteres.',
+      mismatch: 'Las dos contraseñas no coinciden.',
+      invalid_password: 'La contraseña necesita entre 12 y 256 caracteres.',
+      invalid_link: 'Este enlace ya no es válido. Pide uno nuevo.',
+      rate_limited: 'Demasiados intentos. Espera unos minutos y vuelve a probar.',
+      offline: 'El servidor no responde. Revisa tu conexión y vuelve a probar.',
+      generic: 'No se pudo guardar la contraseña. Inténtalo de nuevo en un momento.',
+    },
+  },
+  coach: {
+    viewing: 'Viendo a {name} · solo lectura',
+    back: 'Volver a mi página',
+    backFailed: 'No se pudo volver. Inténtalo de nuevo.',
+    readOnly: 'Solo lectura: estás viendo la página de {name}.',
   },
 };

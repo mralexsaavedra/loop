@@ -7,6 +7,7 @@
 import { test, expect } from './fixtures.mjs';
 import { startStack, runUserScript, LAN_PORT } from './stack.mjs';
 import { en as siEn } from '../../web/src/i18n/signin-templates.mjs';
+import { en as pfEn } from '../../web/src/i18n/profile-templates.mjs';
 
 test.describe.configure({ mode: 'serial', timeout: 300_000 });
 const ONLY_PROJECT = 'lan-phone';
@@ -16,6 +17,7 @@ test.beforeEach(({}, testInfo) => {
 
 const OWNER_PW = 'owner has a long password';
 const ANDREA_PW = 'andrea has a long password';
+const CARLA_PW = 'carla chose this long password';
 
 /** @type {Awaited<ReturnType<typeof startStack>> | null} */
 let stack = null;
@@ -118,7 +120,7 @@ test('signing in shows the person\'s OWN page; a different person in the same br
   expect(andreaStatus.publishedAt).toBeTruthy();
   expect((await page.request.get(`${base}/`)).headers()['cache-control']).toBe('private, no-store');
   const session = await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json();
-  expect(session).toEqual({ open: false, username: 'andrea' });
+  expect(session).toEqual({ open: false, username: 'andrea', admin: false, sharing: false, viewing: null });
 
   // sign out: the very next load of / is the sign-in page, not her page from a cache
   await page.evaluate(() => /** @type {any} */ (window).HCAuth.signOut());
@@ -133,5 +135,136 @@ test('signing in shows the person\'s OWN page; a different person in the same br
   const ownerStatus = await (await page.request.get(`${base}/status.json`)).json();
   expect(ownerStatus.publishedAt).toBeTruthy();
   expect(ownerStatus).not.toEqual(andreaStatus);
-  expect(await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json()).toEqual({ open: false, username: 'owner' });
+  // user 1 is the admin (sql/026)
+  expect(await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json()).toEqual({ open: false, username: 'owner', admin: true, sharing: false, viewing: null });
+});
+
+/* ---------- the admin manages people from the page; the coach view (docs/profile.md -> People, docs/plan-page.md -> Coach view) ---------- */
+/** the one-time password link the admin made for carla (test 1), used by test 1 only
+ * @type {string} */
+let carlaLink = '';
+
+/** @param {import('@playwright/test').Page} page the profile sheet, then the admin's People sheet */
+async function openPeople(page) {
+  await page.locator('#avatar-btn').click();
+  await expect(page.locator('#detail')).toBeVisible();
+  await page.locator('[data-pp-sheet]').click();
+  await expect(page.locator('#detail #dt-title')).toHaveText(pfEn.people.title);
+}
+
+test('the admin adds a person and makes a one-time password link; the person chooses a password with it and signs in', async ({ page, pageErrors }) => {
+  pageErrors.allow(/status of 401/);
+  await page.goto(`${base}/`);
+  await signIn(page, 'owner', OWNER_PW);
+  await expect(page.locator('#act-btn')).toBeVisible({ timeout: 240_000 });
+  await openPeople(page);
+  await expect(page.locator('#pp-list')).toContainText('andrea');
+  await expect(page.locator('#pp-list')).toContainText(pfEn.people.badges.owner);
+  await page.screenshot({ path: 'e2e/.results/shots/people-phone.png' });
+  await page.locator('#pp-new').fill('carla');
+  await page.locator('[data-pp-form="add"] button[type="submit"]').click();
+  await expect(page.locator('#pp-msg')).toContainText('carla added');
+  await expect(page.locator('.pp-panel')).toBeVisible();
+  await expect(page.locator('#pp-list')).toContainText(pfEn.people.badges.noPassword);
+  // a person who does not share cannot be viewed; the owner and yourself cannot be deleted, a new person can
+  await expect(page.locator('[data-pp-act="view"]')).toHaveCount(0);
+  await page.locator('[data-pp-act="link"]').click();
+  const field = page.locator('#pp-secret');
+  await expect(field).toBeVisible();
+  carlaLink = await field.inputValue();
+  expect(carlaLink).toMatch(new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/#set-password=hcp_[A-Za-z0-9_-]{43}$`));
+  await expect(page.locator('#pp-secret-box')).toContainText('send it to carla');
+  await page.screenshot({ path: 'e2e/.results/shots/people-person-phone.png' });
+
+  // the person opens the link signed out: the "choose your password" form, not the sign-in form
+  await page.evaluate(() => /** @type {any} */ (window).HCAuth.signOut());
+  await page.goto('about:blank');
+  await page.goto(carlaLink);
+  await expect(page.locator('#signin-setpw')).toBeVisible();
+  await expect(page.locator('#signin-user')).toHaveCount(0);
+  await page.screenshot({ path: 'e2e/.results/shots/set-password-phone.png' });
+  await page.locator('#signin-new').fill(CARLA_PW);
+  await page.locator('#signin-again').fill(`${CARLA_PW} but different`);
+  await page.locator('#signin-go').click();
+  await expect(page.locator('#signin-err')).toHaveText(siEn.setPassword.errors.mismatch);
+  await page.locator('#signin-again').fill(CARLA_PW);
+  await page.locator('#signin-go').click();
+  await expect(page.locator('#signin-form')).toBeVisible();
+  await expect(page.locator('#signin p[role="status"]')).toHaveText(siEn.setPassword.done);
+  expect(new URL(page.url()).hash, 'the link token is gone from the address').toBe('');
+  await page.screenshot({ path: 'e2e/.results/shots/set-password-done-phone.png' });
+  // the link is spent: the same one again is refused
+  await page.goto('about:blank');
+  await page.goto(carlaLink);
+  await page.locator('#signin-new').fill(CARLA_PW);
+  await page.locator('#signin-again').fill(CARLA_PW);
+  await page.locator('#signin-go').click();
+  await expect(page.locator('#signin-err')).toHaveText(siEn.setPassword.errors.invalid_link);
+  // and carla signs in with the password she chose
+  await page.goto(`${base}/`);
+  await signIn(page, 'carla', CARLA_PW);
+  const session = await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json();
+  expect(session).toEqual({ open: false, username: 'carla', admin: false, sharing: false, viewing: null });
+});
+
+test('a person turns "Share with my coach" on from their profile and sees no People area', async ({ page, pageErrors }) => {
+  pageErrors.allow(/status of 401/);
+  pageErrors.allow(/status of 403/);
+  await page.goto(`${base}/`);
+  await signIn(page, 'carla', CARLA_PW);
+  await expect(page.locator('#act-btn')).toBeVisible({ timeout: 240_000 });
+  await page.locator('#avatar-btn').click();
+  await expect(page.locator('#detail')).toBeVisible();
+  await expect(page.locator('[data-pp-sheet]'), 'a non-admin has no People area').toHaveCount(0);
+  const sw = page.locator('#detail [data-pf-share]');
+  await expect(sw).toHaveAttribute('role', 'switch');
+  await expect(sw).toHaveAttribute('aria-checked', 'false');
+  await sw.scrollIntoViewIfNeeded();
+  await sw.click();
+  await expect(sw).toHaveAttribute('aria-checked', 'true');
+  await expect(page.locator('#pf-share-msg')).toHaveText(pfEn.goal.saved);
+  await page.screenshot({ path: 'e2e/.results/shots/profile-share-phone.png' });
+  const session = await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json();
+  expect(session.sharing).toBe(true);
+  // the admin routes are the admin's alone
+  expect((await page.request.get(`${base}/api/admin/users`, { headers: { 'x-hc-admin': '1' } })).status()).toBe(403);
+});
+
+test('the admin views a person who shares: banner, their page, a write is refused with the notice, and a way back', async ({ page, pageErrors }) => {
+  pageErrors.allow(/status of 401/);
+  pageErrors.allow(/status of 403/);
+  await page.goto(`${base}/`);
+  await signIn(page, 'owner', OWNER_PW);
+  await expect(page.locator('#act-btn')).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator('#hc-coach')).toHaveCount(0);
+  await openPeople(page);
+  await page.locator('[data-pp-act="manage"][data-name="carla"]').click();
+  await expect(page.locator('[data-pp-act="view"][data-name="carla"]')).toBeVisible();
+  const reloaded = page.waitForEvent('load');
+  await page.locator('[data-pp-act="view"][data-name="carla"]').click();
+  await reloaded;
+  // the page is carla's, under a banner that says so
+  await expect(page.locator('#hc-coach')).toBeVisible();
+  await expect(page.locator('#hc-coach')).toContainText(siEn.coach.viewing.replace('{name}', 'carla'));
+  await expect(page.locator('#coach-back')).toHaveText(siEn.coach.back);
+  await expect(page.locator('#act-btn')).toBeVisible();
+  const during = await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json();
+  expect(during).toEqual({ open: false, username: 'owner', admin: true, sharing: false, viewing: 'carla' });
+  // a write goes to the server, which refuses it; the page says so in the banner, not with a generic failure
+  const code = await page.evaluate(() => /** @type {any} */ (window).HC.jsonApi('/api/food', 'X-HC-Food', 5000)('PUT', '/settings', { goal: 'maintain' }).then(() => 'ok', (/** @type {{code: string}} */ e) => e.code));
+  expect(code).toBe('read_only');
+  await expect(page.locator('#coach-txt')).toHaveText(siEn.coach.readOnly.replace('{name}', 'carla'));
+  await page.screenshot({ path: 'e2e/.results/shots/coach-banner-phone.png' });
+  // while viewing, neither the sharing switch nor the People area is offered
+  await page.locator('#avatar-btn').click();
+  await expect(page.locator('#detail')).toBeVisible();
+  await expect(page.locator('[data-pf-share], [data-pp-sheet]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  // back to my page: the banner goes and the session no longer views anybody
+  const back = page.waitForEvent('load');
+  await page.locator('#coach-back').click();
+  await back;
+  await expect(page.locator('#hc-coach')).toHaveCount(0);
+  const after = await (await page.request.get(`${base}/api/auth/session`, { headers: { 'x-hc-auth': '1' } })).json();
+  expect(after).toEqual({ open: false, username: 'owner', admin: true, sharing: false, viewing: null });
 });

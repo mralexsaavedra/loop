@@ -102,8 +102,13 @@ type RingTarget = { k: number; p: number; c: number; g: number; fatMax: number; 
   var isBike = HC_FUEL.isBikeDay;
 
   /* ---------- storage (per-viewer convenience, never required) ---------- */
+  // While this tab shows ANOTHER person's page (the admin's coach view; client/signin.ts keeps sessionStorage `hc.viewing`)
+  // there is no storage: the viewer's own cached goal must neither be shown on that page nor be overwritten by theirs.
   function store() {
-    try { return window.localStorage || null; } catch (e) { return null; }
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('hc.viewing')) return null;
+      return window.localStorage || null;
+    } catch (e) { return null; }
   }
   function load(key: string) {
     try { var s = store(); return s ? s.getItem(key) : null; } catch (e) { return null; }

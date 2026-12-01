@@ -41,10 +41,10 @@ const FULL = buildProfile({ manual: MANUAL, strava: STRAVA, weight: { kg: 71.4, 
 /**
  * @typedef {{profile?: Record<string, unknown>, locale?: string, now?: string, photo?: string | null, nutri?: unknown,
  *   settings?: unknown, progress?: unknown, els?: Record<string, unknown>, fetch?: unknown, links?: FakeLink[],
- *   location?: {protocol: string}, onb?: boolean, auth?: unknown, detail?: unknown}} SetupOpts
+ *   location?: {protocol: string, origin?: string}, onb?: boolean, auth?: unknown, detail?: unknown, extra?: Record<string, unknown>}} SetupOpts
  */
 /** @param {SetupOpts} [opts] */
-function setup({ profile = FULL, locale = 'en', now = '2030-01-07', photo = null, nutri = null, settings = null, progress = null, els = {}, fetch = undefined, links = [], location, onb = false, auth = null, detail = null } = {}) {
+function setup({ profile = FULL, locale = 'en', now = '2030-01-07', photo = null, nutri = null, settings = null, progress = null, els = {}, fetch = undefined, links = [], location, onb = false, auth = null, detail = null, extra = {} } = {}) {
   const img = photo ? { getAttribute: (/** @type {string} */ k) => (k === 'src' ? photo : null) } : null;
   /** @type {VmGlobals} */
   const win = nutri ? { HCNutri: nutri } : {};
@@ -79,6 +79,7 @@ function setup({ profile = FULL, locale = 'en', now = '2030-01-07', photo = null
     I18N_DATE: locale === 'es' ? esDate : enDate,
     ...(onb ? { I18N_ONB: locale === 'es' ? esO : enO } : {}),
     LOCALE: locale,
+    ...extra,
     Date: FakeDate, Math, String, Number, Array, Object, JSON, isFinite, parseInt, setTimeout, clearTimeout,
   };
   vm.createContext(ctx);
@@ -663,4 +664,592 @@ test('account: the session answer arriving after the sheet was drawn (a #profile
   setup({ auth: authStub('unknown', null, other), detail: { state: () => ({ key: 'sleep' }), open: (/** @type {unknown[]} */ ...a) => none.push(a) } });
   other.fns[0]({ status: 'signedin', username: 'ana' });
   assert.equal(none.length, 0, 'another sheet is left alone');
+});
+
+/* ---------- the sharing switch (any signed-in person) and the admin's People area ---------- */
+/** @typedef {{status: string, username: string | null, admin: boolean, sharing: boolean, viewing: string | null}} AuthState */
+/** A HCAuth stand-in with the full state shape and recorded calls.
+ * @param {Partial<AuthState>} [state] @param {{setSharing?: (on: boolean) => Promise<boolean>, view?: (n: string) => Promise<void>, hear?: {fns: Function[]}}} [o] */
+function authFull(state = {}, o = {}) {
+  /** @type {AuthState} */
+  const st = { status: 'signedin', username: 'alex', admin: false, sharing: false, viewing: null, ...state };
+  /** @type {{sharing: boolean[], view: string[], check: number}} */
+  const calls = { sharing: [], view: [], check: 0 };
+  const hear = o.hear || { fns: [] };
+  return {
+    calls,
+    state: () => ({ ...st }),
+    signOut: () => Promise.resolve(),
+    check: () => { calls.check++; return Promise.resolve(st); },
+    setSharing: o.setSharing ? (/** @type {boolean} */ on) => { calls.sharing.push(on); return /** @type {NonNullable<typeof o.setSharing>} */ (o.setSharing)(on); } : (/** @type {boolean} */ on) => { calls.sharing.push(on); return Promise.resolve(on); },
+    view: o.view ? (/** @type {string} */ n) => { calls.view.push(n); return /** @type {NonNullable<typeof o.view>} */ (o.view)(n); } : (/** @type {string} */ n) => { calls.view.push(n); return Promise.resolve(); },
+    onChange: (/** @type {Function} */ fn) => { hear.fns.push(fn); },
+  };
+}
+const SW = /<button type="button" class="sw" role="switch" aria-checked="(true|false)" aria-label="[^"]*" data-pf-share="">/;
+
+test('sharing switch: every signed-in person has "Share with my coach" with its hint, reflecting their consent (en / es)', () => {
+  const off = html(setup({ auth: authFull() }));
+  assert.match(off, SW);
+  assert.equal(/** @type {RegExpMatchArray} */ (off.match(SW))[1], 'false');
+  assert.ok(off.includes('Share with my coach'));
+  assert.ok(off.includes('Lets the admin see your page, read-only. You can turn it off any time.'));
+  assert.match(off, /id="pf-share-msg"[^>]*role="status"/);
+  const on = html(setup({ auth: authFull({ sharing: true }) }));
+  assert.equal(/** @type {RegExpMatchArray} */ (on.match(SW))[1], 'true');
+  const es = html(setup({ auth: authFull(), locale: 'es' }));
+  assert.ok(es.includes('Compartir con mi entrenador'));
+  assert.ok(es.includes('Permite que el administrador vea tu página, solo en lectura. Puedes desactivarlo cuando quieras.'));
+  clean(on);
+});
+
+test('sharing switch: not drawn in open mode, signed out, or while viewing somebody (the consent is the signed-in person\'s own)', () => {
+  const base = html(setup());
+  for (const status of ['open', 'unknown', 'signedout']) assert.doesNotMatch(html(setup({ auth: authFull({ status, username: null }) })), /data-pf-share/, status);
+  assert.equal(html(setup({ auth: authFull({ status: 'open', username: null }) })), base);
+  const viewing = html(setup({ auth: authFull({ admin: true, viewing: 'ana' }) }));
+  assert.doesNotMatch(viewing, /data-pf-share|data-pp-sheet|Share with my coach|People/);
+  assert.match(viewing, /id="pf-signout"/, 'sign out stays');
+});
+
+test('sharing switch: a tap calls HCAuth.setSharing with the opposite, shows saving then saved and flips the switch in place', async () => {
+  /** @type {Record<string, any>} */
+  const els = { 'pf-share-msg': { textContent: '' } };
+  const a = authFull({ sharing: false });
+  const s = setup({ auth: a, els });
+  const btn = { disabled: false, attrs: /** @type {Record<string, string>} */ ({ 'aria-checked': 'false' }), getAttribute(/** @type {string} */ k) { return this.attrs[k] ?? null; }, setAttribute(/** @type {string} */ k, /** @type {string} */ v) { this.attrs[k] = v; }, closest: (/** @type {string} */ sel) => (sel === '[data-pf-share]' ? btn : null) };
+  s.fire('click', btn);
+  assert.deepEqual(a.calls.sharing, [true]);
+  assert.equal(btn.disabled, true, 'busy while it saves');
+  assert.equal(els['pf-share-msg'].textContent, 'Saving…');
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(btn.attrs['aria-checked'], 'true');
+  assert.equal(btn.disabled, false);
+  assert.equal(els['pf-share-msg'].textContent, 'Saved');
+  s.fire('click', btn);
+  assert.deepEqual(a.calls.sharing, [true, false], 'the next tap turns it off');
+});
+
+test('sharing switch: a failed save says why in the goal section\'s words and leaves the switch where it was', async () => {
+  /** @type {Record<string, any>} */
+  const els = { 'pf-share-msg': { textContent: '' } };
+  const a = authFull({}, { setSharing: () => Promise.reject({ code: 'offline', status: 0 }) });
+  const s = setup({ auth: a, els });
+  const btn = { disabled: false, attrs: /** @type {Record<string, string>} */ ({ 'aria-checked': 'false' }), getAttribute(/** @type {string} */ k) { return this.attrs[k] ?? null; }, setAttribute(/** @type {string} */ k, /** @type {string} */ v) { this.attrs[k] = v; }, closest: (/** @type {string} */ sel) => (sel === '[data-pf-share]' ? btn : null) };
+  s.fire('click', btn);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(els['pf-share-msg'].textContent, 'Not saved: the server did not answer');
+  assert.equal(btn.attrs['aria-checked'], 'false');
+  assert.equal(btn.disabled, false);
+  const other = authFull({}, { setSharing: () => Promise.reject({ code: 'weird' }) });
+  const s2 = setup({ auth: other, els });
+  s2.fire('click', btn);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(els['pf-share-msg'].textContent, /^Not saved: /);
+});
+
+test('account: only a change of who / admin / viewing redraws an open profile sheet; a sharing change is saved in place', () => {
+  const hear = { fns: /** @type {Function[]} */ ([]) };
+  /** @type {unknown[][]} */
+  const opened = [];
+  setup({ auth: authFull({}, { hear }), detail: { state: () => ({ key: 'profile' }), open: (/** @type {unknown[]} */ ...a) => opened.push(a) } });
+  const same = { status: 'signedin', username: 'alex', admin: false, viewing: null };
+  hear.fns[0]({ ...same, sharing: true });
+  assert.equal(opened.length, 0, 'sharing only');
+  hear.fns[0]({ ...same, admin: true, sharing: true });
+  assert.equal(opened.length, 1, 'the admin role arrived');
+  hear.fns[0]({ ...same, admin: true, sharing: true });
+  assert.equal(opened.length, 1, 'nothing changed since the last draw');
+});
+
+test('account: the People entry is for an admin only (and not while viewing)', () => {
+  assert.doesNotMatch(html(setup({ auth: authFull() })), /data-pp-sheet/);
+  const h = html(setup({ auth: authFull({ admin: true }) }));
+  assert.match(h, /<button type="button" class="food-btn food-btn-ghost" data-pp-sheet="">Manage<\/button>/);
+  assert.ok(h.includes('>People<'));
+  assert.ok(html(setup({ auth: authFull({ admin: true }), locale: 'es' })).includes('>Personas<'));
+});
+
+test('account: the Manage button opens the people sheet; a non-admin tap (stale markup) opens nothing', () => {
+  /** @type {unknown[][]} */
+  const opened = [];
+  const detail = { state: () => null, open: (/** @type {unknown[]} */ ...a) => opened.push(a) };
+  const target = { closest: (/** @type {string} */ sel) => (sel === '[data-pp-sheet]' ? {} : null) };
+  setup({ auth: authFull({ admin: true }), detail }).fire('click', target);
+  assert.equal(JSON.stringify(opened), '[["people",null,{}]]');
+  opened.length = 0;
+  setup({ auth: authFull({ admin: false }), detail }).fire('click', target);
+  assert.equal(opened.length, 0);
+});
+
+/* ---------- the People sheet (docs/lan-services.md -> Admin routes) ---------- */
+const people = {
+  users: [
+    { username: 'alex', hasPassword: true, admin: true, sharing: false, owner: true, self: true },
+    { username: 'ana b', hasPassword: true, admin: false, sharing: true, owner: false, self: false },
+    { username: 'ben', hasPassword: false, admin: false, sharing: false, owner: false, self: false },
+  ],
+};
+/** @param {number} status @param {unknown} [body] */
+const aRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: () => (body === undefined ? Promise.reject(new Error('no json')) : Promise.resolve(body)), clone() { return aRes(status, body); } });
+const pause = () => new Promise((r) => setTimeout(r, 5));
+
+/** The People sheet in a vm with a fake admin API and a tiny fake DOM: the containers hold markup, the fields hold values.
+ * @param {{auth?: unknown, locale?: string, answers?: (method: string, url: string, body: any) => unknown, clipboard?: unknown}} [o] */
+function peopleSetup({ auth = authFull({ admin: true }), locale = 'en', answers = () => aRes(500, { error: 'unexpected' }), clipboard } = {}) {
+  /** @type {{method: string, url: string, headers: Record<string, string>, body: any}[]} */
+  const calls = [];
+  const fetch = (/** @type {string} */ url, /** @type {{method?: string, headers?: Record<string, string>, body?: string}} */ init) => {
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method: init.method || 'GET', url, headers: init.headers || {}, body });
+    return Promise.resolve(answers(init.method || 'GET', url, body));
+  };
+  /** @type {Record<string, any>} */
+  const els = {};
+  for (const id of ['pp-list', 'pp-panel', 'pp-msg', 'pp-secret-box', 'pp-tokens', 'pp-prov']) els[id] = { innerHTML: '', textContent: '' };
+  for (const id of ['pp-new', 'pp-rename', 'pp-confirm', 'pp-tlabel', 'pp-sid', 'pp-ssec', 'pp-scode', 'pp-gkey', 'pp-gexp']) els[id] = { value: '' };
+  els['pp-secret'] = { value: '', focus() {}, select() { this.selected = true; }, selected: false };
+  const storage = { touched: 0, getItem() { this.touched++; return null; }, setItem() { this.touched++; }, removeItem() { this.touched++; } };
+  const nav = clipboard === undefined ? {} : { navigator: { clipboard } };
+  const s = setup({
+    auth, locale, els, fetch, location: { protocol: 'https:', origin: 'https://loop.example' },
+    extra: { ...nav, localStorage: storage, sessionStorage: storage },
+  });
+  return { ...s, calls, els, storage, people: () => /** @type {{title: () => string, render: () => {head: string, body: string}}} */ (s.win.HCViews.people) };
+}
+/** a click on a [data-pp-act] button
+ * @param {string} act @param {Record<string, string>} [attrs] */
+const ppClick = (act, attrs = {}) => {
+  const hit = { getAttribute: (/** @type {string} */ k) => (k === 'data-pp-act' ? act : k === 'data-name' ? attrs.name ?? null : k === 'data-id' ? attrs.id ?? null : null) };
+  return { closest: (/** @type {string} */ sel) => (sel === '[data-pp-act]' ? hit : null) };
+};
+/** a submit of a [data-pp-form] form
+ * @param {string} name */
+const ppSubmit = (name) => ({ closest: (/** @type {string} */ sel) => (sel === '[data-pp-form]' ? { getAttribute: (/** @type {string} */ k) => (k === 'data-pp-form' ? name : null) } : null) });
+const listAnswer = (/** @type {string} */ method, /** @type {string} */ url) => (method === 'GET' && url === '/api/admin/users' ? aRes(200, people) : null);
+/** the answers: the list, then whatever the test adds
+ * @param {(method: string, url: string, body: any) => unknown} more */
+const withList = (more) => (/** @type {string} */ method, /** @type {string} */ url, /** @type {any} */ body) => listAnswer(method, url) || more(method, url, body) || aRes(500, { error: 'unexpected' });
+/** open the sheet and the panel of a person
+ * @param {ReturnType<typeof peopleSetup>} p @param {string} name */
+async function openPanel(p, name) {
+  p.people().render();
+  await pause();
+  p.fire('click', ppClick('manage', { name }));
+  await pause();
+}
+
+test('people sheet: a registered view titled by the locale; it is not drawn for a non-admin, who makes no request', () => {
+  const p = peopleSetup({ auth: authFull() });
+  assert.equal(p.people().title(), 'People');
+  const r = p.people().render();
+  assert.match(r.body, /Only an admin can manage people\./);
+  assert.equal(p.calls.length, 0);
+  assert.equal(peopleSetup({ locale: 'es' }).people().title(), 'Personas');
+  // while viewing somebody the admin tools are not available either
+  const v = peopleSetup({ auth: authFull({ admin: true, viewing: 'ana' }) });
+  assert.match(v.people().render().body, /Only an admin can manage people\./);
+  assert.equal(v.calls.length, 0);
+});
+
+test('people sheet: lists everybody with small badges, asking GET /api/admin/users with the X-HC-Admin header', async () => {
+  const p = peopleSetup({ answers: withList(() => null) });
+  const r = p.people().render();
+  assert.match(r.body, /id="pp-list"/);
+  assert.match(r.body, /Loading…/);
+  await pause();
+  assert.equal(p.calls[0].method, 'GET');
+  assert.equal(p.calls[0].url, '/api/admin/users');
+  assert.equal(p.calls[0].headers['X-HC-Admin'], '1');
+  const h = p.els['pp-list'].innerHTML;
+  assert.ok(h.includes('>alex<') && h.includes('>ana b<') && h.includes('>ben<'));
+  const row = (/** @type {string} */ n) => /** @type {string} */ (h.split('<li ').find((/** @type {string} */ x) => x.includes('>' + n + '<')));
+  assert.deepEqual([...row('alex').matchAll(/pf-badge">([^<]*)</g)].map((m) => m[1]), ['Owner', 'You', 'Admin']);
+  assert.deepEqual([...row('ana b').matchAll(/pf-badge">([^<]*)</g)].map((m) => m[1]), ['Shares']);
+  assert.deepEqual([...row('ben').matchAll(/pf-badge">([^<]*)</g)].map((m) => m[1]), ['No password yet']);
+  assert.match(h, /data-pp-act="manage" data-name="ana b"/);
+  assert.equal(p.storage.touched, 0, 'nothing is stored');
+});
+
+test('people sheet: a list that cannot be read says why and offers to try again', async () => {
+  const p = peopleSetup({ answers: () => aRes(403, { error: 'forbidden' }) });
+  p.people().render();
+  await pause();
+  assert.match(p.els['pp-list'].innerHTML, /Only an admin can do this\./);
+  assert.match(p.els['pp-list'].innerHTML, /data-pp-act="reload"[^>]*>Try again</);
+});
+
+test('people sheet: a user name is escaped everywhere', async () => {
+  const bad = { users: [{ username: '<img src=x onerror=1>', hasPassword: true, admin: false, sharing: true, owner: false, self: false }] };
+  const p = peopleSetup({ answers: (m, u) => (u === '/api/admin/users' ? aRes(200, bad) : aRes(200, { tokens: [] })) });
+  p.people().render();
+  await pause();
+  p.fire('click', ppClick('manage', { name: '<img src=x onerror=1>' }));
+  await pause();
+  assert.doesNotMatch(p.els['pp-list'].innerHTML + p.els['pp-panel'].innerHTML, /<img/);
+  assert.match(p.els['pp-panel'].innerHTML, /&lt;img src=x onerror=1&gt;/);
+});
+
+test('add a person: POST /users {username}, the field is emptied and the new person\'s panel opens', async () => {
+  const p = peopleSetup({ answers: withList((m, u, b) => (m === 'POST' && u === '/api/admin/users' ? aRes(201, { username: b.username }) : m === 'GET' ? aRes(200, { tokens: [], strava: false, garmin: false, garminExpires: null }) : null)) });
+  p.people().render();
+  await pause();
+  p.els['pp-new'].value = '  ben  ';
+  p.fire('submit', ppSubmit('add'));
+  await pause();
+  const post = p.calls.find((c) => c.method === 'POST');
+  assert.ok(post);
+  assert.equal(post.url, '/api/admin/users');
+  assert.equal(post.headers['X-HC-Admin'], '1');
+  assert.deepEqual(post.body, { username: 'ben' });
+  assert.equal(p.els['pp-new'].value, '');
+  assert.equal(p.els['pp-msg'].textContent, 'ben added. Create a password link for them.');
+  p.fire('submit', ppSubmit('add'));
+  assert.equal(p.calls.filter((c) => c.method === 'POST').length, 1, 'an empty name sends nothing');
+});
+
+test('every error code of the admin routes has a readable line in both locales, never the raw code', async () => {
+  const codes = ['bad_request', 'invalid_username', 'username_taken', 'not_found', 'invalid_label', 'invalid_client_id', 'invalid_client_secret', 'invalid_api_key', 'invalid_expires', 'no_code',
+    'strava_refused', 'strava_no_refresh_token', 'strava_unreachable', 'confirmation_mismatch', 'owner_never_deleted', 'cannot_delete_self', 'not_shared', 'forbidden', 'login_required', 'unauthenticated',
+    'read_only', 'rate_limited', 'offline', 'generic'];
+  for (const locale of ['en', 'es']) {
+    const seen = new Set();
+    for (const code of codes) {
+      const p = peopleSetup({ locale, answers: (m, u) => (m === 'POST' && u === '/api/admin/users' ? aRes(400, { error: code }) : listAnswer(m, u) || aRes(500, {})) });
+      p.people().render();
+      await pause();
+      p.els['pp-new'].value = 'zed';
+      p.fire('submit', ppSubmit('add'));
+      await pause();
+      const text = p.els['pp-msg'].textContent;
+      assert.ok(text && !text.includes(code) && !/\{|undefined/.test(text), `${locale} ${code}: ${text}`);
+      seen.add(text);
+    }
+    assert.ok(seen.size >= 20, 'distinct lines, not one generic text');
+  }
+  const unknown = peopleSetup({ answers: (m, u) => (m === 'POST' ? aRes(500, { error: 'something_new' }) : listAnswer(m, u)) });
+  unknown.people().render();
+  await pause();
+  unknown.els['pp-new'].value = 'zed';
+  unknown.fire('submit', ppSubmit('add'));
+  await pause();
+  assert.equal(unknown.els['pp-msg'].textContent, 'That did not work. Try again in a moment.');
+});
+
+test('a person\'s panel: View only for a person who shares and is not you; Delete never for the owner or yourself', async () => {
+  const p = peopleSetup({ answers: withList(() => aRes(200, { tokens: [], strava: false, garmin: false })) });
+  await openPanel(p, 'ana b');
+  let h = p.els['pp-panel'].innerHTML;
+  assert.match(h, /data-pp-act="view" data-name="ana b"/);
+  assert.match(h, /Delete ana b/);
+  assert.match(h, /data-pp-form="delete"/);
+  p.fire('click', ppClick('manage', { name: 'ben' }));
+  await pause();
+  h = p.els['pp-panel'].innerHTML;
+  assert.doesNotMatch(h, /data-pp-act="view"/, 'ben does not share');
+  assert.match(h, /data-pp-form="delete"/);
+  p.fire('click', ppClick('manage', { name: 'alex' }));
+  await pause();
+  h = p.els['pp-panel'].innerHTML;
+  assert.doesNotMatch(h, /data-pp-act="view"|data-pp-form="delete"|Delete alex/, 'the owner (and yourself) cannot be viewed or deleted');
+  p.fire('click', ppClick('manage', { name: 'alex' }));
+  assert.equal(p.els['pp-panel'].innerHTML, '', 'a second tap closes the panel');
+});
+
+test('a person who is you but not the owner is not deletable or viewable; the owner is viewable when they share, never deletable', async () => {
+  const me = { users: [{ username: 'alex', admin: true, sharing: true, owner: true, self: false, hasPassword: true }, { username: 'ana', admin: true, sharing: true, owner: false, self: true, hasPassword: true }] };
+  const p = peopleSetup({ answers: (m, u) => (u === '/api/admin/users' ? aRes(200, me) : aRes(200, { tokens: [] })) });
+  await openPanel(p, 'ana');
+  assert.doesNotMatch(p.els['pp-panel'].innerHTML, /data-pp-form="delete"|data-pp-act="view"/);
+  p.fire('click', ppClick('manage', { name: 'alex' }));
+  await pause();
+  assert.doesNotMatch(p.els['pp-panel'].innerHTML, /data-pp-form="delete"/, 'the owner');
+  assert.match(p.els['pp-panel'].innerHTML, /data-pp-act="view"/);
+});
+
+const LINK_TOKEN = `hcp_${'Ab3_-'.repeat(8)}xyz`;
+const empty = () => aRes(200, { tokens: [], strava: false, garmin: false, garminExpires: null });
+
+test('password link: POST /users/<name>/password-link, shown ONCE as the page address + #set-password=<token> in a read-only field with its expiry', async () => {
+  const p = peopleSetup({ answers: withList((m, u) => (m === 'POST' && u.endsWith('/password-link') ? aRes(201, { token: LINK_TOKEN, expires: '2030-01-09T12:00:00.000Z' }) : empty())) });
+  await openPanel(p, 'ana b');
+  p.fire('click', ppClick('link', { name: 'ana b' }));
+  await pause();
+  const post = p.calls.find((c) => c.method === 'POST');
+  assert.ok(post);
+  assert.equal(post.url, '/api/admin/users/ana%20b/password-link', 'the name is encoded in the path');
+  assert.equal(post.headers['X-HC-Admin'], '1');
+  assert.equal(post.body, undefined);
+  const box = p.els['pp-secret-box'].innerHTML;
+  assert.match(box, /<input class="food-in pp-secret" id="pp-secret" type="text" readonly autocomplete="off" spellcheck="false" value="https:\/\/loop\.example\/#set-password=hcp_/);
+  assert.ok(box.includes(`https://loop.example/#set-password=${LINK_TOKEN}`));
+  assert.ok(box.includes('Password link: send it to ana b (shown once)'));
+  assert.match(box, /data-pp-act="copy"[^>]*>Copy</);
+  assert.match(box, /Valid until \w{3} 9 Jan\. A new link cancels this one\./);
+  assert.equal(p.storage.touched, 0, 'never stored');
+  // the next action drops it from the page: it cannot be shown again
+  p.els['pp-rename'].value = 'ana c';
+  p.fire('submit', ppSubmit('rename'));
+  assert.equal(p.els['pp-secret-box'].innerHTML, '');
+  await pause();
+  // and a fresh draw of the sheet starts without it
+  p.people().render();
+  assert.doesNotMatch(p.els['pp-panel'].innerHTML + p.els['pp-secret-box'].innerHTML, /set-password/);
+});
+
+test('copy: the clipboard gets the link and the line says so; without a clipboard the field is selected and the person told to copy it', async () => {
+  /** @type {string[]} */ const copied = [];
+  const p = peopleSetup({ clipboard: { writeText: (/** @type {string} */ t) => { copied.push(t); return Promise.resolve(); } }, answers: withList((m, u) => (m === 'POST' ? aRes(201, { token: LINK_TOKEN, expires: '2030-01-09T00:00:00Z' }) : empty())) });
+  await openPanel(p, 'ben');
+  p.fire('click', ppClick('link', { name: 'ben' }));
+  await pause();
+  p.els['pp-secret'].value = `https://loop.example/#set-password=${LINK_TOKEN}`;
+  p.fire('click', ppClick('copy'));
+  await pause();
+  assert.deepEqual(copied, [`https://loop.example/#set-password=${LINK_TOKEN}`]);
+  assert.equal(p.els['pp-msg'].textContent, 'Copied.');
+  const none = peopleSetup({ answers: withList((m) => (m === 'POST' ? aRes(201, { token: LINK_TOKEN, expires: '2030-01-09T00:00:00Z' }) : empty())) });
+  await openPanel(none, 'ben');
+  none.fire('click', ppClick('link', { name: 'ben' }));
+  await pause();
+  none.fire('click', ppClick('copy'));
+  assert.equal(none.els['pp-msg'].textContent, 'Select the text and copy it.');
+  assert.equal(none.els['pp-secret'].selected, true);
+});
+
+test('password link that fails (404 / 403): a readable line and no secret box', async () => {
+  const p = peopleSetup({ answers: withList((m, u) => (u.endsWith('/password-link') ? aRes(404, { error: 'not_found' }) : empty())) });
+  await openPanel(p, 'ben');
+  p.fire('click', ppClick('link', { name: 'ben' }));
+  await pause();
+  assert.equal(p.els['pp-msg'].textContent, 'That person or item no longer exists.');
+  assert.equal(p.els['pp-secret-box'].innerHTML, '');
+});
+
+test('rename: PUT /users/<name> {username}; the panel follows the new name and the session name is asked again', async () => {
+  const a = authFull({ admin: true });
+  const p = peopleSetup({ auth: a, answers: withList((m, u, b) => (m === 'PUT' ? aRes(200, { username: b.username }) : empty())) });
+  await openPanel(p, 'ana b');
+  p.els['pp-rename'].value = ' ana ';
+  p.fire('submit', ppSubmit('rename'));
+  await pause();
+  const put = p.calls.find((c) => c.method === 'PUT');
+  assert.ok(put);
+  assert.equal(put.url, '/api/admin/users/ana%20b');
+  assert.deepEqual(put.body, { username: 'ana' });
+  assert.equal(p.els['pp-msg'].textContent, 'Renamed to ana.');
+  assert.equal(a.calls.check, 1);
+  p.els['pp-rename'].value = 'ana';
+  const before = p.calls.length;
+  p.fire('submit', ppSubmit('rename'));
+  assert.equal(p.calls.length, before, 'the same name sends nothing');
+});
+
+test('rename refused (409 username_taken)', async () => {
+  const p = peopleSetup({ answers: withList((m) => (m === 'PUT' ? aRes(409, { error: 'username_taken' }) : empty())) });
+  await openPanel(p, 'ben');
+  p.els['pp-rename'].value = 'ana b';
+  p.fire('submit', ppSubmit('rename'));
+  await pause();
+  assert.equal(p.els['pp-msg'].textContent, 'That username is already taken.');
+});
+
+test('delete: the admin types the username again; DELETE /users/<name> {confirm}; folders left to remove by hand are listed; refusals are readable', async () => {
+  let reply = () => aRes(200, { deleted: 'ben', manual: ['/data/users/3/files', '/data/users/3/x'] });
+  const p = peopleSetup({ answers: withList((m) => (m === 'DELETE' ? reply() : empty())) });
+  await openPanel(p, 'ben');
+  assert.match(p.els['pp-panel'].innerHTML, /Deletes all their data\. It cannot be undone\. Type the username to confirm\./);
+  p.els['pp-confirm'].value = 'bn';
+  reply = () => aRes(400, { error: 'confirmation_mismatch' });
+  p.fire('submit', ppSubmit('delete'));
+  await pause();
+  assert.equal(p.els['pp-msg'].textContent, 'The username does not match.');
+  assert.match(p.els['pp-panel'].innerHTML, /data-pp-form="delete"/, 'the panel stays after a refusal');
+  p.els['pp-confirm'].value = 'ben';
+  reply = () => aRes(200, { deleted: 'ben', manual: ['/data/users/3/files', '/data/users/3/x'] });
+  p.fire('submit', ppSubmit('delete'));
+  await pause();
+  const dels = p.calls.filter((c) => c.method === 'DELETE');
+  assert.equal(dels[1].url, '/api/admin/users/ben');
+  assert.deepEqual(dels[1].body, { confirm: 'ben' });
+  assert.equal(p.els['pp-msg'].textContent, 'ben deleted. Remove these folders by hand: /data/users/3/files, /data/users/3/x');
+  assert.equal(p.els['pp-panel'].innerHTML, '', 'the panel closes');
+});
+
+test('tokens: listed without any secret; a new one is shown ONCE with Copy; revoking is DELETE /tokens/<id>', async () => {
+  const rows = [{ id: 7, label: 'phone', created: '2030-01-02T10:00:00Z', lastUsed: '2030-01-05T10:00:00Z', revoked: null }, { id: 8, label: 'old', created: '2029-12-01T10:00:00Z', lastUsed: null, revoked: '2029-12-30T10:00:00Z' }];
+  const p = peopleSetup({ answers: withList((m, u, b) => {
+    if (u === '/api/admin/users/ben/tokens' && m === 'GET') return aRes(200, { tokens: rows });
+    if (u === '/api/admin/users/ben/tokens' && m === 'POST') return aRes(201, { id: 9, token: 'hct_secrettoken' + (b && b.label ? '' : '') });
+    if (u === '/api/admin/tokens/7' && m === 'DELETE') return aRes(204);
+    if (u.endsWith('/providers')) return aRes(200, { strava: false, garmin: false, garminExpires: null });
+    return null;
+  }) });
+  await openPanel(p, 'ben');
+  const t = p.els['pp-tokens'].innerHTML;
+  assert.match(t, />phone</);
+  assert.match(t, /Created \w{3} 2 Jan · last used \w{3} 5 Jan/);
+  assert.match(t, /data-pp-act="token-revoke" data-id="7"/);
+  assert.doesNotMatch(t, /data-id="8"/, 'a revoked one has no Revoke');
+  assert.match(t, /Revoked/);
+  assert.doesNotMatch(t, /hct_|token":/);
+  p.els['pp-tlabel'].value = ' laptop ';
+  p.fire('submit', ppSubmit('token-add'));
+  await pause();
+  const post = p.calls.find((c) => c.method === 'POST');
+  assert.ok(post);
+  assert.deepEqual(post.body, { label: 'laptop' });
+  const box = p.els['pp-secret-box'].innerHTML;
+  assert.ok(box.includes('value="hct_secrettoken"'));
+  assert.ok(box.includes('Access token (shown once)'));
+  assert.ok(box.includes('Copy it now'));
+  p.fire('click', ppClick('token-revoke', { id: '7' }));
+  assert.equal(p.els['pp-secret-box'].innerHTML, '', 'the token is gone from the page at the next action');
+  await pause();
+  assert.ok(p.calls.some((c) => c.method === 'DELETE' && c.url === '/api/admin/tokens/7'));
+  assert.equal(p.els['pp-msg'].textContent, 'Token revoked.');
+  const before = p.calls.length;
+  p.fire('click', ppClick('token-revoke', { id: '7/../9' }));
+  assert.equal(p.calls.length, before, 'an id that is not a plain number is never sent');
+  assert.equal(p.storage.touched, 0);
+});
+
+test('Strava: client id, then the authorisation link, then secret + code; the secret never comes back and the fields are cleared', async () => {
+  const p = peopleSetup({ answers: withList((m, u, b) => {
+    if (u === '/api/admin/strava/authorize-url') return aRes(200, { url: 'https://www.strava.com/oauth/authorize?client_id=' + b.clientId });
+    if (u === '/api/admin/users/ben/strava' && m === 'PUT') return aRes(200, { athlete: 'A', scope: 'read' });
+    if (u.endsWith('/providers')) return aRes(200, { strava: true, garmin: false, garminExpires: null });
+    if (u.endsWith('/tokens')) return aRes(200, { tokens: [] });
+    return null;
+  }) });
+  await openPanel(p, 'ben');
+  assert.doesNotMatch(p.els['pp-prov'].innerHTML, /pp-ssec/, 'no secret field before the link');
+  p.els['pp-sid'].value = '12345';
+  p.fire('submit', ppSubmit('strava-url'));
+  await pause();
+  const au = p.calls.find((c) => c.url === '/api/admin/strava/authorize-url');
+  assert.ok(au);
+  assert.equal(au.method, 'POST');
+  assert.deepEqual(au.body, { clientId: '12345' });
+  const prov = p.els['pp-prov'].innerHTML;
+  assert.match(prov, /<a class="cta" href="https:\/\/www\.strava\.com\/oauth\/authorize\?client_id=12345" target="_blank" rel="noopener noreferrer">Open Strava<\/a>/);
+  assert.match(prov, /id="pp-ssec"[^>]*type="password"|type="password"[^>]*id="pp-ssec"/);
+  assert.match(prov, /type="password"[^>]*autocomplete="off"|autocomplete="off"[^>]*type="password"/);
+  p.els['pp-ssec'].value = 'the-client-secret';
+  p.els['pp-scode'].value = ' http://localhost/exchange_token?code=abc ';
+  p.fire('submit', ppSubmit('strava-save'));
+  assert.deepEqual([p.els['pp-ssec'].value, p.els['pp-scode'].value], ['', ''], 'cleared at once');
+  await pause();
+  const put = p.calls.find((c) => c.method === 'PUT');
+  assert.ok(put);
+  assert.equal(put.url, '/api/admin/users/ben/strava');
+  assert.deepEqual(put.body, { clientId: '12345', clientSecret: 'the-client-secret', code: 'http://localhost/exchange_token?code=abc' });
+  assert.equal(p.els['pp-msg'].textContent, 'Strava connected.');
+  assert.doesNotMatch(p.els['pp-prov'].innerHTML + p.els['pp-panel'].innerHTML + p.els['pp-msg'].textContent, /the-client-secret/);
+  assert.match(p.els['pp-prov'].innerHTML, /Connected/);
+  assert.match(p.els['pp-prov'].innerHTML, /data-pp-act="strava-remove"/);
+});
+
+test('Strava failure (502 strava_refused): readable, nothing echoed, the secret fields cleared; a non-https link is never drawn', async () => {
+  const p = peopleSetup({ answers: withList((m, u) => (u === '/api/admin/strava/authorize-url' ? aRes(200, { url: 'javascript:alert(1)' }) : m === 'PUT' ? aRes(502, { error: 'strava_refused' }) : empty())) });
+  await openPanel(p, 'ben');
+  p.els['pp-sid'].value = '1';
+  p.fire('submit', ppSubmit('strava-url'));
+  await pause();
+  assert.doesNotMatch(p.els['pp-prov'].innerHTML, /javascript:|href=/);
+  assert.equal(p.els['pp-msg'].textContent, 'That did not work. Try again in a moment.');
+  // with a good link the connection can fail
+  const q = peopleSetup({ answers: withList((m, u) => (u === '/api/admin/strava/authorize-url' ? aRes(200, { url: 'https://www.strava.com/oauth/authorize?x=1' }) : m === 'PUT' ? aRes(502, { error: 'strava_refused' }) : empty())) });
+  await openPanel(q, 'ben');
+  q.els['pp-sid'].value = '1';
+  q.fire('submit', ppSubmit('strava-url'));
+  await pause();
+  q.els['pp-ssec'].value = 'sss';
+  q.els['pp-scode'].value = 'ccc';
+  q.fire('submit', ppSubmit('strava-save'));
+  await pause();
+  assert.equal(q.els['pp-msg'].textContent, 'Strava refused the connection. Check the id, the secret and the code.');
+  assert.deepEqual([q.els['pp-ssec'].value, q.els['pp-scode'].value], ['', '']);
+});
+
+test('Garmin: PUT /users/<name>/garmin {apiKey, expires}, the key field cleared; an empty date is sent as \'\'; Remove is DELETE', async () => {
+  const p = peopleSetup({ answers: withList((m, u) => (m === 'PUT' || m === 'DELETE' ? aRes(204) : u.endsWith('/providers') ? aRes(200, { strava: true, garmin: true, garminExpires: '2031-02-03' }) : aRes(200, { tokens: [] }))) });
+  await openPanel(p, 'ben');
+  assert.match(p.els['pp-prov'].innerHTML, /Key valid until \w{3} 3 Feb/);
+  p.els['pp-gkey'].value = 'garmin-key-1';
+  p.els['pp-gexp'].value = '2031-02-03';
+  p.fire('submit', ppSubmit('garmin-save'));
+  assert.equal(p.els['pp-gkey'].value, '');
+  await pause();
+  const put = p.calls.find((c) => c.method === 'PUT');
+  assert.ok(put);
+  assert.equal(put.url, '/api/admin/users/ben/garmin');
+  assert.deepEqual(put.body, { apiKey: 'garmin-key-1', expires: '2031-02-03' });
+  assert.equal(p.els['pp-msg'].textContent, 'Garmin saved.');
+  p.els['pp-gkey'].value = 'k2';
+  p.els['pp-gexp'].value = '';
+  p.fire('submit', ppSubmit('garmin-save'));
+  await pause();
+  assert.deepEqual(p.calls.filter((c) => c.method === 'PUT')[1].body, { apiKey: 'k2', expires: '' });
+  p.fire('click', ppClick('garmin-remove', { name: 'ben' }));
+  await pause();
+  assert.ok(p.calls.some((c) => c.method === 'DELETE' && c.url === '/api/admin/users/ben/garmin'));
+  p.fire('click', ppClick('strava-remove', { name: 'ben' }));
+  await pause();
+  assert.ok(p.calls.some((c) => c.method === 'DELETE' && c.url === '/api/admin/users/ben/strava'));
+  assert.equal(p.els['pp-msg'].textContent, 'Removed.');
+});
+
+test('Garmin invalid key / date: readable lines', async () => {
+  for (const [code, text] of [['invalid_api_key', 'The API key is not valid.'], ['invalid_expires', 'The date is not valid.']]) {
+    const p = peopleSetup({ answers: withList((m) => (m === 'PUT' ? aRes(400, { error: code }) : empty())) });
+    await openPanel(p, 'ben');
+    p.els['pp-gkey'].value = 'x';
+    p.fire('submit', ppSubmit('garmin-save'));
+    await pause();
+    assert.equal(p.els['pp-msg'].textContent, text);
+  }
+});
+
+test('View: HCAuth.view(name) for a person who shares (the reload follows); a refusal is readable', async () => {
+  const a = authFull({ admin: true }, { view: () => Promise.reject({ code: 'not_shared', status: 403 }) });
+  const p = peopleSetup({ auth: a, answers: withList(() => empty()) });
+  await openPanel(p, 'ana b');
+  p.fire('click', ppClick('view', { name: 'ana b' }));
+  await pause();
+  assert.deepEqual(a.calls.view, ['ana b']);
+  assert.equal(p.els['pp-msg'].textContent, 'This person does not share their page.');
+  const ok = authFull({ admin: true });
+  const q = peopleSetup({ auth: ok, answers: withList(() => empty()) });
+  await openPanel(q, 'ana b');
+  q.fire('click', ppClick('view', { name: 'ana b' }));
+  await pause();
+  assert.deepEqual(ok.calls.view, ['ana b']);
+});
+
+test('one request at a time: a second submit while one is running is ignored', async () => {
+  /** @type {(v: unknown) => void} */ let release = () => {};
+  const p = peopleSetup({ answers: withList((m) => (m === 'POST' ? new Promise((r) => { release = r; }) : empty())) });
+  p.people().render();
+  await pause();
+  p.els['pp-new'].value = 'zed';
+  p.fire('submit', ppSubmit('add'));
+  p.fire('submit', ppSubmit('add'));
+  await pause();
+  assert.equal(p.calls.filter((c) => c.method === 'POST').length, 1);
+  release(aRes(201, { username: 'zed' }));
+  await pause();
+});
+
+test('people sheet in es: the copy is Spanish', async () => {
+  const p = peopleSetup({ locale: 'es', answers: withList(() => empty()) });
+  const r = p.people().render();
+  assert.match(r.body, /Todas las cuentas/);
+  assert.match(r.body, /Añadir una persona/);
+  await pause();
+  p.fire('click', ppClick('manage', { name: 'ana b' }));
+  await pause();
+  assert.match(p.els['pp-panel'].innerHTML, /Gestionar a ana b/);
+  assert.match(p.els['pp-panel'].innerHTML, /Enlace de contraseña/);
+  assert.match(p.els['pp-panel'].innerHTML, /Eliminar a ana b/);
 });
