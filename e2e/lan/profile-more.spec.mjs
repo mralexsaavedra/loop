@@ -122,7 +122,10 @@ test('a #profile link opened before the settings answer shows the target weight 
   expect(await page.evaluate(() => history.length)).toBe(before);
   // drawn once: a later settings change updates the status line in place, the target field is the same element
   const target = await page.locator('#pf-target').elementHandle();
-  await page.locator('#pf-target').fill('77');
+  // a value that differs from the stored one: the stack is shared by every browser project of the run, so another
+  // project's run of this test may have stored this very number already, and an unchanged target saves nothing
+  const stored = await page.locator('#pf-target').inputValue();
+  await page.locator('#pf-target').fill(stored === '77' ? '78' : '77');
   await page.locator('#pf-target').press('Enter');
   await expect(page.locator('#pf-goal-msg')).not.toBeEmpty();
   expect(await target.evaluate((el) => el.isConnected)).toBe(true);

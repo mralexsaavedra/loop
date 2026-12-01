@@ -606,7 +606,8 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
   }
   // one fold of the person's panel: closed until asked for, so the panel opens calm (the actions first, the rest by name)
   function fold(label: string, inner: string, cls?: string) {
-    return '<details class="pf-retired pp-fold' + (cls ? ' ' + cls : '') + '"><summary>' + esc(label) + '</summary>' + inner + '</details>';
+    // .acc-body: the padded body of every fold in the page (tablas.css gives a bare <details> its card look)
+    return '<details class="pf-retired pp-fold' + (cls ? ' ' + cls : '') + '"><summary>' + esc(label) + '</summary><div class="acc-body">' + inner + '</div></details>';
   }
   function panelHtml() {
     var P2 = PT(), name = PS.open, p = name && PS.list ? PS.list.filter(function (x) { return x.username === name; })[0] : null;

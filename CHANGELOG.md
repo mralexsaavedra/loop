@@ -4,6 +4,12 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.12.3] - 2026-12-01
+
+- **People:** the content of an opened block (Rename, Machine tokens, Strava and Garmin, Delete) is indented like its
+  title; it was drawn against the edge of the box.
+- **Spanish:** the Strava fields read "ID de cliente" and "Secreto de cliente", as Strava's own page does.
+
 ## [1.12.2] - 2026-12-01
 
 - **Coach view:** the first-run assistant no longer opens over the page of a person you are viewing (it is theirs to
