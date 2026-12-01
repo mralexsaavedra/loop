@@ -430,3 +430,24 @@ test('DELETE with a root that cannot be used deletes nothing: 500 and the user i
     assert.equal(s.store.users.length, 3)
   } finally { await s.close() }
 })
+
+test('while the admin\'s session views somebody, every admin route is 403 viewing (reads included); ending the view gives them back', async () => {
+  const t = await setup()
+  try {
+    t.store.users[1].sharing = true
+    const owner = /** @type {{ token: string }} */ (await t.auth.login('owner', PW.owner)).token
+    const as = { cookie: `hc_session=${owner}` }
+    assert.deepEqual(await t.auth.startView(/** @type {any} */ ({ method: 'POST', headers: as }), 'andrea'), { ok: true, viewer: 'owner', viewing: 'andrea' })
+    for (const [method, path, body] of /** @type {[string, string, unknown][]} */ ([
+      ['GET', '/admin/users', undefined], ['GET', '/admin/users/andrea/tokens', undefined], ['GET', '/admin/users/andrea/providers', undefined],
+      ['POST', '/admin/users', { username: 'x' }], ['DELETE', '/admin/users/maria', { confirm: 'maria' }], ['POST', '/admin/users/maria/password-link', undefined]
+    ])) {
+      const r = await t.call(method, path, { body, headers: as, as: null })
+      assert.deepEqual([r.status, r.body], [403, { error: 'viewing' }], `${method} ${path}`)
+    }
+    assert.equal(t.store.users.length, 3)
+    assert.deepEqual(t.events, [])
+    await t.auth.endView(/** @type {any} */ ({ method: 'POST', headers: as }))
+    assert.equal((await t.call('GET', '/admin/users', { headers: as, as: null })).status, 200)
+  } finally { await t.close() }
+})

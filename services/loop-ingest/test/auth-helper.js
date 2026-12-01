@@ -44,12 +44,14 @@ export function memoryAuthStore () {
       if (!u) return 'missing'
       if (!admin && u.admin && users.filter((x) => x.admin).length === 1) return 'last'
       u.admin = admin
+      if (!admin) for (const sess of sessions.values()) if (sess.userId === userId) sess.viewingUserId = null
       return 'ok'
     },
     /** @param {number} userId @param {boolean} sharing */
     async setSharing (userId, sharing) {
       const u = users.find((x) => x.id === userId)
       if (u) u.sharing = sharing
+      if (u && !sharing) for (const sess of sessions.values()) if (sess.viewingUserId === userId) sess.viewingUserId = null
       return !!u
     },
     /** @param {number} userId @param {string} username */

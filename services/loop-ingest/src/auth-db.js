@@ -36,12 +36,16 @@ export function createAuthStore (pool) {
       const { rows } = await pool.query('SELECT is_admin FROM app_user WHERE id = $1', [id])
       if (!rows[0]) return 'missing'
       if (rows[0].is_admin !== true) return 'ok'
-      const { rowCount } = await pool.query(
-        `UPDATE app_user SET is_admin = false
-          WHERE id = $1 AND (SELECT count(*) FROM (SELECT id FROM app_user WHERE is_admin FOR UPDATE) admins) > 1`,
+      // with the role goes any coach view their sessions had (sql/028): it ENDS here, it does not come back with the role
+      const { rows: changed } = await pool.query(
+        `WITH u AS (UPDATE app_user SET is_admin = false
+                     WHERE id = $1 AND (SELECT count(*) FROM (SELECT id FROM app_user WHERE is_admin FOR UPDATE) admins) > 1
+                     RETURNING id),
+              v AS (UPDATE app_session SET viewing_user_id = NULL WHERE user_id IN (SELECT id FROM u) AND viewing_user_id IS NOT NULL)
+         SELECT id FROM u`,
         [id]
       )
-      if ((rowCount ?? 0) === 1) return 'ok'
+      if (changed.length === 1) return 'ok'
       // nothing changed: either the last admin, or somebody else removed this one meanwhile (then it is done)
       const after = await pool.query('SELECT is_admin FROM app_user WHERE id = $1', [id])
       if (!after.rows[0]) return 'missing'
@@ -51,8 +55,14 @@ export function createAuthStore (pool) {
     /** The user's consent to be viewed by an admin (the coach view). false when there is no such user.
      * @param {number} userId @param {boolean} sharing @returns {Promise<boolean>} */
     async setSharing (userId, sharing) {
-      const { rowCount } = await pool.query('UPDATE app_user SET share_with_coach = $2 WHERE id = $1', [assertUserId(userId), sharing === true])
-      return (rowCount ?? 0) === 1
+      // consent taken back ENDS every view of this user (sql/028), in the same statement: sharing again later starts nothing
+      const { rows } = await pool.query(
+        `WITH u AS (UPDATE app_user SET share_with_coach = $2 WHERE id = $1 RETURNING id),
+              v AS (UPDATE app_session SET viewing_user_id = NULL WHERE NOT $2 AND viewing_user_id IN (SELECT id FROM u))
+         SELECT id FROM u`,
+        [assertUserId(userId), sharing === true]
+      )
+      return rows.length === 1
     },
 
     /** Changes ONLY the username of the user (sessions, tokens, credentials and data are keyed by the id, so nothing else moves).
@@ -103,7 +113,8 @@ export function createAuthStore (pool) {
 
     /** The live session (not expired at `now`) and its user, or null. @param {Buffer} tokenHash @param {Date} now
      * `viewing`: the user this session views (sql/028), ONLY while the session's user is an admin, the viewed user shares and
-     * is somebody else: the three conditions are in the join, so a change of any of them holds at this very read.
+     * is somebody else: the three conditions are in the join, so a change of any of them holds at this very read (and
+     * setSharing / setAdmin also clear the column, so a view that ended does not come back when the condition does).
      * @returns {Promise<{ userId: number, username: string, admin: boolean, sharing: boolean, lastSeenAt: Date, viewing: { userId: number, username: string } | null } | null>} */
     async findSession (tokenHash, now) {
       const { rows } = await pool.query(

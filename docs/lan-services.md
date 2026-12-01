@@ -384,7 +384,9 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     check in `server.js` before every other route, so a route added later cannot forget it, and `identify()` refuses
     the same request again as a backstop. The view counts only while the viewer is an admin, the viewed user shares and
     is somebody else; the three conditions are in the query that reads the session, so consent taken back, or a role
-    removed, ends the view at the very next request. It lives on the session row: per browser, gone at sign-out, and
+    removed, ends the view at the very next request. It ENDS: the same statement that takes consent back (or removes
+    the role) clears the view from the sessions that had it, so giving consent again later starts nothing by itself.
+    While a session views somebody the `/admin/*` routes answer `403 viewing`, reads included. It lives on the session row: per browser, gone at sign-out, and
     cleared when the viewed user is deleted. Starting a view is logged (`view_started`, who and whom). The server's
     owner can always read the database: the switch is about what the page shows and to whom, not a technical barrier
     against the person who runs the install.

@@ -29,7 +29,8 @@
  * route ever answers a stored one.
  *
  * Who: ONLY a signed-in session whose user is an admin (sql/026). Open mode (no password exists, so nobody proved who
- * they are) is 403 login_required; no session 401 unauthenticated; a session that is not an admin 403 forbidden. A
+ * they are) is 403 login_required; no session 401 unauthenticated; a session that is not an admin 403 forbidden; an
+ * admin's session while it views somebody (the coach view) 403 viewing, for every method. A
  * machine token or a run credential is never an admin: this module asks the session service directly. The role is read
  * with the session on every request, so an admin who is turned off loses these routes at once.
  *
@@ -255,6 +256,8 @@ export function createAdminRoutes ({ auth, store, tokens, links, credentials, pr
         const who = await auth.sessionOf(req)
         if (!who) throw httpError(401, 'unauthenticated')
         if (!who.admin) throw httpError(403, 'forbidden')
+        // a session that is looking at somebody else's page manages nobody: not even a list (server.js already refuses its writes)
+        if (who.viewing) throw httpError(403, 'viewing')
         await dispatch(req, res, who, route)
       } catch (thrown) {
         const err = /** @type {Partial<import('./http.js').HttpError> | null | undefined} */ (thrown)

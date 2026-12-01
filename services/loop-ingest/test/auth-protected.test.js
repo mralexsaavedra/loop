@@ -292,10 +292,18 @@ test('the coach view ends at the next request when consent is taken back, when t
     assert.equal((await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })).status, 403)
 
     await t.call('POST', '/auth/sharing', { cookie: andrea, body: { sharing: true } })
-    assert.equal(await whose(), 2, 'the session still names her: sharing again shows her again')
-    t.authStore.users[0].admin = false
+    assert.equal(await whose(), 1, 'the view ENDED: sharing again does not bring it back by itself')
+    assert.equal((await t.call('GET', '/auth/session', { cookie: coach })).body.viewing, null)
+    assert.deepEqual((await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })).body, { viewing: 'andrea' }, 'the admin starts it again')
+    assert.equal(await whose(), 2)
+
+    // the role: another admin exists, the coach loses theirs, and gets it back
+    t.authStore.users[1].admin = true
+    assert.equal(await t.authStore.setAdmin(1, false), 'ok')
     assert.equal(await whose(), 1, 'no longer an admin: no view')
-    t.authStore.users[0].admin = true
+    assert.equal(await t.authStore.setAdmin(1, true), 'ok')
+    assert.equal(await whose(), 1, 'the role back does not bring the view back')
+    await t.call('POST', '/auth/view', { cookie: coach, body: { username: 'andrea' } })
     assert.equal(await whose(), 2)
 
     await t.call('POST', '/auth/logout', { cookie: coach })
