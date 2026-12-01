@@ -693,6 +693,7 @@ test('sharing switch: every signed-in person has "Share with my coach" with its 
   assert.match(off, SW);
   assert.equal(/** @type {RegExpMatchArray} */ (off.match(SW))[1], 'false');
   assert.ok(off.includes('Share with my coach'));
+  assert.match(off, /<div class="pf-row pf-row-mid"><span class="pf-lbl">Share with my coach<\/span><button type="button" class="sw"/, 'the switch is centred on its label (a row whose control has no text)');
   assert.ok(off.includes('Lets the admin see your page, read-only. You can turn it off any time.'));
   assert.match(off, /id="pf-share-msg"[^>]*role="status"/);
   const on = html(setup({ auth: authFull({ sharing: true }) }));

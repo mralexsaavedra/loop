@@ -687,3 +687,8 @@
 .pp-danger summary {
   color: var(--mid);
 }
+
+/* a row whose control has no text (a switch): centred on the label, since a baseline it does not have would lift it */
+.pf-row-mid {
+  align-items: center;
+}

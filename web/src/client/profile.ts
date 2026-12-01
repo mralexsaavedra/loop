@@ -256,7 +256,7 @@ type SettingsState = { pending?: boolean; last?: SaveStatus | null } | null | un
     return section(A.heading, '<div class="pf-row"><span class="pf-lbl">' + esc(format(A.signedInAs, { name: s.username })) + '</span>' +
       '<button type="button" class="food-btn food-btn-ghost pf-signout" id="pf-signout" data-pf-signout="">' + esc(A.signOut) + '</button></div>' +
       '<p class="pf-note pf-status" id="pf-signout-msg" role="status" aria-live="polite"></p>' +
-      (own ? '<div class="pf-row"><span class="pf-lbl">' + esc(A.share) + '</span>' + HC.switchBtn(s.sharing, A.share, ' data-pf-share=""') + '</div>' +
+      (own ? '<div class="pf-row pf-row-mid"><span class="pf-lbl">' + esc(A.share) + '</span>' + HC.switchBtn(s.sharing, A.share, ' data-pf-share=""') + '</div>' +
         '<p class="pf-note">' + esc(A.shareHint) + '</p><p class="pf-note pf-status" id="pf-share-msg" role="status" aria-live="polite"></p>' : '') +
       (own && s.admin ? '<div class="pf-row"><span class="pf-lbl">' + esc(A.people) + '</span>' +
         '<button type="button" class="food-btn food-btn-ghost" data-pp-sheet="">' + esc(A.peopleOpen) + '</button></div>' : ''));

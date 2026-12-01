@@ -4,6 +4,10 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.12.1] - 2026-12-01
+
+- **Profile:** the "Share with my coach" switch now sits on the line of its label; on a phone it was drawn above it.
+
 ## [1.12.0] - 2026-12-01
 
 - **People: manage accounts from the page.** The install's first user is now its admin, and their profile has a
