@@ -142,8 +142,10 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
     },
 
     /** Whether the request's session is viewing another user (the coach view): server.js lets such a request only read.
-     * Never in open mode (there is no session to carry a view). @param {import('node:http').IncomingMessage} req @returns {Promise<boolean>} */
+     * Never without a session cookie, never in open mode (there is no session to carry a view). @param {import('node:http').IncomingMessage} req @returns {Promise<boolean>} */
     async isViewing (req) {
+      // no session cookie, no view: a request without one (the Shortcut's upload, a coach clone) costs no database read here
+      if (!sessionTokenOf(req)) return false
       if (await isOpen()) return false
       return (await sessionOf(req))?.viewing != null
     },

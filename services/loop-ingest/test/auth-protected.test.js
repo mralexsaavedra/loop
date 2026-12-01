@@ -341,3 +341,19 @@ test('identify is the backstop: a route that forgot the guard still cannot write
     }
   } finally { await t.close() }
 })
+
+test('the read-only check costs nothing without a session cookie: a write without one never asks the database about a view', async () => {
+  const t = await setup()
+  try {
+    const before = t.authStore.calls.anyPassword
+    const lookups = { n: 0 }
+    const find = t.authStore.findSession
+    t.authStore.findSession = async (hash, now) => { lookups.n++; return find(hash, now) }
+    assert.equal(await t.auth.isViewing(/** @type {any} */ ({ method: 'POST', headers: {} })), false)
+    assert.equal(await t.auth.isViewing(/** @type {any} */ ({ method: 'POST', headers: { cookie: 'other=1' } })), false)
+    assert.deepEqual([t.authStore.calls.anyPassword - before, lookups.n], [0, 0])
+    const r = await t.call('POST', '/ingest/health-auto-export', { headers: { authorization: `Bearer ${TOKEN}` }, body: { data: {} } })
+    assert.notEqual(r.status, 403)
+    assert.equal(lookups.n, 0, 'the upload route did not read a session either')
+  } finally { await t.close() }
+})
