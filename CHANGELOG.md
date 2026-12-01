@@ -4,6 +4,12 @@ Dated history of structural work on this repo: the append-only narrative of what
 operating facts live in `CLAUDE.md` and the docs ([`docs/README.md`](docs/README.md)).
 
 
+## [1.12.2] - 2026-12-01
+
+- **Coach view:** the first-run assistant no longer opens over the page of a person you are viewing (it is theirs to
+  fill in, and the view is read-only). If a save is refused because you are viewing somebody, the page now says so
+  instead of "server error".
+
 ## [1.12.1] - 2026-12-01
 
 - **Profile:** the "Share with my coach" switch now sits on the line of its label; on a phone it was drawn above it.

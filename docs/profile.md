@@ -484,5 +484,9 @@ The document may carry `sports` — `[{sport, minutes, perWeek}]`, one entry per
 - It opens on its own once, when the server has neither an onboarding document nor a goal and the page was not
   opened on a sheet deep link.
 - "Later" is remembered in `localStorage` (`hc.onboarding.later`, a convenience only).
+- In the admin's coach view (the tab shows another person's page, `sessionStorage` `hc.viewing`) the assistant never
+  opens by itself and asks the server nothing: the page is read-only and the profile is that person's to fill in. Opened
+  by hand there, **Save** answers "Read-only: you are viewing another person's page. Nothing was saved." without a
+  request; a save the server refuses with `403 read_only` gets the same line, never "server error".
 - The profile sheet opens it from the **Edit** chip at the end of its header row (name, age, place) on the LAN
   page.
