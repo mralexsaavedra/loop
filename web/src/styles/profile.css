@@ -674,15 +674,9 @@
 .pp-panel .pf-note {
   margin-top: var(--sp-4);
 }
-.pp-fold {
-  border-top: 1px solid var(--line-soft);
-}
 .pp-fold summary {
   color: inherit;
   font-weight: 600;
-}
-.pp-fold[open] {
-  padding-bottom: var(--sp-5);
 }
 .pp-danger summary {
   color: var(--mid);

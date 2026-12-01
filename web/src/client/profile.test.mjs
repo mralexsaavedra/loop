@@ -1285,5 +1285,15 @@ test('people sheet layout: two cards; the open person\'s panel sits under THEIR 
     const at = panel.indexOf(`<summary>${label}</summary>`);
     const end = panel.indexOf('</details>', at);
     assert.ok(panel.indexOf(`id="${id}"`) > at && panel.indexOf(`id="${id}"`) < end, `${id} is inside its fold`);
+    assert.equal(panel.slice(at, at + `<summary>${label}</summary>`.length + 22), `<summary>${label}</summary><div class="acc-body">`, `${label}: its content sits in the padded fold body`);
   }
+});
+
+test('people in Spanish: the Strava fields carry Strava\'s own Spanish names, not the English ones', async () => {
+  const p = peopleSetup({ locale: 'es', answers: withList(() => aRes(200, { tokens: [], strava: false, garmin: false })) });
+  await openPanel(p, 'ben');
+  p.fire('submit', ppSubmit('strava-url'));
+  const h = p.els['pp-panel'].innerHTML + p.els['pp-prov'].innerHTML;
+  assert.match(h, /for="pp-sid">ID de cliente</);
+  assert.doesNotMatch(h, /Client id|Client secret/);
 });
