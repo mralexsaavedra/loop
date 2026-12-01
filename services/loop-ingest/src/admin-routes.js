@@ -12,6 +12,9 @@
  *   GET    /admin/users/<name>/tokens        200 {tokens: [{id, label, created, lastUsed, revoked}]} (never a token or hash)
  *   POST   /admin/users/<name>/tokens {label} 201 {id, token}: the token is in this one answer and nowhere else
  *   DELETE /admin/tokens/<id>                 204 (also when it was revoked before); 404
+ *   POST   /admin/users/<name>/password-link  201 {token, expires}: a one-time link token (password-links.js) the admin
+ *                                             hands to that person, who sets their own password with it; it replaces the
+ *                                             link that user had; the token is in this one answer and nowhere else
  *
  * Who: ONLY a signed-in session whose user is an admin (sql/026). Open mode (no password exists, so nobody proved who
  * they are) is 403 login_required; no session 401 unauthenticated; a session that is not an admin 403 forbidden. A
@@ -32,6 +35,7 @@ import { validTokenLabel, issueMachineToken, deleteUserEverywhere } from './user
 
 const USER_PATH = /^\/admin\/users\/([^/]+)$/
 const USER_TOKENS_PATH = /^\/admin\/users\/([^/]+)\/tokens$/
+const USER_LINK_PATH = /^\/admin\/users\/([^/]+)\/password-link$/
 const TOKEN_PATH = /^\/admin\/tokens\/([1-9][0-9]{0,15})$/
 
 /** The route of a path: its name, the methods it takes and its path parameter. @param {string} path */
@@ -41,6 +45,8 @@ function routeOf (path) {
   if (m) return { name: 'user', methods: ['PUT', 'DELETE'], param: m[1] }
   m = USER_TOKENS_PATH.exec(path)
   if (m) return { name: 'userTokens', methods: ['GET', 'POST'], param: m[1] }
+  m = USER_LINK_PATH.exec(path)
+  if (m) return { name: 'userLink', methods: ['POST'], param: m[1] }
   m = TOKEN_PATH.exec(path)
   if (m) return { name: 'token', methods: ['DELETE'], param: m[1] }
   return null
@@ -62,11 +68,12 @@ const iso = (/** @type {Date | null} */ at) => (at ? at.toISOString() : null)
  * @param {{ auth: Pick<import('./sessions.js').AuthService, 'isOpen' | 'sessionOf'>,
  *   store: Pick<import('./auth-db.js').AuthStore, 'listUsers' | 'addUser' | 'findUserByUsername' | 'renameUser'>,
  *   tokens: Pick<import('./machine-token-db.js').MachineTokenStore, 'add' | 'listForUser' | 'revoke'>,
+ *   links: Pick<import('./password-links.js').PasswordLinks, 'issue'>,
  *   eraser: Pick<ReturnType<typeof import('./user-delete.js').createUserEraser>, 'erase'>,
  *   roots: import('./user-admin.js').Roots | null, rm?: typeof import('node:fs').promises.rm,
  *   allowedHosts?: string[], log?: (line: string) => void, now?: () => number }} options
  */
-export function createAdminRoutes ({ auth, store, tokens, eraser, roots, rm, allowedHosts = [], log = console.log, now = Date.now }) {
+export function createAdminRoutes ({ auth, store, tokens, links, eraser, roots, rm, allowedHosts = [], log = console.log, now = Date.now }) {
   /** The user a path names, or 404: the name must already be in its stored form (no folding in a path). @param {string} raw */
   async function userOf (raw) {
     let name
@@ -133,6 +140,13 @@ export function createAdminRoutes ({ auth, store, tokens, eraser, roots, rm, all
       const issued = await issueMachineToken(tokens, user.id, label)
       log(JSON.stringify({ event: 'admin_token_added', by: admin.username, username: user.username, tokenId: issued.id }))
       return send(res, 201, issued)
+    }
+    if (route.name === 'userLink') {
+      req.resume()
+      const user = await userOf(route.param)
+      const { token, expiresAt } = await links.issue(user.id)
+      log(JSON.stringify({ event: 'admin_password_link_issued', by: admin.username, username: user.username }))
+      return send(res, 201, { token, expires: iso(expiresAt) })
     }
     req.resume()
     const id = Number(route.param)

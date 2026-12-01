@@ -354,6 +354,15 @@ BREACH-style oracle; pinned by `scripts/loop-web-config.test.mjs`). The page is 
     `DELETE /admin/tokens/<id>` (`204`). Same layers as the login routes with the header `X-HC-Admin: 1`; every change is
     one log event with the admin's and the target's username, never a token. The rules shared with the script (token
     label, token issue, the order of a delete) live once in `src/user-admin.js`.
+  - **Password links** (`src/password-links.js`, `sql/027`): so that an admin never knows a password, `POST
+    /admin/users/<name>/password-link` answers `201 {token, expires}`, a one-time link token (`hcp_` + 32 random bytes;
+    only its SHA-256 is stored) valid for 48 hours; a user has at most one, a new one cancels the old one. Whoever holds
+    it sets that user's password once with `POST /auth/password {token, password}` → `204` (no session needed and none
+    started): the password is set, every session of that user ends and the link is deleted, in one statement, so two
+    requests with the same link cannot both win. `400 invalid_password` (12 to 256 characters; the link stays usable),
+    `410 invalid_link` for a link that is unknown, expired, used or malformed (one answer for all, and decided before any
+    password hashing). The route shares the login's per-address budget. Neither a link nor a password is ever logged.
+    The page puts the token in the address's fragment (`/#set-password=<token>`), which browsers never send to a server.
   - **A second user is safe to add** now that [each person is served only their own page](#how-a-page-is-served): the page,
     `status.json` and the manuals go through the service's session check, and `/users/<id>/…` is not reachable by URL. What
     is still **per install** (not per user): the install defaults (`HC_LOCALE`, `HC_VERSION`); the provider accounts are per user

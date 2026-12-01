@@ -68,7 +68,8 @@ export const IMPORT_TABLES = [
   { table: 'garmin_sync_state', mode: 'natural', note: 'history_complete and the freshness status that match the imported activities; one row per user' },
   { table: 'provider_credential', mode: 'providers', note: 'the Strava app and the Garmin key: only with --with-providers' },
   { table: 'app_session', mode: 'skip', note: 'sessions are never moved: the person signs in again on this install' },
-  { table: 'machine_token', mode: 'skip', note: 'machine tokens are never moved (only their hash exists): issue new ones with user.js token add' }
+  { table: 'machine_token', mode: 'skip', note: 'machine tokens are never moved (only their hash exists): issue new ones with user.js token add' },
+  { table: 'password_link', mode: 'skip', note: 'a pending one-time password link is never moved: issue a new one on this install' }
 ]
 
 /** @param {string} id */

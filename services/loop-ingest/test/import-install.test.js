@@ -85,7 +85,7 @@ test('the table list: every mode is known, each entry explains itself, parents c
   assert.ok(at('garmin_activity') < at('garmin_activity_workout'))
   assert.ok(at('food_product') < at('food_recipe') && at('food_recipe') < at('food_log'))
   assert.deepEqual(IMPORT_TABLES.filter((t) => t.mode === 'remap').map((t) => t.table), ['raw_payload', 'food_product', 'food_recipe', 'food_log'])
-  assert.deepEqual(IMPORT_TABLES.filter((t) => t.mode === 'skip').map((t) => t.table).sort(), ['app_session', 'machine_token', 'sync_status'])
+  assert.deepEqual(IMPORT_TABLES.filter((t) => t.mode === 'skip').map((t) => t.table).sort(), ['app_session', 'machine_token', 'password_link', 'sync_status'])
   assert.deepEqual(IMPORT_TABLES.filter((t) => t.mode === 'providers').map((t) => t.table).sort(), ['provider_credential', 'strava_token'])
 })
 

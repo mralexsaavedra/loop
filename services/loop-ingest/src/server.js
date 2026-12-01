@@ -36,6 +36,8 @@ import { createAuthStore } from './auth-db.js'
 import { createAuthService } from './sessions.js'
 import { createAuthRoutes } from './auth-routes.js'
 import { createAdminRoutes } from './admin-routes.js'
+import { createPasswordLinkStore } from './password-link-db.js'
+import { createPasswordLinks } from './password-links.js'
 import { createUserEraser } from './user-delete.js'
 import { createSiteRoutes, createSiteMarker } from './site-routes.js'
 
@@ -572,7 +574,9 @@ async function main () {
   // who a person-route request is: a run credential (the refresh child), else a machine token (a coach clone acting for its
   // user), else the browser's session. The env token is NOT an identity here once a password exists.
   const identify = withRunCredential(withMachineToken((/** @type {Req} */ req) => auth.identify(req), resolveMachineToken), runCredentials)
-  const authRoutes = createAuthRoutes({ auth, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
+  // one-time links to set a password: an admin issues one (admin-routes.js), its holder uses it once (POST /auth/password)
+  const passwordLinks = createPasswordLinks({ store: createPasswordLinkStore(pool), onPasswordSet: () => auth.passwordChanged() })
+  const authRoutes = createAuthRoutes({ auth, links: passwordLinks, allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS) })
 
   // PER-USER DISK (container mode; lib/user-paths.mjs is the one path rule, loaded here because the plain loop-ingest image
   // does not ship lib/): user 1's data root, files folder and site dir are the configured ones, every other user's sit
@@ -587,6 +591,7 @@ async function main () {
     auth,
     store: authStore,
     tokens: machineTokens,
+    links: passwordLinks,
     eraser: createUserEraser(pool),
     roots: baseRoots,
     allowedHosts: parseAllowedHosts(process.env.FOOD_ALLOWED_HOSTS)

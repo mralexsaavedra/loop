@@ -9,7 +9,8 @@ import http from 'node:http'
 import { createAuthService } from '../src/sessions.js'
 import { createAdminRoutes } from '../src/admin-routes.js'
 import { hashMachineToken, isMachineToken } from '../src/machine-tokens.js'
-import { memoryAuthStore, FAST_SCRYPT } from './auth-helper.js'
+import { createPasswordLinks, isPasswordLink } from '../src/password-links.js'
+import { memoryAuthStore, memoryLinkStore, FAST_SCRYPT } from './auth-helper.js'
 
 const PW = { owner: 'owner has a long password', andrea: 'andrea has a long password', maria: 'maria has a long password' }
 
@@ -58,7 +59,9 @@ async function setup ({ folders } = {}) {
   }
   /** @type {any} */
   const rm = folders ? async () => {} : undefined
-  const routes = createAdminRoutes({ auth, store, tokens, eraser, roots: null, rm, log: (l) => events.push(l), now: () => Date.parse('2030-01-10T12:00:00Z') })
+  const linkStore = memoryLinkStore(store)
+  const links = createPasswordLinks({ store: linkStore, now: () => Date.parse('2030-01-10T12:00:00Z'), params: FAST_SCRYPT })
+  const routes = createAdminRoutes({ auth, store, tokens, links, eraser, roots: null, rm, log: (l) => events.push(l), now: () => Date.parse('2030-01-10T12:00:00Z') })
   const server = http.createServer(async (req, res) => {
     const url = new URL(/** @type {string} */ (req.url), 'http://localhost')
     if (!(await routes.handle(req, res, url))) { res.writeHead(404); res.end('{"error":"outer"}') }
@@ -87,7 +90,7 @@ async function setup ({ folders } = {}) {
   /** @type {Record<string, string>} */
   const cookies = {}
   for (const name of ['owner', 'andrea']) cookies[name] = /** @type {{ token: string }} */ (await auth.login(name, PW[/** @type {keyof typeof PW} */ (name)])).token
-  return { store, tokens, events, erased, auth, call, close: () => new Promise((resolve) => server.close(resolve)) }
+  return { store, tokens, events, erased, auth, linkStore, links, call, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
 test('only a signed-in admin: no session 401, a session that is not an admin 403, the header and the path are checked first', async () => {
@@ -96,7 +99,8 @@ test('only a signed-in admin: no session 401, a session that is not an admin 403
     const every = /** @type {[string, string, unknown][]} */ ([
       ['GET', '/admin/users', undefined], ['POST', '/admin/users', { username: 'x' }], ['PUT', '/admin/users/maria', { username: 'x' }],
       ['DELETE', '/admin/users/maria', { confirm: 'maria' }], ['GET', '/admin/users/maria/tokens', undefined],
-      ['POST', '/admin/users/maria/tokens', { label: '' }], ['DELETE', '/admin/tokens/1', undefined]
+      ['POST', '/admin/users/maria/tokens', { label: '' }], ['DELETE', '/admin/tokens/1', undefined],
+      ['POST', '/admin/users/maria/password-link', undefined]
     ])
     for (const [method, path, body] of every) {
       const none = await t.call(method, path, { body, as: null })
@@ -108,6 +112,7 @@ test('only a signed-in admin: no session 401, a session that is not an admin 403
     }
     assert.equal(t.store.users.length, 3, 'nothing changed')
     assert.equal(t.tokens.rows.length, 0)
+    assert.equal(t.linkStore.links.size, 0)
     assert.deepEqual(t.erased, [])
     assert.deepEqual(t.events, [])
     assert.equal((await t.call('GET', '/admin/nothing')).status, 404)
@@ -131,7 +136,7 @@ test('the role is read on every request: an admin who is turned off loses the ro
 test('open mode (no password exists) has no admin: 403 login_required', async () => {
   const store = memoryAuthStore()
   const auth = createAuthService({ store, log: () => {}, params: FAST_SCRYPT })
-  const routes = createAdminRoutes({ auth, store, tokens: memoryTokens(), eraser: { erase: async () => null }, roots: null, log: () => {} })
+  const routes = createAdminRoutes({ auth, store, tokens: memoryTokens(), links: { issue: async () => { throw new Error('never') } }, eraser: { erase: async () => null }, roots: null, log: () => {} })
   /** @type {{ status?: number, body?: string }} */
   const got = {}
   const res = /** @type {any} */ ({ headersSent: false, writeHead (/** @type {number} */ s) { got.status = s }, end (/** @type {string} */ b) { got.body = b }, on () {} })
@@ -246,5 +251,29 @@ test('tokens: POST answers the token once and stores only its hash; GET never sh
     assert.equal(t.tokens.rows[0].revokedAt?.toISOString(), '2030-01-10T12:00:00.000Z', 'the first date stays')
     assert.equal((await t.call('DELETE', '/admin/tokens/9')).status, 404)
     for (const path of ['/admin/tokens/0', '/admin/tokens/abc', '/admin/tokens/12345678901234567']) assert.equal((await t.call('DELETE', path)).status, 404, path)
+  } finally { await t.close() }
+})
+
+test('POST /admin/users/<name>/password-link: a one-time link token, 48 hours, replacing the one that user had; it sets that user\'s password once', async () => {
+  const t = await setup()
+  try {
+    const first = await t.call('POST', '/admin/users/maria/password-link')
+    assert.equal(first.status, 201)
+    assert.deepEqual(Object.keys(first.body).sort(), ['expires', 'token'])
+    assert.ok(isPasswordLink(first.body.token))
+    assert.equal(first.body.expires, '2030-01-12T12:00:00.000Z')
+    assert.ok(!t.events.join('\n').includes(first.body.token), 'the link is never logged')
+    assert.deepEqual(JSON.parse(t.events[0]), { event: 'admin_password_link_issued', by: 'owner', username: 'maria' })
+    const second = await t.call('POST', '/admin/users/maria/password-link')
+    assert.notEqual(second.body.token, first.body.token)
+    assert.equal(t.linkStore.links.size, 1, 'one link per user')
+    assert.deepEqual(await t.links.redeem(first.body.token, 'a brand new password'), { ok: false, reason: 'invalid_link' }, 'the replaced link is dead')
+    const before = t.store.users.map((u) => u.passwordHash)
+    assert.deepEqual(await t.links.redeem(second.body.token, 'a brand new password'), { ok: true, username: 'maria' })
+    const after = t.store.users.map((u) => u.passwordHash)
+    assert.deepEqual([after[0], after[1]], [before[0], before[1]], 'only maria changed')
+    assert.notEqual(after[2], before[2])
+    assert.equal((await t.auth.login('maria', 'a brand new password'))?.username, 'maria')
+    assert.equal((await t.call('POST', '/admin/users/nobody/password-link')).status, 404)
   } finally { await t.close() }
 })

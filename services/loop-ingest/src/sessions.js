@@ -136,6 +136,11 @@ export function createAuthService ({ store, now = Date.now, log = console.log, p
       return { token: tokenBytes.toString('base64url'), username: user.username, maxAgeSeconds: Math.floor(ttlMs / 1000) }
     },
 
+    /** A password was set outside setPassword() (a one-time link, password-links.js): drops the cached open-mode answer. */
+    passwordChanged () {
+      openCheckedAt = null
+    },
+
     /** Ends the session a request presents (no-op without one). @param {import('node:http').IncomingMessage} req */
     async logout (req) {
       const presented = sessionTokenOf(req)

@@ -99,3 +99,35 @@ export function memoryAuthStore () {
 
 /** sha-256 of a presented cookie token the way sessions.js stores it. @param {string} token */
 export const hashOfToken = (token) => createHash('sha256').update(Buffer.from(token, 'base64url')).digest()
+
+/** In-memory password-link store with the contract of src/password-link-db.js, over a memoryAuthStore's users and sessions.
+ * `links` (keyed by user id) is exposed for assertions. @param {ReturnType<typeof memoryAuthStore>} auth */
+export function memoryLinkStore (auth) {
+  /** @type {Map<number, { tokenHash: Buffer, expiresAt: Date }>} */
+  const links = new Map()
+  return {
+    links,
+    /** @param {{ userId: number, tokenHash: Buffer, now: Date, expiresAt: Date }} link */
+    async replace ({ userId, tokenHash, expiresAt }) { links.set(userId, { tokenHash, expiresAt }) },
+    /** @param {Buffer} tokenHash @param {Date} now */
+    async isLive (tokenHash, now) { return [...links.values()].some((l) => l.tokenHash.equals(tokenHash) && l.expiresAt > now) },
+    /** @param {Buffer} tokenHash @param {Date} now @param {string} passwordHash */
+    async redeem (tokenHash, now, passwordHash) {
+      for (const [userId, l] of links) {
+        if (!l.tokenHash.equals(tokenHash) || l.expiresAt <= now) continue
+        links.delete(userId)
+        const u = auth.users.find((x) => x.id === userId)
+        if (!u) return null
+        await auth.setPassword(userId, passwordHash)
+        return { userId, username: u.username }
+      }
+      return null
+    },
+    /** @param {Date} now */
+    async deleteExpired (now) {
+      let n = 0
+      for (const [k, l] of links) if (l.expiresAt <= now) { links.delete(k); n++ }
+      return n
+    }
+  }
+}

@@ -4,6 +4,10 @@
  *
  *   POST /auth/login    {username, password} -> 200 {username} + the session cookie; any failure 401 invalid_credentials
  *   POST /auth/logout   ends the session the cookie names, clears the cookie -> 204 (also without a session)
+ *   POST /auth/password {token, password} -> 204: sets the password of the user a one-time link belongs to
+ *                       (password-links.js; an admin issued it). 400 invalid_password (12 to 256 characters; the link
+ *                       stays usable), 410 invalid_link for a link that is unknown, expired, used or malformed. It
+ *                       needs no session (the person cannot sign in yet) and counts against the per-address budget
  *   GET  /auth/session  200 {open: true} while no user has a password (open single-user mode: no login needed),
  *                       200 {open: false, username, admin, sharing} with a session (admin: may manage users and use the
  *                       coach view; sharing: this user's consent to be viewed), 401 unauthenticated without one
@@ -52,7 +56,7 @@ export const CLIENT_ADDRESS_HEADER = 'x-hc-client-address'
 /** @typedef {import('node:http').IncomingMessage} Req @typedef {import('node:http').ServerResponse} Res */
 
 /** path -> the one method it takes */
-const ROUTES = /** @type {Record<string, string>} */ ({ '/auth/login': 'POST', '/auth/logout': 'POST', '/auth/session': 'GET' })
+const ROUTES = /** @type {Record<string, string>} */ ({ '/auth/login': 'POST', '/auth/logout': 'POST', '/auth/session': 'GET', '/auth/password': 'POST' })
 
 /** Whether the browser reached nginx over HTTPS. @param {Req} req */
 function viaHttps (req) {
@@ -78,10 +82,10 @@ function cookie (value, maxAgeSeconds, secure) {
 }
 
 /**
- * @param {{ auth: import('./sessions.js').AuthService, now?: () => number, log?: (line: string) => void, allowedHosts?: string[],
+ * @param {{ auth: import('./sessions.js').AuthService, links?: Pick<import('./password-links.js').PasswordLinks, 'redeem'> | null, now?: () => number, log?: (line: string) => void, allowedHosts?: string[],
  *   addressLimit?: number, usernameLimit?: number, windowMs?: number }} options
  */
-export function createAuthRoutes ({ auth, now = Date.now, log = console.log, allowedHosts = [], addressLimit = LOGIN_ADDRESS_LIMIT, usernameLimit = LOGIN_USERNAME_LIMIT, windowMs = LOGIN_WINDOW_MS }) {
+export function createAuthRoutes ({ auth, links = null, now = Date.now, log = console.log, allowedHosts = [], addressLimit = LOGIN_ADDRESS_LIMIT, usernameLimit = LOGIN_USERNAME_LIMIT, windowMs = LOGIN_WINDOW_MS }) {
   const byAddress = createWindowLimiter({ limit: addressLimit, windowMs, now })
   const byUsername = createWindowLimiter({ limit: usernameLimit, windowMs, now })
 
@@ -123,6 +127,31 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
   }
 
   /** @param {Req} req @param {Res} res */
+  async function password (req, res) {
+    if (!links) throw httpError(404, 'not_found')
+    if (!isJson(req)) throw httpError(415, 'unsupported_media_type')
+    const remote = clientAddress(req)
+    // the same per-address budget as a login: a link is 256 random bits, the budget only bounds the work a stranger can ask for
+    if (!byAddress.take(remote)) {
+      log(JSON.stringify({ event: 'login_rate_limited', by: 'address', remote }))
+      throw httpError(429, 'rate_limited')
+    }
+    const body = await readJson(req)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw httpError(400, 'bad_request')
+    const keys = Object.keys(body)
+    if (keys.length !== 2 || !keys.includes('token') || !keys.includes('password') || typeof body.token !== 'string' || typeof body.password !== 'string') throw httpError(400, 'bad_request')
+    const result = await links.redeem(body.token, body.password)
+    if (!result.ok) {
+      if (result.reason === 'invalid_password') throw httpError(400, 'invalid_password', 'password')
+      log(JSON.stringify({ event: 'password_link_refused', remote }))
+      throw httpError(410, 'invalid_link')
+    }
+    log(JSON.stringify({ event: 'password_set_by_link', username: result.username }))
+    res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+    res.end()
+  }
+
+  /** @param {Req} req @param {Res} res */
   async function logout (req, res) {
     req.resume()
     await auth.logout(req)
@@ -158,6 +187,7 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
         if (method === 'POST' && !writeOriginOk(req.headers, allowedHosts)) throw httpError(403, 'forbidden_origin')
         if (path === '/auth/login') await login(req, res)
         else if (path === '/auth/logout') await logout(req, res)
+        else if (path === '/auth/password') await password(req, res)
         else await session(req, res)
       } catch (thrown) {
         const err = /** @type {Partial<import('./http.js').HttpError> | null | undefined} */ (thrown)
@@ -169,7 +199,7 @@ export function createAuthRoutes ({ auth, now = Date.now, log = console.log, all
             send(res, 413, { error: err.code }, { connection: 'close' })
           } else {
             req.resume()
-            send(res, err.status, { error: err.code })
+            send(res, err.status, err.field ? { error: err.code, field: err.field } : { error: err.code })
           }
         } else {
           log(JSON.stringify({ event: 'auth_error', message: err?.message ?? String(err) }))
